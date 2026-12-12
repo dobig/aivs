@@ -1,0 +1,94 @@
+[P0-base-ready-and-imported] physical(du -x -s -B1 b2x/ = aivs home + base(.jj + native files)): 4669440
+   aivs store/objects: 1949696  aivs tmp: 4096  bases json: 24576  ws json: 4096
+   base/.jj: 892928  base native files(excl .jj): 1777664
+   ws1-create: rc=0 87 ms  units=0
+   ws1-jjst: rc=0 9 ms  units=0
+   ws1-build: rc=0 6910 ms  units=147
+[P1-ws1-ready] physical(du -x -s -B1 b2x/ = aivs home + base(.jj + native files)): 1258262528
+   aivs store/objects: 1255063552  aivs tmp: 4096  bases json: 24576  ws json: 417792
+   base/.jj: 958464  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 889169760
+   ws2-create: rc=0 93 ms  units=0
+   ws2-jjst: rc=0 8 ms  units=0
+   ws2-build: rc=0 6805 ms  units=147
+   ws3-create: rc=0 89 ms  units=0
+   ws3-jjst: rc=0 8 ms  units=0
+   ws3-build: rc=0 6842 ms  units=147
+[P2-3ws-ready] physical(du -x -s -B1 b2x/ = aivs home + base(.jj + native files)): 1936056320
+   aivs store/objects: 1931898880  aivs tmp: 4096  bases json: 24576  ws json: 1245184
+   base/.jj: 1089536  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 889169760
+   apparent ws2 (through mount): 889169752
+   apparent ws3 (through mount): 889169746
+### aivs du (P2)
+== aivs store report ($HOME/aivs-bench/rust/b2x/home) ==
+blobs:                 3984 (1.92 GB content bytes, 1.93 GB allocated on disk)
+dangling refs:         0
+unreferenced (garbage) 399.7 MB bytes
+uncommitted upper files 0 (0.0 KB)
+metadata (ws+bases):   1.3 MB
+bases:                 1 (logical 1.4 MB)
+workspaces:            3 (logical sum 3.31 GB)
+TOTAL logical 3.31 GB vs physical 1.93 GB  => 1.7x
+workspace-exclusive bytes (sum): 950.9 MB
+workspace                 overrides     overridden      exclusive
+ws1                            2069        1.10 GB       317.0 MB
+ws2                            2069        1.10 GB       317.0 MB
+ws3                            2069        1.10 GB       317.0 MB
+== ws1: overlay nodes 2069, overlay JSON 411259 B (413696 B allocated)
+   exclusive blobs 755  content 317.0 MB  allocated 318.3 MB  (block rounding 1.34 MB)
+     binary (deps/ + uplifted)         2 files      121.3 MB content      121.0 MB alloc
+     incremental cache               541 files       86.9 MB content       88.0 MB alloc
+     rlib                             12 files       81.6 MB content       81.6 MB alloc
+     rmeta                            12 files       20.0 MB content       20.0 MB alloc
+     proc-macro .so                    1 files        6.1 MB content        6.1 MB alloc
+     dep-info .d                     167 files        1.1 MB content        1.5 MB alloc
+     build scripts + OUT_DIR          19 files        0.0 MB content        0.1 MB alloc
+     .jj (ws)                          1 files        0.0 MB content        0.0 MB alloc
+== ws2: overlay nodes 2069, overlay JSON 411169 B (413696 B allocated)
+   exclusive blobs 755  content 317.0 MB  allocated 318.3 MB  (block rounding 1.34 MB)
+     binary (deps/ + uplifted)         2 files      121.3 MB content      121.0 MB alloc
+     incremental cache               541 files       86.9 MB content       88.0 MB alloc
+     rlib                             12 files       81.6 MB content       81.6 MB alloc
+     rmeta                            12 files       20.0 MB content       20.0 MB alloc
+     proc-macro .so                    1 files        6.1 MB content        6.1 MB alloc
+     dep-info .d                     167 files        1.1 MB content        1.5 MB alloc
+     build scripts + OUT_DIR          19 files        0.0 MB content        0.1 MB alloc
+     .jj (ws)                          1 files        0.0 MB content        0.0 MB alloc
+== ws3: overlay nodes 2069, overlay JSON 411158 B (413696 B allocated)
+   exclusive blobs 755  content 317.0 MB  allocated 318.3 MB  (block rounding 1.34 MB)
+     binary (deps/ + uplifted)         2 files      121.3 MB content      121.0 MB alloc
+     incremental cache               541 files       86.9 MB content       88.0 MB alloc
+     rlib                             12 files       81.6 MB content       81.6 MB alloc
+     rmeta                            12 files       20.0 MB content       20.0 MB alloc
+     proc-macro .so                    1 files        6.1 MB content        6.1 MB alloc
+     dep-info .d                     167 files        1.1 MB content        1.5 MB alloc
+     build scripts + OUT_DIR          19 files        0.0 MB content        0.1 MB alloc
+     .jj (ws)                          1 files        0.0 MB content        0.0 MB alloc
+== blobs shared by >=2 workspaces, not in base: 704  content 570.7 MB  alloc 572.5 MB
+== whole store by class (blobs, content MB, allocated MB)
+     rlib                            158      526.4      526.8
+     binary (deps/ + uplifted)         6      363.8      363.0
+     incremental cache              1626      260.8      264.0
+     rmeta                           158      155.0      155.3
+     proc-macro .so                   13      113.2      112.9
+     build scripts + OUT_DIR          96       90.7       91.0
+     object .o                        31        8.4        8.4
+     dep-info .d                     501        3.2        4.5
+     source/other                     90        1.4        1.7
+     fingerprint                     371        0.1        1.5
+     .jj (ws)                          6        0.0        0.0
+     target other                      3        0.0        0.0
+     unreferenced (garbage)          925      399.7      401.8
+     TOTAL                          3984     1922.8     1930.8   block rounding 8.1 MB
+### gc at P2: {"blobs":925,"bytes":401788928}
+[P2-after-gc] physical(du -x -s -B1 b2x/ = aivs home + base(.jj + native files)): 1534271488
+   aivs store/objects: 1530109952  aivs tmp: 4096  bases json: 24576  ws json: 1245184
+   base/.jj: 1089536  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 889169760
+   apparent ws2 (through mount): 889169752
+   apparent ws3 (through mount): 889169746
+workspace                 overrides     overridden      exclusive
+ws1                            2069        1.10 GB       317.0 MB
+ws2                            2069        1.10 GB       317.0 MB
+ws3                            2069        1.10 GB       317.0 MB

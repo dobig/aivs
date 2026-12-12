@@ -1,0 +1,78 @@
+### aivs du (P3, before gc)
+== aivs store report ($HOME/aivs-bench/rust/b/home) ==
+blobs:                 2687 (1.43 GB content bytes, 1.43 GB allocated on disk)
+dangling refs:         0
+unreferenced (garbage) 1.9 MB bytes
+uncommitted upper files 0 (0.0 KB)
+metadata (ws+bases):   901.1 KB
+bases:                 1 (logical 1.10 GB)
+workspaces:            3 (logical sum 3.52 GB)
+TOTAL logical 4.62 GB vs physical 1.43 GB  => 3.2x
+workspace-exclusive bytes (sum): 536.7 MB
+workspace                 overrides     overridden      exclusive
+ws1                             938       583.1 MB       188.6 MB
+ws2                             603       540.9 MB       159.5 MB
+ws3                             938       583.1 MB       188.6 MB
+### analyze (P3, before gc)
+== ws1: overlay nodes 938, overlay JSON 188517 B (192512 B allocated)
+   exclusive blobs 429  content 188.6 MB  allocated 189.2 MB  (block rounding 0.62 MB)
+     binary (deps/ + uplifted)         1 files      100.9 MB content      100.7 MB alloc
+     incremental cache               418 files       78.3 MB content       79.1 MB alloc
+     rlib                              1 files        8.4 MB content        8.4 MB alloc
+     rmeta                             1 files        1.0 MB content        1.0 MB alloc
+     source/other                      1 files        0.0 MB content        0.0 MB alloc
+     dep-info .d                       5 files        0.0 MB content        0.0 MB alloc
+     .jj (ws)                          2 files        0.0 MB content        0.0 MB alloc
+== ws2: overlay nodes 603, overlay JSON 127280 B (131072 B allocated)
+   exclusive blobs 266  content 159.5 MB  allocated 159.8 MB  (block rounding 0.28 MB)
+     binary (deps/ + uplifted)         1 files      100.9 MB content      100.7 MB alloc
+     incremental cache               258 files       58.6 MB content       59.1 MB alloc
+     source/other                      1 files        0.0 MB content        0.0 MB alloc
+     dep-info .d                       4 files        0.0 MB content        0.0 MB alloc
+     .jj (ws)                          2 files        0.0 MB content        0.0 MB alloc
+== ws3: overlay nodes 938, overlay JSON 188419 B (192512 B allocated)
+   exclusive blobs 429  content 188.6 MB  allocated 189.2 MB  (block rounding 0.62 MB)
+     binary (deps/ + uplifted)         1 files      100.9 MB content      100.7 MB alloc
+     incremental cache               418 files       78.3 MB content       79.1 MB alloc
+     rlib                              1 files        8.4 MB content        8.4 MB alloc
+     rmeta                             1 files        1.0 MB content        1.0 MB alloc
+     dep-info .d                       5 files        0.0 MB content        0.0 MB alloc
+     source/other                      1 files        0.0 MB content        0.0 MB alloc
+     .jj (ws)                          2 files        0.0 MB content        0.0 MB alloc
+== blobs shared by >=2 workspaces, not in base: 2  content 0.0 MB  alloc 0.0 MB
+== whole store by class (blobs, content MB, allocated MB)
+     binary (deps/ + uplifted)         5      424.0      423.3
+     rlib                            136      380.0      380.3
+     incremental cache              1638      302.2      305.4
+     rmeta                           136      116.9      117.1
+     proc-macro .so                   11      101.0      101.0
+     build scripts + OUT_DIR          58       90.7       90.8
+     object .o                        31        8.4        8.4
+     source/other                     93        1.5        1.7
+     dep-info .d                     181        1.1        1.5
+     fingerprint                     371        0.1        1.5
+     .jj (ws)                          8        0.0        0.0
+     target other                      3        0.0        0.0
+     unreferenced (garbage)           16        1.9        2.0
+     TOTAL                          2687     1427.8     1433.3   block rounding 5.5 MB
+### aivs gc
+{"blobs":16,"bytes":1982464}
+gc 7 ms
+[P3-after-gc] physical(du -x -s -B1 b/): 2329677824  store/objects: 1432375296
+### aivs verify
+== aivs store report ($HOME/aivs-bench/rust/b/home) ==
+blobs:                 2671 (1.43 GB content bytes, 1.43 GB allocated on disk)
+re-hashed all blobs in 66.22ms: name!=content mismatches = 0, duplicate contents = 0
+dangling refs:         0
+unreferenced (garbage) 0.0 KB bytes
+uncommitted upper files 0 (0.0 KB)
+metadata (ws+bases):   901.1 KB
+bases:                 1 (logical 1.10 GB)
+workspaces:            3 (logical sum 3.52 GB)
+TOTAL logical 4.62 GB vs physical 1.43 GB  => 3.2x
+workspace-exclusive bytes (sum): 536.7 MB
+workspace                 overrides     overridden      exclusive
+ws1                             938       583.1 MB       188.6 MB
+ws2                             603       540.9 MB       159.5 MB
+ws3                             938       583.1 MB       188.6 MB
+INVARIANT OK: every blob is unique content, every reference resolves

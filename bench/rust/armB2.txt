@@ -1,0 +1,37 @@
+[P0-base-ready-and-imported] physical(du -x -s -B1 b2/ = aivs home + base(.jj + native files)): 4669440
+   aivs store/objects: 1949696  aivs tmp: 4096  bases json: 24576  ws json: 4096
+   base/.jj: 892928  base native files(excl .jj): 1777664
+   ws1-create: rc=0 70 ms  units=0
+   ws1-jjst: rc=0 10 ms  units=0
+   ws1-build: rc=0 6850 ms  units=147
+[P1-ws1-ready] physical(du -x -s -B1 b2/ = aivs home + base(.jj + native files)): 1258258432
+   aivs store/objects: 1255059456  aivs tmp: 4096  bases json: 24576  ws json: 417792
+   base/.jj: 958464  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 889168499
+   ws2-create: rc=0 71 ms  units=0
+   ws2-jjst: rc=0 8 ms  units=0
+   ws2-build: rc=0 6759 ms  units=147
+   ws3-create: rc=0 76 ms  units=0
+   ws3-jjst: rc=0 8 ms  units=0
+   ws3-build: rc=0 6845 ms  units=147
+[P2-3ws-ready] physical(du -x -s -B1 b2/ = aivs home + base(.jj + native files)): 1936044032
+   aivs store/objects: 1931890688  aivs tmp: 4096  bases json: 24576  ws json: 1245184
+   base/.jj: 1085440  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 889168499
+   apparent ws2 (through mount): 889168532
+   apparent ws3 (through mount): 889168505
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 496 ms  units=2
+   ws1-noop: rc=0 52 ms  units=0
+   ws2-rebuild: rc=0 320 ms  units=1
+   ws2-noop: rc=0 55 ms  units=0
+   ws3-rebuild: rc=0 473 ms  units=2
+   ws3-noop: rc=0 56 ms  units=0
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 b2/ = aivs home + base(.jj + native files)): 2340700160
+   aivs store/objects: 2336256000  aivs tmp: 4096  bases json: 24576  ws json: 1298432
+   base/.jj: 1323008  base native files(excl .jj): 1777664
+   apparent ws1 (through mount): 921890520
+   apparent ws2 (through mount): 907891357
+   apparent ws3 (through mount): 921296760

@@ -1,0 +1,11 @@
+ws1 no-op after prune: rc=0 76 ms units=0
+ws1 2nd edit rebuild (incremental cache now at this path): rc=0 686 ms units=2
+M crates/app-core/src/http.rs
+Working copy  (@) : wnuymrmo 764bea9e (no description set)
+Parent commit (@-): lopqooom 42b8f2e5 (empty) (no description set)
+{"blobs":10,"bytes":110092288}
+blobs:                 2677 (1.46 GB content bytes, 1.46 GB allocated on disk)
+re-hashed all blobs in 64.83ms: name!=content mismatches = 0, duplicate contents = 0
+INVARIANT OK: every blob is unique content, every reference resolves
+[B-pruned] physical(du -x -s -B1 b/): 1467449344
+[B-pruned unmounted] 1467453440
