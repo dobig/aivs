@@ -1,0 +1,43 @@
+[P0-base-ready-and-imported] physical(du -x -s -B1 b2/ = aivs home incl. pnpm-store content + base(.jj + clean native files)): 1271353344
+   aivs store/objects: 401276928  aivs tmp: 4096  bases+ws json: 5787648
+   base/.jj: 440066048  base native files(excl .jj): 424202240  pnpm-store(apparent, inside mount => content is in the CAS): 0
+   ws1-create: rc=0 125 ms
+   ws1-jjst: rc=0 73 ms
+   ws1-install: rc=0 14600 ms
+   ws1-typecheck: rc=0 12542 ms
+   ws1-build: rc=0 7226 ms
+[P1-ws1-ready] physical(du -x -s -B1 b2/ = aivs home incl. pnpm-store content + base(.jj + clean native files)): 4477853696
+   aivs store/objects: 3522109440  aivs tmp: 4096  bases+ws json: 91209728
+   base/.jj: 440311808  base native files(excl .jj): 424202240  pnpm-store(apparent, inside mount => content is in the CAS): 2471406185
+   apparent ws1 (through mount): 3346598571
+   ws2-create: rc=0 120 ms
+   ws2-jjst: rc=0 73 ms
+   ws2-install: rc=0 5475 ms
+   ws2-typecheck: rc=0 12196 ms
+   ws2-build: rc=0 7316 ms
+   ws3-create: rc=0 121 ms
+   ws3-jjst: rc=0 87 ms
+   ws3-install: rc=0 5803 ms
+   ws3-typecheck: rc=0 15873 ms
+   ws3-build: rc=0 6771 ms
+[P2-3ws-ready] physical(du -x -s -B1 b2/ = aivs home incl. pnpm-store content + base(.jj + clean native files)): 4611751936
+   aivs store/objects: 3575083008  aivs tmp: 4096  bases+ws json: 171642880
+   base/.jj: 440803328  base native files(excl .jj): 424202240  pnpm-store(apparent, inside mount => content is in the CAS): 2471406209
+   apparent ws1 (through mount): 3346598571
+   apparent ws2 (through mount): 3368389554
+   apparent ws3 (through mount): 3368385454
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-retypecheck: rc=0 12454 ms
+   ws1-rebuild: rc=0 6742 ms
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws2-retypecheck: rc=0 6375 ms
+   ws2-rebuild: rc=0 6649 ms
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws3-retypecheck: rc=0 13815 ms
+   ws3-rebuild: rc=0 6807 ms
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 b2/ = aivs home incl. pnpm-store content + base(.jj + clean native files)): 4992532480
+   aivs store/objects: 3955376128  aivs tmp: 4096  bases+ws json: 171651072
+   base/.jj: 441282560  base native files(excl .jj): 424202240  pnpm-store(apparent, inside mount => content is in the CAS): 2471406209
+   apparent ws1 (through mount): 3348273833
+   apparent ws2 (through mount): 3370769330
+   apparent ws3 (through mount): 3370060717

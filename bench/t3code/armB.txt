@@ -1,0 +1,43 @@
+[P0-base-ready-and-imported] physical(du -x -s -B1 b/ = aivs home + base(.jj + native files) + pnpm store): 8356872192
+   aivs store/objects: 3470778368  aivs tmp: 4096  bases+ws json: 42921984
+   base/.jj: 440184832  base native files(excl .jj): 3901100032  pnpm-store: 2916302848
+   ws1-create: rc=0 259 ms
+   ws1-jjst: rc=0 77 ms
+   ws1-install: rc=0 884 ms
+   ws1-typecheck: rc=0 3315 ms
+   ws1-build: rc=0 6688 ms
+[P1-ws1-ready] physical(du -x -s -B1 b/ = aivs home + base(.jj + native files) + pnpm store): 8405377024
+   aivs store/objects: 3512442880  aivs tmp: 4096  bases+ws json: 49512448
+   base/.jj: 440430592  base native files(excl .jj): 3901100032  pnpm-store: 2916302848
+   apparent ws1 (through mount): 3369455616
+   ws2-create: rc=0 172 ms
+   ws2-jjst: rc=0 70 ms
+   ws2-install: rc=0 864 ms
+   ws2-typecheck: rc=0 3291 ms
+   ws2-build: rc=0 6629 ms
+   ws3-create: rc=0 170 ms
+   ws3-jjst: rc=0 71 ms
+   ws3-install: rc=0 834 ms
+   ws3-typecheck: rc=0 3281 ms
+   ws3-build: rc=0 6647 ms
+[P2-3ws-ready] physical(du -x -s -B1 b/ = aivs home + base(.jj + native files) + pnpm store): 8475422720
+   aivs store/objects: 3567923200  aivs tmp: 4096  bases+ws json: 64024576
+   base/.jj: 440922112  base native files(excl .jj): 3901100032  pnpm-store: 2916302848
+   apparent ws1 (through mount): 3369455616
+   apparent ws2 (through mount): 3369455616
+   apparent ws3 (through mount): 3369455616
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-retypecheck: rc=0 12016 ms
+   ws1-rebuild: rc=0 6520 ms
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws2-retypecheck: rc=0 4892 ms
+   ws2-rebuild: rc=0 6580 ms
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws3-retypecheck: rc=0 11868 ms
+   ws3-rebuild: rc=0 6691 ms
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 b/ = aivs home + base(.jj + native files) + pnpm store): 8850395136
+   aivs store/objects: 3941957632  aivs tmp: 4096  bases+ws json: 64040960
+   base/.jj: 441409536  base native files(excl .jj): 3901100032  pnpm-store: 2916302848
+   apparent ws1 (through mount): 3369456343
+   apparent ws2 (through mount): 3369455616
+   apparent ws3 (through mount): 3369456344
