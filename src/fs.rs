@@ -1002,6 +1002,28 @@ impl AivsFs {
     }
 }
 
+
+// Per-op call counts and time (debug aid): `setfattr -n user.aivs.stats <mnt>` dumps and resets them.
+const OP_NAMES: [&str; 24] = ["lookup", "getattr", "setattr", "readlink", "mknod", "mkdir", "unlink", "rmdir", "symlink", "rename", "link", "open", "read", "write", "flush", "fsync", "release", "opendir", "readdir", "releasedir", "access", "statfs", "setxattr", "create"];
+static OP_STATS: [(AtomicU64, AtomicU64); 24] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 24];
+struct OpStat(usize, Instant);
+impl OpStat {
+    fn new(i: usize) -> Self { OpStat(i, Instant::now()) }
+}
+impl Drop for OpStat {
+    fn drop(&mut self) {
+        OP_STATS[self.0].0.fetch_add(1, Ordering::Relaxed);
+        OP_STATS[self.0].1.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+fn dump_op_stats() {
+    for (i, n) in OP_NAMES.iter().enumerate() {
+        let c = OP_STATS[i].0.swap(0, Ordering::Relaxed);
+        let t = OP_STATS[i].1.swap(0, Ordering::Relaxed);
+        if c > 0 { eprintln!("opstat {n:<10} {c:>8} calls {:>9.1} ms", t as f64 / 1e6); }
+    }
+}
+
 impl Filesystem for AivsFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.set_max_write(1 << 20);
@@ -1030,6 +1052,7 @@ impl Filesystem for AivsFs {
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _g = OpStat::new(0);
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
@@ -1052,6 +1075,7 @@ impl Filesystem for AivsFs {
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _g = OpStat::new(1);
         let sh = &self.0;
         trace!("getattr ino={:#x} fh={fh:?} pid={}", ino.0, req.pid());
         if ino.0 == MOUNT_ROOT {
@@ -1101,6 +1125,7 @@ impl Filesystem for AivsFs {
         _kill: bool,
         reply: ReplyAttr,
     ) {
+        let _g = OpStat::new(2);
         let sh = &self.0;
         trace!("setattr ino={:#x} mode={mode:?} size={size:?} mtime={mtime:?} ctime={_ctime:?} fh={_fh:?}", ino.0);
         if ino.0 == MOUNT_ROOT {
@@ -1160,6 +1185,7 @@ impl Filesystem for AivsFs {
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _g = OpStat::new(3);
         let (ws, s) = tryr!(reply, self.sel(req, ino.0));
         let mut st = ws.st.lock();
         let (idx, _) = tryr!(reply, self.res(&mut st, s));
@@ -1181,6 +1207,7 @@ impl Filesystem for AivsFs {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
+        let _g = OpStat::new(4);
         if mode & libc::S_IFMT != libc::S_IFREG {
             return reply.error(Errno::EPERM);
         }
@@ -1209,6 +1236,7 @@ impl Filesystem for AivsFs {
     }
 
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, _owner: Owner, reply: ReplyEntry) {
+        let _g = OpStat::new(5);
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
@@ -1239,6 +1267,7 @@ impl Filesystem for AivsFs {
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _g = OpStat::new(6);
         let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = name.to_string_lossy();
         let mut st = ws.st.lock();
@@ -1258,6 +1287,7 @@ impl Filesystem for AivsFs {
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _g = OpStat::new(7);
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
@@ -1290,6 +1320,7 @@ impl Filesystem for AivsFs {
     }
 
     fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, _owner: Owner, reply: ReplyEntry) {
+        let _g = OpStat::new(8);
         let sh = &self.0;
         let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = link_name.to_string_lossy();
@@ -1323,6 +1354,7 @@ impl Filesystem for AivsFs {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        let _g = OpStat::new(9);
         if parent.0 == MOUNT_ROOT || newparent.0 == MOUNT_ROOT {
             return reply.error(Errno::EPERM);
         }
@@ -1384,6 +1416,7 @@ impl Filesystem for AivsFs {
     }
 
     fn link(&self, req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
+        let _g = OpStat::new(10);
         // A hard link is the same node index under a second name. cargo uplifts every final
         // artifact with hard links on *every* build, and rustc's incremental cache uses them too.
         let sh = &self.0;
@@ -1424,6 +1457,7 @@ impl Filesystem for AivsFs {
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+        let _g = OpStat::new(11);
         let sh = &self.0;
         let (ws, s) = tryr!(reply, self.sel(req, ino.0));
         let writable = flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
@@ -1495,6 +1529,7 @@ impl Filesystem for AivsFs {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _g = OpStat::new(12);
         let Some(h) = self.0.handles.lock().get(&fh.0).cloned() else { return reply.error(Errno::EBADF) };
         let mut buf = vec![0u8; size as usize];
         let mut n = 0;
@@ -1525,6 +1560,7 @@ impl Filesystem for AivsFs {
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _g = OpStat::new(13);
         let Some(h) = self.0.handles.lock().get(&fh.0).cloned() else { return reply.error(Errno::EBADF) };
         let Src::File(f) = &h.src else { return reply.error(Errno::EBADF) };
         if !h.writable {
@@ -1535,11 +1571,13 @@ impl Filesystem for AivsFs {
     }
 
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lo: LockOwner, reply: ReplyEmpty) {
+        let _g = OpStat::new(14);
         trace!("flush ino={:#x}", _ino.0);
         reply.ok();
     }
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _ds: bool, reply: ReplyEmpty) {
+        let _g = OpStat::new(15);
         reply.ok();
     }
 
@@ -1553,6 +1591,7 @@ impl Filesystem for AivsFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _g = OpStat::new(16);
         let sh = &self.0;
         let Some(h) = sh.handles.lock().remove(&fh.0) else { return reply.ok() };
         if h.writable {
@@ -1571,6 +1610,7 @@ impl Filesystem for AivsFs {
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _g = OpStat::new(17);
         let sh = &self.0;
         let mut entries: Vec<(u64, FileType, String)> =
             vec![(ino.0, FileType::Directory, ".".into()), (ino.0, FileType::Directory, "..".into())];
@@ -1604,6 +1644,7 @@ impl Filesystem for AivsFs {
     }
 
     fn readdir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let _g = OpStat::new(18);
         let Some(snap) = self.0.dir_snaps.lock().get(&fh.0).cloned() else { return reply.error(Errno::EBADF) };
         for (i, (ino, kind, name)) in snap.iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(*ino), (i + 1) as u64, *kind, name) {
@@ -1614,15 +1655,18 @@ impl Filesystem for AivsFs {
     }
 
     fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+        let _g = OpStat::new(19);
         self.0.dir_snaps.lock().remove(&fh.0);
         reply.ok();
     }
 
     fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        let _g = OpStat::new(20);
         reply.ok();
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _g = OpStat::new(21);
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(self.0.store.root.as_os_str().as_bytes()).unwrap();
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1633,6 +1677,7 @@ impl Filesystem for AivsFs {
     }
 
     fn setxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, value: &[u8], _flags: i32, _pos: u32, reply: ReplyEmpty) {
+        let _g = OpStat::new(22);
         let sh = &self.0;
         let name = name.to_string_lossy();
         let val = String::from_utf8_lossy(value).to_string();
@@ -1645,6 +1690,10 @@ impl Filesystem for AivsFs {
                         Some((n, b)) => eprintln!("aivs: gc removed {n} objects, {b} bytes"),
                         None => return reply.error(Errno::EBUSY),
                     }
+                    return reply.ok();
+                }
+                "user.aivs.stats" => {
+                    dump_op_stats();
                     return reply.ok();
                 }
                 "user.aivs.flush" => {
@@ -1694,6 +1743,7 @@ impl Filesystem for AivsFs {
         _owner: Owner,
         reply: ReplyCreate,
     ) {
+        let _g = OpStat::new(23);
         let sh = &self.0;
         let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = name.to_string_lossy();

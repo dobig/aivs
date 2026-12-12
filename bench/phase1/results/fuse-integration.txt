@@ -1,0 +1,53 @@
+== import --move
+  ok   native copy removed, .jj kept
+  ok   base content via ws
+  ok   big loose blob readable
+== stable path basics
+  ok   w1 sees its f
+  ok   w2 sees its f
+  ok   w2 d/x
+  ok   getcwd is the stable path
+  ok   symlink
+  ok   unregistered caller gets ENOENT
+  ok   env-less descendant via session ppid chain
+  ok   w2 does not see w1-only dir
+  ok   w1 sees w1-only dir
+== concurrent hammer: two workspaces walking the same paths
+  ok   w1 hammer: 0 wrong reads of 40000
+  ok   w2 hammer: 0 wrong reads of 40000
+== cwd stability while another workspace walks the same directories
+  ok   cwd=ws/d stays correct (193403 checks)
+  ok   cwd=ws stays correct (3696119 checks)
+== divergent types: dir in w1, file in w2 at the same path
+  ok   w2 creates a file where w1 has a dir
+  ok   w2 stat says regular file
+  ok   w1 still sees its dir
+  info w1 cwd inside a type-divergent dir while w2 reads its file there: 4213158 of 8426316 cwd checks failed
+  ok   w1 relative reads inside its dir still correct
+== rename and rmdir under the stable path
+  ok   renamed dir readable at new name
+  ok   old name gone
+  ok   rename visible via per-ws path
+  ok   recreated dir
+  ok   w2 never saw rb
+== workspace switch on exec (same pid)
+  ok   nested aivs run switches workspace
+== hard links: within a workspace and across workspaces
+  ok   hardlink shares writes
+  ok   cross-workspace link succeeds
+  ok   cross link content
+  ok   cross link keeps mtime
+  ok   readonly file refuses writes
+== snapshot workspace -> base, new ws from it
+  ok   w3 sees w1's edits
+== persistence across remount
+  ok   w2 content after remount
+  ok   hardlink restored after remount
+  ok   big file after remount
+== gc
+  ok   verify passes
+  ok   no garbage after gc
+  ok   no 4 KiB rounding for small objects (packed)
+== auto gc
+  ok   auto gc reclaimed garbage
+fails: 0

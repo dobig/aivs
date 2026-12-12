@@ -1,0 +1,40 @@
+[P0-clean-main-checkout] physical(du -s -B1 a/ = .git + main + worktrees + pnpm store): 857022464
+   apparent main: 333460679  
+   pnpm-store(disk):   main/.git(disk): 433303552
+   ws1-create: rc=0 1043 ms
+   ws1-install: rc=0 10761 ms
+   ws1-typecheck: rc=0 11639 ms
+   ws1-build: rc=0 5818 ms
+[P1-ws1-ready] physical(du -s -B1 a/ = .git + main + worktrees + pnpm store): 5263794176
+   apparent main: 333460679  
+   apparent ws1: 3286602456  
+   pnpm-store(disk): 2916339712  main/.git(disk): 437424128
+   ws2-create: rc=0 1013 ms
+   ws2-install: rc=0 671 ms
+   ws2-typecheck: rc=0 11569 ms
+   ws2-build: rc=0 5785 ms
+   ws3-create: rc=0 1013 ms
+   ws3-install: rc=0 670 ms
+   ws3-typecheck: rc=0 11662 ms
+   ws3-build: rc=0 5850 ms
+[P2-3ws-ready] physical(du -s -B1 a/ = .git + main + worktrees + pnpm store): 7450292224
+   apparent main: 333460679  
+   apparent ws1: 3286602456  
+   apparent ws2: 3266633206  
+   apparent ws3: 3266629112  
+   pnpm-store(disk): 2916339712  main/.git(disk): 445657088
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-retypecheck: rc=0 11595 ms
+   ws1-rebuild: rc=0 5840 ms
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+   ws2-retypecheck: rc=0 4570 ms
+   ws2-rebuild: rc=0 5802 ms
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+   ws3-retypecheck: rc=0 11568 ms
+   ws3-rebuild: rc=0 5909 ms
+[P3-3ws-edited-rebuilt] physical(du -s -B1 a/ = .git + main + worktrees + pnpm store): 7456043008
+   apparent main: 333460679  
+   apparent ws1: 3288277718  
+   apparent ws2: 3269012983  
+   apparent ws3: 3268304376  
+   pnpm-store(disk): 2916339712  main/.git(disk): 445657088

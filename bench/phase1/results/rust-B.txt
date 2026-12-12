@@ -1,0 +1,65 @@
+   clone: rc=0 266 ms  units=0
+   import: rc=0 12 ms  units=0
+   prep-create: rc=0 134 ms  units=0
+   prep-build: rc=0 7088 ms  units=147
+   prep-snapshot: rc=0 3 ms  units=0
+   prep-rm: rc=0 25 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B/): 1252478976
+   store: 1251426304 (objects 1236611072, packs 14807040, tmp 4096)  bases: 20480  ws hdr: 4096  base dir (.jj only): 1015808
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 93 ms  units=0
+   ws1-jjst: rc=0 10 ms  units=0
+   ws1-build: rc=0 112 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B/): 1252585472
+   store: 1251463168 (objects 1236611072, packs 14843904, tmp 4096)  bases: 20480  ws hdr: 8192  base dir (.jj only): 1081344
+   du: ws1                              1810        41.5 KB        37.4 KB           10
+   du: workspace-exclusive bytes (sum): 41.5 KB
+   ws2-create: rc=0 89 ms  units=0
+   ws2-jjst: rc=0 9 ms  units=0
+   ws2-build: rc=0 81 ms  units=0
+   ws3-create: rc=0 77 ms  units=0
+   ws3-jjst: rc=0 10 ms  units=0
+   ws3-build: rc=0 99 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B/): 1252732928
+   store: 1251471360 (objects 1236611072, packs 14852096, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1212416
+   du: ws1                              1810         2.2 KB         2.2 KB            6
+   du: ws2                              1810         2.2 KB         2.2 KB            6
+   du: ws3                              1810         2.2 KB         2.2 KB            6
+   du: workspace-exclusive bytes (sum): 6.7 KB
+   outputs (target/debug, excl. incremental/): 1288 files; differing ws1 vs ws2: 0, ws1 vs ws3: 0
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 785 ms  units=2
+   ws1-noop: rc=0 77 ms  units=0
+   ws2-rebuild: rc=0 532 ms  units=1
+   ws2-noop: rc=0 76 ms  units=0
+   ws3-rebuild: rc=0 704 ms  units=2
+   ws3-noop: rc=0 82 ms  units=0
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B/): 1657745408
+   store: 1656250368 (objects 1640804352, packs 15437824, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1445888
+   du: ws1                              1818       141.9 MB       122.7 KB           30
+   du: ws2                              1814       119.5 MB        94.5 KB           22
+   du: ws3                              1818       141.3 MB       122.7 KB           30
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   gc: rc=0 26 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B/): 1294938112
+   store: 1293438976 (objects 1280643072, packs 12787712, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1445888
+   du: ws1                              1818       141.9 MB       122.7 KB           30
+   du: ws2                              1814       119.5 MB        94.5 KB           22
+   du: ws3                              1818       141.3 MB       122.7 KB           30
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   verify: rc=0 67 ms  units=0
+   verify: unreferenced (garbage) 0 objects, 0.0 KB
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    8.9 KB
+   verify: bases:                 2 (logical 1.10 GB)
+   verify: workspaces:            3 (logical sum 3.52 GB)
+   verify: TOTAL logical 4.62 GB vs physical 1.29 GB  => 3.6x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: ws1                              1818       141.9 MB       122.7 KB           30
+   verify: ws2                              1814       119.5 MB        94.5 KB           22
+   verify: ws3                              1818       141.3 MB       122.7 KB           30
+   verify: workspace-exclusive bytes (sum): 402.7 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+done
