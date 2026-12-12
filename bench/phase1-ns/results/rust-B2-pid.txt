@@ -1,0 +1,67 @@
+   clone: rc=0 209 ms  units=0
+   import: rc=0 12 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B2/): 2445312
+   store: 1519616 (objects 610304, packs 901120, tmp 4096)  bases: 12288  ws hdr: 4096  base dir (.jj only): 897024
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 104 ms  units=0
+   ws1-jjst: rc=0 12 ms  units=0
+   ws1-build: rc=0 7105 ms  units=147
+[P1-ws1-ready] physical(du -x -s -B1 B2/): 1252638720
+   store: 1251602432 (objects 1236787200, packs 14807040, tmp 4096)  bases: 12288  ws hdr: 8192  base dir (.jj only): 1003520
+   du: ws1                              1810       888.1 MB       154.0 KB         1694
+   du: workspace-exclusive bytes (sum): 888.1 MB
+   ws2-create: rc=0 73 ms  units=0
+   ws2-jjst: rc=0 10 ms  units=0
+   ws2-build: rc=0 7066 ms  units=147
+   ws3-create: rc=0 77 ms  units=0
+   ws3-jjst: rc=0 10 ms  units=0
+   ws3-build: rc=0 7057 ms  units=147
+[P2-3ws-ready] physical(du -x -s -B1 B2/): 1288323072
+   store: 1287147520 (objects 1271668736, packs 15470592, tmp 4096)  bases: 12288  ws hdr: 16384  base dir (.jj only): 1134592
+   du: ws1                              1810        17.6 MB       154.0 KB          240
+   du: ws2                              1810        17.6 MB       153.8 KB          240
+   du: ws3                              1810        17.6 MB       153.8 KB          240
+   du: workspace-exclusive bytes (sum): 52.8 MB
+   outputs (target/debug, excl. incremental/): 1288 files; differing ws1 vs ws2: 2, ws1 vs ws3: 2
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 767 ms  units=2
+   ws1-noop: rc=0 79 ms  units=0
+   ws2-rebuild: rc=0 509 ms  units=1
+   ws2-noop: rc=0 75 ms  units=0
+   ws3-rebuild: rc=0 723 ms  units=2
+   ws3-noop: rc=0 100 ms  units=0
+   ws1-noop-counted: rc=0 115 ms  units=0
+   opstat lookup         9037 calls      12.4 ms
+   opstat getattr         303 calls       0.4 ms
+   opstat open            477 calls       0.9 ms
+   opstat read            393 calls       1.0 ms
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B2/): 1693392896
+   store: 1691979776 (objects 1675931648, packs 16039936, tmp 4096)  bases: 12288  ws hdr: 16384  base dir (.jj only): 1372160
+   du: ws1                              1818       151.1 MB       194.2 KB          254
+   du: ws2                              1814       137.0 MB       178.8 KB          250
+   du: ws3                              1818       150.4 MB       194.2 KB          254
+   du: workspace-exclusive bytes (sum): 438.5 MB
+   gc: rc=0 40 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B2/): 1212366848
+   store: 1210949632 (objects 1198055424, packs 12886016, tmp 4096)  bases: 12288  ws hdr: 16384  base dir (.jj only): 1372160
+   du: ws1                              1818       151.1 MB       194.2 KB          254
+   du: ws2                              1814       137.0 MB       178.8 KB          250
+   du: ws3                              1818       150.4 MB       194.2 KB          254
+   du: workspace-exclusive bytes (sum): 438.5 MB
+   verify: rc=0 65 ms  units=0
+   verify: unreferenced (garbage) 0 objects, 0.0 KB
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    4.7 KB
+   verify: bases:                 1 (logical 1.4 MB)
+   verify: workspaces:            3 (logical sum 3.52 GB)
+   verify: TOTAL logical 3.52 GB vs physical 1.21 GB  => 2.9x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: ws1                              1818       151.1 MB       194.2 KB          254
+   verify: ws2                              1814       137.0 MB       178.8 KB          250
+   verify: ws3                              1818       150.4 MB       194.2 KB          254
+   verify: workspace-exclusive bytes (sum): 438.5 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: pid (pid)
+done

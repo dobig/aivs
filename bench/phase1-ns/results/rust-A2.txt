@@ -1,0 +1,34 @@
+[P0-clean-main-checkout] physical(du -s -B1 a2/ = .git + main + worktrees incl. target/): 2494464
+   main: disk 1777664  target(disk) 
+   main/.git(disk): 712704
+   ws1-create: rc=0 9 ms  units=0
+   ws1-build: rc=0 6477 ms  units=147
+[P1-ws1-ready] physical(du -s -B1 a2/ = .git + main + worktrees incl. target/): 897576960
+   main: disk 1777664  target(disk) 
+   ws1: disk 895029248  target(disk) 893251584
+   main/.git(disk): 761856
+   ws2-create: rc=0 7 ms  units=0
+   ws2-build: rc=0 6449 ms  units=147
+   ws3-create: rc=0 8 ms  units=0
+   ws3-build: rc=0 6497 ms  units=147
+[P2-3ws-ready] physical(du -s -B1 a2/ = .git + main + worktrees incl. target/): 2687737856
+   main: disk 1777664  target(disk) 
+   ws1: disk 895029248  target(disk) 893251584
+   ws2: disk 895025152  target(disk) 893247488
+   ws3: disk 895037440  target(disk) 893259776
+   main/.git(disk): 851968
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 437 ms  units=2
+   ws1-noop: rc=0 49 ms  units=0
+   ws2-rebuild: rc=0 280 ms  units=1
+   ws2-noop: rc=0 46 ms  units=0
+   ws3-rebuild: rc=0 404 ms  units=2
+   ws3-noop: rc=0 46 ms  units=0
+[P3-3ws-edited-rebuilt] physical(du -s -B1 a2/ = .git + main + worktrees incl. target/): 2771427328
+   main: disk 1777664  target(disk) 
+   ws1: disk 927797248  target(disk) 926019584
+   ws2: disk 913780736  target(disk) 912003072
+   ws3: disk 927203328  target(disk) 925425664
+   main/.git(disk): 851968
