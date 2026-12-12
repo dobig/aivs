@@ -48,6 +48,10 @@ const ZERO: Duration = Duration::ZERO;
 const CALLER_TTL: Duration = Duration::from_secs(1);
 
 static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AIVS_TRACE").is_some());
+/// Test knob (AIVS_TEST_COMMIT_DELAY_MS): delay every background commit.
+static COMMIT_DELAY: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    Duration::from_millis(std::env::var("AIVS_TEST_COMMIT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+});
 macro_rules! trace {
     ($($a:tt)*) => { if *TRACE { eprintln!($($a)*); } };
 }
@@ -93,6 +97,8 @@ struct Handle {
     idx: u64,
     writable: bool,
     _backing: Option<Arc<BackingId>>,
+    /// Object this handle reads (Src::Obj): gc keeps it while the handle is open.
+    pin: Option<Hash>,
 }
 
 struct Job {
@@ -420,6 +426,9 @@ impl Shared {
 
     /// Hash an upper file and turn it into an object reference (or drop it on a dedup hit).
     fn commit(&self, job: Job) {
+        if *COMMIT_DELAY > Duration::ZERO {
+            std::thread::sleep(*COMMIT_DELAY); // test knob: widen the "still hashing" window
+        }
         let Ok((hash, len, data)) = Store::hash_file_keep(&job.path) else { return };
         let _g = self.gc_lock.read();
         let mut st = job.ws.st.lock();
@@ -488,13 +497,28 @@ impl Shared {
                 base::reachable(&self.store, r, &mut live)?;
             }
         }
-        let (n, b) = self.store.sweep(&live, min_dead_ratio)?;
+        // Open handles pin what they read, even after the name is gone (unlink, rename-over): an
+        // object handle pins its hash; an upper-file handle pins the file's inode, which becomes
+        // a loose object if the content is committed while the handle is open.
+        let mut pinned_files: HashSet<(u64, u64)> = HashSet::new();
+        let mut pinned = 0usize;
+        for h in self.handles.lock().values() {
+            if let Some(p) = h.pin {
+                pinned += live.insert(p) as usize;
+            }
+            if let Src::File(f) = &h.src {
+                if let Ok(md) = f.metadata() {
+                    pinned_files.insert((md.dev(), md.ino()));
+                }
+            }
+        }
+        let (n, b) = self.store.sweep(&live, min_dead_ratio, &pinned_files)?;
         self.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
         self.stats.gc_objects.fetch_add(n, Ordering::Relaxed);
         self.stats.gc_bytes.fetch_add(b, Ordering::Relaxed);
         let _ = fs::write(
             self.home.join("last-gc.json"),
-            format!("{{\"objects\":{n},\"bytes\":{b},\"live\":{},\"time\":{}}}", live.len(), now_ts().0),
+            format!("{{\"objects\":{n},\"bytes\":{b},\"live\":{},\"pinned_by_handles\":{pinned},\"time\":{}}}", live.len(), now_ts().0),
         );
         Ok(Some((n, b)))
     }
@@ -1464,7 +1488,7 @@ impl Filesystem for AivsFs {
         let trunc = flags.0 & libc::O_TRUNC != 0;
         let mut st = ws.st.lock();
         let (idx, _) = tryr!(reply, self.res(&mut st, s));
-        let (src, path, fopen) = if writable || trunc {
+        let (src, path, fopen, pin) = if writable || trunc {
             // No default_permissions on this mount: enforce the owner write bit ourselves.
             let perm = match st.get(idx) {
                 Some(NodeRef::Base(b, i)) => b.node(i).perm,
@@ -1478,7 +1502,7 @@ impl Filesystem for AivsFs {
             let f = tryr!(reply, OpenOptions::new().read(true).write(true).open(&p).map_err(errno));
             *st.writers.entry(idx).or_insert(0) += 1;
             ws.dirty.store(true, Ordering::Relaxed);
-            (Src::File(f), Some(p), FopenFlags::empty())
+            (Src::File(f), Some(p), FopenFlags::empty(), None)
         } else {
             let hash = match st.get(idx) {
                 Some(NodeRef::Base(b, i)) => match (b.node(i).kind, b.node(i).hash) {
@@ -1499,9 +1523,9 @@ impl Filesystem for AivsFs {
                         Obj::Loose(_) => Some(sh.store.loose_path(&h)),
                         _ => None,
                     };
-                    (Src::Obj(o), p, FopenFlags::FOPEN_KEEP_CACHE)
+                    (Src::Obj(o), p, FopenFlags::FOPEN_KEEP_CACHE, Some(h))
                 }
-                Err(p) => (Src::File(tryr!(reply, File::open(&p).map_err(errno))), Some(p), FopenFlags::empty()),
+                Err(p) => (Src::File(tryr!(reply, File::open(&p).map_err(errno))), Some(p), FopenFlags::empty(), None),
             }
         };
         drop(st);
@@ -1511,7 +1535,7 @@ impl Filesystem for AivsFs {
             }
             _ => None,
         };
-        let fh = sh.register_handle(Handle { src, ws: ws.clone(), idx, writable: writable || trunc, _backing: backing.clone() });
+        let fh = sh.register_handle(Handle { src, ws: ws.clone(), idx, writable: writable || trunc, _backing: backing.clone(), pin });
         match backing {
             Some(b) => reply.opened_passthrough(FileHandle(fh), fopen, &b),
             None => reply.opened(FileHandle(fh), fopen),
@@ -1770,7 +1794,7 @@ impl Filesystem for AivsFs {
         // Under the stable path a file dentry must be revalidated on every walk (TTL 0).
         let ttl = if stable.is_some() { ZERO } else { sh.opts.ttl };
         let backing = sh.backing_for(ws.slot, idx, &p, &f, &|f| reply.open_backing(f));
-        let fh = sh.register_handle(Handle { src: Src::File(f), ws: ws.clone(), idx, writable: true, _backing: backing.clone() });
+        let fh = sh.register_handle(Handle { src: Src::File(f), ws: ws.clone(), idx, writable: true, _backing: backing.clone(), pin: None });
         match backing {
             Some(b) => reply.created_passthrough(&ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty(), &b),
             None => reply.created(&ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty()),

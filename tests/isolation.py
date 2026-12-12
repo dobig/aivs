@@ -11,13 +11,16 @@ kernel page cache are exercised across workspace switches. Exit code = number of
 import hashlib, json, mmap, os, random, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AIVS = os.path.join(HERE, "target/release/aivs")
+AIVS = os.environ.get("AIVS_BIN", os.path.join(HERE, "target/release/aivs"))
+# Namespace mode needs the binary that the AppArmor userns profile is attached to.
+AIVS_NS = os.environ.get("AIVS_NS_BIN", os.path.expanduser("~/.local/bin/aivs"))
 W = os.path.abspath(sys.argv[1])
 HOME = os.path.join(W, "home")
 M = os.path.join(W, "mnt")
 ENV = dict(os.environ, AIVS_HOME=HOME, JJ_USER="iso", JJ_EMAIL="iso@localhost")
 FAILS = []
 RESULTS = []
+KINDS = ["perws", "stable"]  # + "ns" when the namespace mode is available (see main)
 
 
 def log(s):
@@ -81,10 +84,14 @@ for line in sys.stdin:
 class Agent:
     """A long-lived process whose stable path <mnt>/ws is workspace `ws`."""
 
-    def __init__(self, ws):
+    def __init__(self, ws, kind="stable"):
         self.ws = ws
         env = dict(ENV, AIVS_WORKSPACE=ws)
-        self.p = subprocess.Popen([sys.executable, "-u", "-c", AGENT], env=env, stdin=subprocess.PIPE,
+        cmd = [sys.executable, "-u", "-c", AGENT]
+        if kind == "ns":
+            # <mnt>/ws is a bind mount of <mnt>/<ws> in a private user+mount namespace
+            cmd = [AIVS_NS, "run", ws, "--mnt", M, "--mode", "ns", "--no-cd", "--"] + cmd
+        self.p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True)
 
     def do(self, code):
@@ -109,12 +116,12 @@ def gc_full():
 
 
 def path(kind, ws, rel):
-    return f"{M}/ws/{rel}" if kind == "stable" else f"{M}/{ws}/{rel}"
+    return f"{M}/{ws}/{rel}" if kind == "perws" else f"{M}/ws/{rel}"
 
 
 def read(kind, ws, rel):
-    if kind == "stable":
-        a = Agent(ws)
+    if kind != "perws":
+        a = Agent(ws, kind)
         try:
             return bytes.fromhex(a.do(f"r = open({path(kind, ws, rel)!r},'rb').read().hex()"))
         finally:
@@ -123,8 +130,8 @@ def read(kind, ws, rel):
 
 
 def write(kind, ws, rel, data):
-    if kind == "stable":
-        a = Agent(ws)
+    if kind != "perws":
+        a = Agent(ws, kind)
         try:
             a.do(f"open({path(kind, ws, rel)!r},'wb').write(bytes.fromhex({data.hex()!r}))")
         finally:
@@ -166,7 +173,7 @@ def setup():
 
 def t1_sequential():
     log("== 1. sequential: w1 writes X, then w2 writes Y")
-    for kind in ("perws", "stable"):
+    for kind in KINDS:
         f = f"seq-{kind}.txt" if False else "p.txt"
         X, Y = rnd(11, 5000), rnd(12, 7000)
         # restore originals first (previous kind's round)
@@ -174,7 +181,7 @@ def t1_sequential():
             write("perws", w, "p.txt", ORIG_P)
         write(kind, "w1", f, X)
         write(kind, "w2", f, Y)
-        for k2 in ("perws", "stable"):
+        for k2 in KINDS:
             check(f"1/{kind}: w1 sees X via {k2}", read(k2, "w1", f) == X)
             check(f"1/{kind}: w2 sees Y via {k2}", read(k2, "w2", f) == Y)
             check(f"1/{kind}: w3 (untouched) sees original via {k2}", read(k2, "w3", f) == ORIG_P)
@@ -190,7 +197,7 @@ def t2_concurrent():
 
     def worker(i, kind, rel, size, iters):
         ws = f"w{i}"
-        a = Agent(ws)
+        a = Agent(ws, kind)
         p = path(kind, ws, rel)
         try:
             last = None
@@ -212,7 +219,7 @@ def t2_concurrent():
         errors.clear()
         ts = []
         for i in ws_ids:
-            kind = "stable" if i % 2 == 0 else "perws"
+            kind = KINDS[i % len(KINDS)]
             t = threading.Thread(target=worker, args=(i, kind, rel, size, iters))
             t.start()
             ts.append(t)
@@ -225,10 +232,10 @@ def t2_concurrent():
         bad = []
         for i in ws_ids:
             want = sha(tagged(i, iters - 1, size))
-            for kind in ("perws", "stable"):
+            for kind in KINDS:
                 got = read(kind, f"w{i}", rel) if size < 1_000_000 else None
                 if got is None:
-                    a = Agent(f"w{i}")
+                    a = Agent(f"w{i}", kind)
                     got_h = a.do(f"r = hashlib.sha256(open({path(kind, f'w{i}', rel)!r},'rb').read()).hexdigest()[:16]")
                     a.close()
                 else:
@@ -244,7 +251,7 @@ def t3_same_content():
     log("== 3. same content written by two workspaces")
     S = rnd(31, 200_000)  # loose object
     s = rnd(32, 2_000)    # packed object
-    for kind in ("perws", "stable"):
+    for kind in KINDS:
         write(kind, "w1", "same.bin", S)
         write(kind, "w2", "same.bin", S)
         write(kind, "w1", "same.txt", s)
@@ -266,7 +273,7 @@ def t3_same_content():
 
 def t4_write_patterns():
     log("== 4. write patterns, each isolated per workspace")
-    for kind in ("perws", "stable"):
+    for kind in KINDS:
         for base_rel, orig in (("p.txt", None), ("q.bin", ORIG_Q)):
             # w4 mutates, w5 holds different content, w9 untouched (w6 was used by test 2)
             other = rnd(41, 12345)
@@ -274,7 +281,7 @@ def t4_write_patterns():
             ws = "w4"
             write("perws", ws, base_rel, ORIG_P if base_rel == "p.txt" else ORIG_Q)
             cur = ORIG_P if base_rel == "p.txt" else ORIG_Q
-            a = Agent(ws)
+            a = Agent(ws, kind)
             p = path(kind, ws, base_rel)
             pats = []
             # O_TRUNC overwrite
@@ -304,7 +311,7 @@ def t4_write_patterns():
             a.close()
             check(f"4/{kind}/{base_rel}: final content after all patterns", bytes.fromhex(got[2]) == cur)
             check(f"4/{kind}/{base_rel}: chmod/mtime applied in w4", got[0] == "0o600" and got[1] == 1000000000, str(got[:2]))
-            for k2 in ("perws", "stable"):
+            for k2 in KINDS:
                 check(f"4/{kind}/{base_rel}: w5 keeps its own content (via {k2})", read(k2, "w5", base_rel) == other)
                 check(f"4/{kind}/{base_rel}: w9 untouched (via {k2})", read(k2, "w9", base_rel) == (ORIG_P if base_rel == "p.txt" else ORIG_Q))
             st6 = os.stat(path("perws", "w9", base_rel))
@@ -314,7 +321,7 @@ def t4_write_patterns():
         # delete P in w4 while w5 (and w4 itself) keep it open and read
         write("perws", "w5", "p.txt", b"w5 data that stays readable")
         write("perws", "w4", "p.txt", b"w4 data, unlinked while open")
-        a4, a5 = Agent("w4"), Agent("w5")
+        a4, a5 = Agent("w4", kind), Agent("w5", kind)
         a5.do(f"fh = open({path(kind, 'w5', 'p.txt')!r},'rb')")
         a4.do(f"fh = open({path(kind, 'w4', 'p.txt')!r},'rb')")
         a4.do(f"os.unlink({path(kind, 'w4', 'p.txt')!r})")
@@ -331,7 +338,7 @@ def t4_write_patterns():
             write("perws", "w4", "u.txt", b"unlink me")
             if committed:
                 time.sleep(3)  # let the background hasher commit it
-            a4 = Agent("w4")
+            a4 = Agent("w4", kind)
             res = a4.do(f"fd = os.open({path(kind, 'w4', 'u.txt')!r}, os.O_RDWR); os.unlink({path(kind, 'w4', 'u.txt')!r});"
                         f" os.ftruncate(fd, 2); os.lseek(fd, 0, 0); d = os.read(fd, 10); os.close(fd); r = d.decode()")
             a4.close()
@@ -342,12 +349,12 @@ def t4_write_patterns():
 
 def t5_open_handles_and_page_cache():
     log("== 5. open handles and page cache across workspaces")
-    for kind in ("perws", "stable"):
+    for kind in KINDS:
         for rel in ("p.txt", "q.bin"):
             d1, d2 = rnd(51, 40_000 if rel == "p.txt" else 2_000_000), rnd(52, 40_000 if rel == "p.txt" else 2_000_000)
             write("perws", "w7", rel, d1)
             write("perws", "w8", rel, ORIG_P)
-            a7, a8 = Agent("w7"), Agent("w8")
+            a7, a8 = Agent("w7", kind), Agent("w8", kind)
             p7, p8 = path(kind, "w7", rel), path(kind, "w8", rel)
             a7.do(f"fh = open({p7!r},'rb'); first = fh.read(); f2 = open({p7!r},'rb'); mm = mmap.mmap(f2.fileno(), 0, prot=mmap.PROT_READ)")
             a8.do(f"open({p8!r},'wb').write(bytes.fromhex({d2.hex()!r}))")
@@ -366,7 +373,7 @@ def t5_open_handles_and_page_cache():
             check(f"5/{kind}/{rel}: w8 sees its own write", h8 == sha(d2))
         # page cache in the other direction: w8 reads (fills cache), w7 writes, w8 re-reads
         write("perws", "w7", "p.txt", b"w7 v1"); write("perws", "w8", "p.txt", b"w8 v1")
-        a7, a8 = Agent("w7"), Agent("w8")
+        a7, a8 = Agent("w7", kind), Agent("w8", kind)
         r1 = a8.do(f"r = open({path(kind, 'w8', 'p.txt')!r},'rb').read().decode()")
         a7.do(f"open({path(kind, 'w7', 'p.txt')!r},'wb').write(b'w7 v2 longer content')")
         r2 = a8.do(f"r = open({path(kind, 'w8', 'p.txt')!r},'rb').read().decode()")
@@ -403,7 +410,7 @@ def t6_hash_race_and_gc():
     t.start()
     try:
         bad = []
-        for kind in ("perws", "stable"):
+        for kind in KINDS:
             for it in range(6):
                 v1a, v2, v1b = rnd(600 + it, 32 << 20), rnd(700 + it, 32 << 20), rnd(800 + it, 5000)
                 # w1 writes, then immediately w2 and w1 again (before the 32 MB hash can finish)
@@ -417,7 +424,7 @@ def t6_hash_race_and_gc():
         # Let all commits finish while gc keeps running, then check again.
         flush()
         time.sleep(1.5)
-        for kind in ("perws", "stable"):
+        for kind in KINDS:
             g1, g2 = read(kind, "w1", "race.bin"), read(kind, "w2", "race.bin")
             if g1 != rnd(805, 5000) or g2 != rnd(705, 32 << 20):
                 bad.append((kind, "final"))
@@ -450,6 +457,11 @@ def t7_jj():
     d1 = sh("jj", "diff", "--git", cwd=f"{M}/j1")
     d2 = sh("jj", "diff", "--git", env=dict(ENV, AIVS_WORKSPACE="j2"), cwd=f"{M}/ws")
     d3 = sh("jj", "diff", "--stat", env=dict(ENV, AIVS_WORKSPACE="j3"), cwd=f"{M}/ws")
+    if "ns" in KINDS:
+        d2n = sh(AIVS_NS, "run", "j2", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--git")
+        d3n = sh(AIVS_NS, "run", "j3", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--stat")
+        check("7/ns: j2's jj diff in the namespace mode equals the pid-mode one", d2n == d2, d2n)
+        check("7/ns: untouched j3 has no changes in the namespace mode", "0 files changed" in d3n or d3n.strip() == "", d3n)
     log("    jj diff in j1:\n      " + "\n      ".join(d1.strip().splitlines()))
     log("    jj diff in j2 (run at the stable path):\n      " + "\n      ".join(d2.strip().splitlines()))
     check("7: j1's jj diff shows only j1's change", "+line2 changed by j1" in d1 and "j2" not in d1 and d1.count("diff --git") == 1)
@@ -477,11 +489,111 @@ def t7_jj():
     verify_ok("7")
 
 
+NS_PROBE = r"""
+import os, sys, json, hashlib
+p = os.environ["AIVS_MNT"] + "/ws/p.txt"
+st = os.stat(p)
+print(json.dumps({"mode": os.environ.get("AIVS_MODE"), "cwd": os.getcwd(), "uid": os.getuid(), "gid": os.getgid(),
+                  "st_uid": st.st_uid, "st_gid": st.st_gid, "data": open(p, "rb").read().hex(),
+                  "userns": os.readlink("/proc/self/ns/user"), "mntns": os.readlink("/proc/self/ns/mnt")}))
+"""
+
+
+def ns_json(ws, *extra, binary=None, mode="ns"):
+    r = subprocess.run([binary or AIVS_NS, "run", ws, "--mnt", M, "--mode", mode, *extra, "--", sys.executable, "-c", NS_PROBE],
+                       env=ENV, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr)
+    return json.loads(r.stdout.strip().splitlines()[-1]), r.stderr
+
+
+def t8_ns():
+    log("== 8. namespace mode: visibility, ownership, lifetime, nesting, fallback")
+    if "ns" not in KINDS:
+        check("8: namespace mode available", False, "aivs run --mode ns failed (AppArmor userns profile not loaded?)")
+        return
+    write("perws", "w1", "p.txt", b"w1 ns data"); write("perws", "w2", "p.txt", b"w2 ns data")
+    j, _ = ns_json("w1")
+    check("8: AIVS_MODE=ns, cwd is <mnt>/ws", j["mode"] == "ns" and j["cwd"] == f"{M}/ws", str(j))
+    check("8: own uid/gid unchanged inside (1:1 map) and files owned by the caller",
+          j["uid"] == os.getuid() and j["gid"] == os.getgid() and j["st_uid"] == os.getuid() and j["st_gid"] == os.getgid(), str(j))
+    check("8: private user and mount namespaces", j["userns"] != os.readlink("/proc/self/ns/user") and j["mntns"] != os.readlink("/proc/self/ns/mnt"))
+    check("8: w1 sees w1's data at <mnt>/ws", bytes.fromhex(j["data"]) == b"w1 ns data")
+    # outside: no mount leaked, <mnt>/ws still pid-resolved (ENOENT for an unregistered process)
+    a1 = Agent("w1", "ns")
+    a1.do("r = 0")
+    leaked = f" {M}/ws " in open("/proc/self/mountinfo").read()
+    r = subprocess.run(["cat", f"{M}/ws/p.txt"], env={k: v for k, v in ENV.items() if k != "AIVS_WORKSPACE"}, capture_output=True)
+    check("8: the bind mount is invisible outside (mountinfo) while a ns agent runs", not leaked)
+    check("8: outside, an unregistered process gets ENOENT at <mnt>/ws (pid mode unchanged)", r.returncode != 0 and b"No such file" in r.stderr, r.stderr)
+    check("8: outside, a pid-mode w2 process sees w2 at <mnt>/ws concurrently", read("stable", "w2", "p.txt") == b"w2 ns data")
+    # two ns agents hammer the same path concurrently
+    a2 = Agent("w2", "ns")
+    errs = []
+
+    def hammer(a, want, n=3000):
+        got = a.do(f"r = sum(1 for _ in range({n}) if open({M + '/ws/p.txt'!r},'rb').read() != {want!r})")
+        if got:
+            errs.append((a.ws, got))
+    ts = [threading.Thread(target=hammer, args=(a1, b"w1 ns data")), threading.Thread(target=hammer, args=(a2, b"w2 ns data"))]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    check("8: two ns agents (w1, w2) at the same stable path: 2 x 3000 concurrent reads, 0 foreign", not errs, str(errs))
+    a1.do(f"open({M + '/ws/p.txt'!r},'wb').write(b'w1 rewrote in ns')")
+    check("8: a write in ns w1 lands in w1 only", read("perws", "w1", "p.txt") == b"w1 rewrote in ns" and
+          a2.do(f"r = open({M + '/ws/p.txt'!r},'rb').read().decode()") == "w2 ns data")
+    a1.close(); a2.close()
+    # nesting: inside ns w1, aivs run w2 sees w2; the outer view is unchanged afterwards
+    out = subprocess.run([AIVS_NS, "run", "w1", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
+                          f"cat {M}/ws/p.txt; echo; {AIVS_NS} run w2 -- cat {M}/ws/p.txt; echo; cat {M}/ws/p.txt; echo $AIVS_MODE"],
+                         env=ENV, capture_output=True, text=True)
+    check("8: nested aivs run (w1 -> w2 -> back): each level sees its own workspace",
+          out.stdout.split("\n")[:4] == ["w1 rewrote in ns", "w2 ns data", "w1 rewrote in ns", "ns"], out.stdout + out.stderr)
+    # lifetime: a detached daemon keeps the namespace (and the workspace view) after aivs run exits
+    res = os.path.join(W, "ns-daemon.out")
+    if os.path.exists(res):
+        os.unlink(res)
+    subprocess.run([AIVS_NS, "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
+                    f"setsid sh -c 'sleep 1.5; cat {M}/ws/p.txt > {res}.tmp; mv {res}.tmp {res}' </dev/null >/dev/null 2>&1 &"],
+                   env=ENV, check=True)
+    for _ in range(100):
+        if os.path.exists(res):
+            break
+        time.sleep(0.1)
+    check("8: a daemonized child (setsid, reparented) still sees its workspace after aivs run exited",
+          os.path.exists(res) and open(res, "rb").read() == b"w2 ns data")
+    # fallback: a binary the AppArmor profile does not cover falls back to pid mode, loudly
+    if os.path.realpath(AIVS) != os.path.realpath(AIVS_NS):
+        try:
+            j, err = ns_json("w2", binary=AIVS, mode="auto")
+            restricted = open("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read().strip() == "1"
+            if restricted:
+                check("8: auto mode falls back to pid mode with a message when userns is denied",
+                      j["mode"] == "pid" and "falling back to pid mode" in err and bytes.fromhex(j["data"]) == b"w2 ns data", err + str(j))
+            else:
+                log("    (userns unrestricted here: fallback not exercised)")
+        except Exception as e:
+            check("8: auto-mode fallback", False, repr(e))
+    j, err = ns_json("w2", mode="pid")
+    check("8: --mode pid still works", j["mode"] == "pid" and bytes.fromhex(j["data"]) == b"w2 ns data", err)
+    r = subprocess.run([AIVS_NS, "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c", f"ls {M}/ws/ >/dev/null && {AIVS_NS} gc --mnt {M} --full >/dev/null && echo ok"],
+                       env=ENV, capture_output=True, text=True)
+    check("8: daemon control (aivs gc via setxattr) works from inside the namespace", r.stdout.strip() == "ok", r.stderr)
+    write("perws", "w1", "p.txt", ORIG_P); write("perws", "w2", "p.txt", ORIG_P)
+    verify_ok("8")
+
+
 def main():
     daemon = setup()
+    r = subprocess.run([AIVS_NS, "run", "w1", "--mnt", M, "--mode", "ns", "--", "true"], env=ENV, capture_output=True, text=True)
+    if r.returncode == 0:
+        KINDS.append("ns")
+        log(f"namespace mode available ({AIVS_NS}): access paths = {KINDS}")
+    else:
+        log(f"!! namespace mode NOT available: {r.stderr.strip()}")
     try:
         for t in (t1_sequential, t2_concurrent, t3_same_content, t4_write_patterns, t5_open_handles_and_page_cache,
-                  t6_hash_race_and_gc, t7_jj):
+                  t6_hash_race_and_gc, t7_jj, t8_ns):
             try:
                 t()
             except Exception as e:

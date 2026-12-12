@@ -1,5 +1,6 @@
 mod base;
 mod fs;
+mod nsrun;
 mod reflink;
 mod store;
 mod tree;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::{Hash, Place, Store};
 
-const USAGE: &str = "aivs — incremental agent workspaces (phase 1)
+const USAGE: &str = "aivs — incremental agent workspaces (phase 1-ns)
 
 USAGE:
   aivs import <base-name> <dir> [--jj] [--move]
@@ -22,10 +23,14 @@ USAGE:
                    [--stable-dir-ttl SECS (default 0 = strict)] [--passthrough] [--no-writeback]
   aivs new <ws> --mnt <mnt> --base <base> [--jj-repo <dir>]
   aivs rm <ws> --mnt <mnt> [--jj-repo <dir>]
-  aivs run <ws> [--mnt <mnt>] [--cd <subdir>] -- <cmd> [args..]
-                                             run a command whose stable path <mnt>/ws is <ws>
-                                             (sets AIVS_WORKSPACE, registers the session, cd's there)
-  aivs shell <ws> [--mnt <mnt>]              same, with $SHELL
+  aivs run <ws> [--mnt <mnt>] [--cd <subdir>] [--mode auto|ns|pid] -- <cmd> [args..]
+                                             run a command whose stable path <mnt>/ws is <ws>, cd'd there.
+                                             ns: private user+mount namespace with <mnt>/<ws> bind-mounted
+                                                 on <mnt>/ws (fast, kernel caches work normally)
+                                             pid: the daemon resolves <mnt>/ws per caller (AIVS_WORKSPACE /
+                                                 registered session); slower path walks
+                                             auto (default, or $AIVS_RUN_MODE): ns if possible, else pid
+  aivs shell <ws> [--mnt <mnt>] [--mode ..]  same, with $SHELL
   aivs snapshot <ws> <new-base> --mnt <mnt>  freeze a workspace into a base (zero copy)
   aivs gc [--mnt <mnt>] [--full]             mark & sweep now (the daemon also does it automatically)
   aivs verify [--mnt <mnt>]                  prove the dedup invariant, report logical vs physical
@@ -60,7 +65,7 @@ fn parse(args: &[String]) -> Args {
             break;
         }
         if let Some(k) = a.strip_prefix("--") {
-            let takes_val = !matches!(k, "jj" | "passthrough" | "writeback" | "no-writeback" | "move" | "full");
+            let takes_val = !matches!(k, "jj" | "passthrough" | "writeback" | "no-writeback" | "move" | "full" | "no-cd");
             if takes_val && i + 1 < args.len() {
                 flags.insert(k.to_string(), args[i + 1].clone());
                 i += 2;
@@ -217,7 +222,7 @@ fn main() -> Result<()> {
         }
         "run" | "shell" => {
             use std::os::unix::process::CommandExt;
-            let [wsn] = &a.pos[..] else { bail!("usage: aivs run <ws> [--mnt M] -- <cmd>") };
+            let [wsn] = &a.pos[..] else { bail!("usage: aivs run <ws> [--mnt M] [--mode auto|ns|pid] -- <cmd>") };
             let mut cmdv = a.rest.clone();
             if argv[0] == "shell" || cmdv.is_empty() {
                 cmdv = vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())];
@@ -227,11 +232,46 @@ fn main() -> Result<()> {
             if let Some(mnt) = mnt_flag(&a) {
                 let mnt = std::fs::canonicalize(mnt)?;
                 cmd.env("AIVS_MNT", &mnt);
-                // Register this pid (it stays the same across exec) as a session root, so that
-                // descendants that drop the environment are still resolved via their ppid chain.
-                setxattr(&mnt, "user.aivs.session", &format!("{} {wsn}", std::process::id()))
-                    .with_context(|| format!("register session for workspace {wsn}"))?;
-                let mut dir = mnt.join("ws");
+                let want = a.flags.get("mode").cloned().or_else(|| std::env::var("AIVS_RUN_MODE").ok()).unwrap_or_else(|| "auto".into());
+                let stable = mnt.join(a.flags.get("stable-name").map(|s| s.as_str()).unwrap_or("ws"));
+                let src = mnt.join(wsn);
+                if wsn.is_empty() || wsn.contains('/') || Some(wsn.as_str()) == stable.file_name().and_then(|n| n.to_str()) {
+                    bail!("invalid workspace name {wsn:?}");
+                }
+                if !src.is_dir() {
+                    bail!("no workspace {wsn} under {}", mnt.display());
+                }
+                let quiet = std::env::var_os("AIVS_QUIET").is_some();
+                let mode = match want.as_str() {
+                    "pid" => "pid",
+                    "ns" | "auto" => match nsrun::enter(&src, &stable) {
+                        Ok(()) => "ns",
+                        Err(e) if want == "ns" => bail!("namespace mode failed: {e}. {}", nsrun::hint(&e)),
+                        Err(e) => {
+                            if !quiet {
+                                eprintln!(
+                                    "aivs: namespace mode unavailable ({e}); falling back to pid mode \
+                                     (correct, but path lookups under {} are slower). {}",
+                                    stable.display(),
+                                    nsrun::hint(&e)
+                                );
+                            }
+                            "pid"
+                        }
+                    },
+                    m => bail!("unknown --mode {m} (auto|ns|pid)"),
+                };
+                if std::env::var_os("AIVS_VERBOSE").is_some() {
+                    eprintln!("aivs: running in {mode} mode: {} is workspace {wsn}", stable.display());
+                }
+                cmd.env("AIVS_MODE", mode);
+                if mode == "pid" {
+                    // Register this pid (it stays the same across exec) as a session root, so that
+                    // descendants that drop the environment are still resolved via their ppid chain.
+                    setxattr(&mnt, "user.aivs.session", &format!("{} {wsn}", std::process::id()))
+                        .with_context(|| format!("register session for workspace {wsn}"))?;
+                }
+                let mut dir = stable.clone();
                 if let Some(sub) = a.flags.get("cd") {
                     dir = dir.join(sub);
                 }
@@ -264,7 +304,7 @@ fn main() -> Result<()> {
                 for w in ws::list_ws_headers(&h)? {
                     base::reachable(&store, &store::unhex(&w.root).unwrap(), &mut live)?;
                 }
-                let (n, b) = store.sweep(&live, ratio)?;
+                let (n, b) = store.sweep(&live, ratio, &HashSet::new())?;
                 println!("{{\"objects\":{n},\"bytes\":{b}}}");
             }
         }

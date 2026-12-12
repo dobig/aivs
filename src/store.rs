@@ -146,6 +146,8 @@ pub struct ObjInfo {
     /// Bytes this object occupies on disk (blocks for loose files, record length for packed).
     pub alloc: u64,
     pub place: Place,
+    /// (st_dev, st_ino) of a loose object file ((0, 0) for packed objects).
+    pub file_id: (u64, u64),
 }
 
 pub struct PackStat {
@@ -472,11 +474,11 @@ impl Store {
                 let name = format!("{prefix}{}", f.file_name().to_string_lossy());
                 let md = f.metadata()?;
                 let h = unhex(&name).unwrap_or([0u8; 32]); // malformed name: verify flags it
-                out.push(ObjInfo { hash: h, len: md.len(), alloc: md.blocks() * 512, place: Place::Loose(f.path()) });
+                out.push(ObjInfo { hash: h, len: md.len(), alloc: md.blocks() * 512, place: Place::Loose(f.path()), file_id: (md.dev(), md.ino()) });
             }
         }
         for (h, l) in self.inner.read().index.iter() {
-            out.push(ObjInfo { hash: *h, len: l.len as u64, alloc: l.len as u64, place: Place::Packed(*l) });
+            out.push(ObjInfo { hash: *h, len: l.len as u64, alloc: l.len as u64, place: Place::Packed(*l), file_id: (0, 0) });
         }
         Ok(out)
     }
@@ -497,13 +499,15 @@ impl Store {
 
     /// Delete every object whose hash is not in `live`: loose files are removed, packs whose dead
     /// fraction is at least `min_dead_ratio` (or that hold >= 32 MB of dead bytes) are compacted.
+    /// Loose object files whose (dev, ino) is in `pinned_files` are kept even if unreferenced:
+    /// an open handle still reads that inode (an upper file that was renamed into the store).
     /// Returns (objects removed, bytes freed on disk).
-    pub fn sweep(&self, live: &HashSet<Hash>, min_dead_ratio: f64) -> io::Result<(u64, u64)> {
+    pub fn sweep(&self, live: &HashSet<Hash>, min_dead_ratio: f64, pinned_files: &HashSet<(u64, u64)>) -> io::Result<(u64, u64)> {
         let mut n = 0u64;
         let mut bytes = 0u64;
         for o in self.list_objects()? {
             if let Place::Loose(p) = &o.place {
-                if !live.contains(&o.hash) {
+                if !live.contains(&o.hash) && !pinned_files.contains(&o.file_id) {
                     fs::remove_file(p)?;
                     n += 1;
                     bytes += o.alloc;
@@ -630,7 +634,7 @@ mod tests {
         assert_eq!(st2.list_objects().unwrap().len(), 2);
         assert_eq!(st2.dup_records(), 0);
         // Unreferenced objects are swept (loose deleted, pack compacted away).
-        let (n, _) = st.sweep(&HashSet::new(), 0.0).unwrap();
+        let (n, _) = st.sweep(&HashSet::new(), 0.0, &HashSet::new()).unwrap();
         assert_eq!(n, 2);
         assert_eq!(st.list_objects().unwrap().len(), 0);
         assert!(st.pack_stats().is_empty());
@@ -654,7 +658,7 @@ mod tests {
         }
         // An object opened before compaction stays readable afterwards (fd kept).
         let early = st.open_obj(&all[0].0).unwrap();
-        let (n, _) = st.sweep(&keep, 0.1).unwrap();
+        let (n, _) = st.sweep(&keep, 0.1, &HashSet::new()).unwrap();
         assert_eq!(n as usize, 200 - keep.len());
         for (h, data) in &all {
             if keep.contains(h) {
