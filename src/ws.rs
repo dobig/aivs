@@ -4,11 +4,18 @@
 //! Node indices `< OWN_START` refer to base nodes; an index is only present in `nodes` once it
 //! has been modified in this workspace (attrs, content, or directory entries). New files and
 //! dirs get indices `>= OWN_START`. Creating a workspace is therefore O(1).
+//!
+//! Persistence: a workspace is saved as the root hash of a Merkle tree of its whole view
+//! (`ws/<name>.ws` is a tiny header). Unmodified base directories reuse the base's tree hashes and
+//! identical subtrees in different workspaces are the same objects, so an unedited workspace costs
+//! one small root tree. Loading diffs the saved tree against the base and only materializes the
+//! subtrees that differ.
 
 use crate::base::{Base, KIND_DIR, KIND_FILE, KIND_SYMLINK};
-use crate::store::{hex, unhex, Hash};
+use crate::store::{hash_bytes, hex, unhex, Hash, Store};
+use crate::tree::{self, Entry, Target};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +26,7 @@ pub const ROOT_IDX: u64 = 0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
-    /// Committed, immutable blob in the CAS.
+    /// Committed, immutable object in the CAS.
     Blob(Hash),
     /// Mutable upper file in store/tmp; `generation` bumps on every open-for-write / truncate.
     Upper { path: PathBuf, generation: u64 },
@@ -48,34 +55,36 @@ impl Node {
     }
 }
 
-fn one() -> u32 {
-    1
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WsHeader {
+    pub name: String,
+    pub base: Option<String>,
+    /// Root tree of the saved view.
+    pub root: String,
+    /// Save time (used as the mtime of directories on load).
+    pub saved: i64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct NodeDisk {
-    #[serde(default = "one")]
-    nlink: u32,
-    perm: u16,
-    mtime_s: i64,
-    mtime_ns: u32,
-    size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    blob: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    upper: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dir: Option<BTreeMap<String, u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    symlink: Option<String>,
+pub fn ws_header_path(home: &Path, name: &str) -> PathBuf {
+    home.join("ws").join(format!("{name}.ws"))
 }
 
-#[derive(Serialize, Deserialize)]
-struct WsDisk {
-    name: String,
-    base: Option<String>,
-    next_idx: u64,
-    nodes: Vec<(u64, NodeDisk)>,
+pub fn read_ws_header(path: &Path) -> io::Result<WsHeader> {
+    serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
+}
+
+pub fn list_ws_headers(home: &Path) -> io::Result<Vec<WsHeader>> {
+    let mut v = vec![];
+    if let Ok(rd) = fs::read_dir(home.join("ws")) {
+        for e in rd {
+            let p = e?.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("ws") {
+                v.push(read_ws_header(&p)?);
+            }
+        }
+    }
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(v)
 }
 
 pub struct WsState {
@@ -86,6 +95,10 @@ pub struct WsState {
     /// Open writable handles per node (runtime only).
     pub writers: HashMap<u64, u32>,
     pub deleted: bool,
+    /// Root tree of the last save (objects reachable from it must survive gc).
+    pub saved_root: Option<Hash>,
+    /// Stable-path directory id -> node index cache (cleared when directories move or vanish).
+    pub vid_memo: HashMap<u64, u64>,
 }
 
 /// Borrowed view of a node, whether base-backed or overridden.
@@ -119,6 +132,8 @@ impl WsState {
             next_idx: OWN_START,
             writers: HashMap::new(),
             deleted: false,
+            saved_root: None,
+            vid_memo: HashMap::new(),
         }
     }
 
@@ -153,12 +168,9 @@ impl WsState {
                 Content::Dir(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                 _ => vec![],
             },
-            Some(NodeRef::Base(b, i)) => b
-                .node(i)
-                .children
-                .iter()
-                .map(|&c| (b.node(c).name.clone(), c as u64))
-                .collect(),
+            Some(NodeRef::Base(b, i)) => {
+                b.node(i).children.iter().map(|&c| (b.node(c).name.clone(), c as u64)).collect()
+            }
             None => vec![],
         }
     }
@@ -172,11 +184,9 @@ impl WsState {
             }
             let bn = b.node(idx as u32);
             let content = match bn.kind {
-                KIND_DIR => Content::Dir(
-                    bn.children.iter().map(|&c| (b.node(c).name.clone(), c as u64)).collect(),
-                ),
+                KIND_DIR => Content::Dir(bn.children.iter().map(|&c| (b.node(c).name.clone(), c as u64)).collect()),
                 KIND_SYMLINK => Content::Symlink(bn.target.clone().unwrap_or_default()),
-                _ => Content::Blob(b.hashes[idx as usize].expect("base file without hash")),
+                _ => Content::Blob(bn.hash.expect("base file without hash")),
             };
             self.nodes.insert(
                 idx,
@@ -198,6 +208,7 @@ impl WsState {
         let base_root: Vec<(String, u64)> =
             base.node(0).children.iter().map(|&c| (base.node(c).name.clone(), c as u64)).collect();
         self.base = Some(base);
+        self.vid_memo.clear();
         if let Some(Node { content: Content::Dir(m), .. }) = self.nodes.get_mut(&ROOT_IDX) {
             for (n, c) in base_root {
                 m.entry(n).or_insert(c);
@@ -205,7 +216,7 @@ impl WsState {
         }
     }
 
-    /// Blob hashes referenced by overridden nodes of this workspace.
+    /// Object hashes referenced by overridden file nodes of this workspace.
     pub fn own_blobs(&self) -> impl Iterator<Item = &Hash> {
         self.nodes.values().filter_map(|n| match &n.content {
             Content::Blob(h) => Some(h),
@@ -214,8 +225,8 @@ impl WsState {
     }
 
     /// Base directories that have an overridden node somewhere below them.
-    fn hot_base_dirs(&self) -> std::collections::HashSet<u32> {
-        let mut hot = std::collections::HashSet::new();
+    fn hot_base_dirs(&self) -> HashSet<u32> {
+        let mut hot = HashSet::new();
         if let Some(b) = &self.base {
             for &idx in self.nodes.keys() {
                 if idx < OWN_START && (idx as usize) < b.len() {
@@ -229,19 +240,21 @@ impl WsState {
         hot
     }
 
-    /// Visit every regular file visible in this workspace that is overridden here
-    /// (callback gets the node); returns the total logical size of the view.
-    fn walk_view(&self, on_own_file: &mut dyn FnMut(&Node)) -> u64 {
+    /// Logical size: sum of regular file sizes visible in this workspace.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn logical_size(&self) -> u64 {
         let hot = self.hot_base_dirs();
         let mut total = 0u64;
         let mut stack = vec![ROOT_IDX];
+        let mut seen = HashSet::new();
         while let Some(idx) = stack.pop() {
             match self.get(idx) {
                 Some(NodeRef::Own(n)) => match &n.content {
                     Content::Dir(m) => stack.extend(m.values().copied()),
                     Content::Blob(_) | Content::Upper { .. } => {
-                        total += n.size;
-                        on_own_file(n);
+                        if seen.insert(idx) {
+                            total += n.size;
+                        }
                     }
                     Content::Symlink(_) => {}
                 },
@@ -258,81 +271,308 @@ impl WsState {
         total
     }
 
-    /// Logical size: sum of regular file sizes visible in this workspace.
-    pub fn logical_size(&self) -> u64 {
-        self.walk_view(&mut |_| {})
-    }
-
-    /// Blobs reachable in this workspace's view through overridden file nodes.
-    pub fn reachable_own_blobs(&self) -> Vec<(Hash, u64)> {
-        let mut out = Vec::new();
-        self.walk_view(&mut |n| {
-            if let Content::Blob(h) = &n.content {
-                out.push((*h, n.size));
-            }
-        });
-        out
-    }
-
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let disk = WsDisk {
-            name: self.name.clone(),
-            base: self.base.as_ref().map(|b| b.disk.name.clone()),
-            next_idx: self.next_idx,
-            nodes: self
-                .nodes
-                .iter()
-                .map(|(&i, n)| {
-                    let mut d = NodeDisk {
-                        nlink: n.nlink,
-                        perm: n.perm,
-                        mtime_s: n.mtime_s,
-                        mtime_ns: n.mtime_ns,
-                        size: n.size,
-                        blob: None,
-                        upper: None,
-                        dir: None,
-                        symlink: None,
-                    };
-                    match &n.content {
-                        Content::Blob(h) => d.blob = Some(hex(h)),
-                        Content::Upper { path, .. } => d.upper = Some(path.to_string_lossy().to_string()),
-                        Content::Dir(m) => d.dir = Some(m.clone()),
-                        Content::Symlink(t) => d.symlink = Some(t.clone()),
-                    }
-                    (i, d)
-                })
-                .collect(),
-        };
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec(&disk).map_err(io::Error::other)?)?;
-        fs::rename(tmp, path)
-    }
-
-    pub fn load(path: &Path, get_base: &mut dyn FnMut(&str) -> io::Result<Arc<Base>>) -> io::Result<WsState> {
-        let disk: WsDisk = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
-        let base = match &disk.base {
-            Some(b) => Some(get_base(b)?),
-            None => None,
-        };
-        let mut nodes = HashMap::new();
-        for (i, d) in disk.nodes {
-            let content = if let Some(b) = d.blob {
-                Content::Blob(unhex(&b).ok_or_else(|| io::Error::other("bad hash"))?)
-            } else if let Some(u) = d.upper {
-                Content::Upper { path: PathBuf::from(u), generation: 0 }
-            } else if let Some(m) = d.dir {
-                Content::Dir(m)
-            } else {
-                Content::Symlink(d.symlink.unwrap_or_default())
-            };
-            nodes.insert(i, Node { perm: d.perm, mtime_s: d.mtime_s, mtime_ns: d.mtime_ns, size: d.size, content, nlink: d.nlink });
+    /// Hard-link group ids: for every own file with nlink > 1, a stable id derived from the
+    /// lexicographically smallest path it is reachable at (deterministic for identical layouts).
+    fn link_groups(&self, hot: &HashSet<u32>) -> HashMap<u64, u64> {
+        let mut min_path: HashMap<u64, String> = HashMap::new();
+        if !self.nodes.values().any(|n| n.nlink > 1 && n.kind() == KIND_FILE) {
+            return HashMap::new();
         }
-        Ok(WsState { name: disk.name, base, nodes, next_idx: disk.next_idx, writers: HashMap::new(), deleted: false })
+        let mut stack: Vec<(u64, String)> = vec![(ROOT_IDX, String::new())];
+        while let Some((idx, path)) = stack.pop() {
+            let descend = match self.get(idx) {
+                Some(NodeRef::Own(n)) => n.kind() == KIND_DIR,
+                Some(NodeRef::Base(_, i)) => hot.contains(&i),
+                None => false,
+            };
+            if !descend {
+                continue;
+            }
+            for (name, c) in self.children(idx) {
+                let p = format!("{path}/{name}");
+                match self.nodes.get(&c) {
+                    Some(n) if n.nlink > 1 && n.kind() == KIND_FILE => {
+                        let e = min_path.entry(c).or_insert_with(|| p.clone());
+                        if p < *e {
+                            *e = p;
+                        }
+                    }
+                    _ => stack.push((c, p)),
+                }
+            }
+        }
+        min_path
+            .into_iter()
+            .map(|(idx, p)| {
+                let h = hash_bytes(p.as_bytes());
+                (idx, u64::from_le_bytes(h[..8].try_into().unwrap()) | 1)
+            })
+            .collect()
     }
+
+    /// Write the tree objects of this workspace's view into the store; returns the root tree.
+    pub fn save_tree(&self, store: &Store) -> io::Result<Hash> {
+        let hot = self.hot_base_dirs();
+        let links = self.link_groups(&hot);
+        self.tree_of(store, ROOT_IDX, &hot, &links)
+    }
+
+    fn tree_of(&self, store: &Store, idx: u64, hot: &HashSet<u32>, links: &HashMap<u64, u64>) -> io::Result<Hash> {
+        if let Some(NodeRef::Base(b, i)) = self.get(idx) {
+            if !hot.contains(&i) {
+                return Ok(b.node(i).hash.unwrap());
+            }
+        }
+        let kids = self.children(idx);
+        let mut entries = Vec::with_capacity(kids.len());
+        for (name, c) in kids {
+            let e = match self.get(c) {
+                None => continue,
+                Some(NodeRef::Base(b, i)) => {
+                    let mut e = b.entry(i);
+                    e.name = name;
+                    if e.kind == KIND_DIR {
+                        e.target = Target::Hash(self.tree_of(store, c, hot, links)?);
+                    }
+                    e
+                }
+                Some(NodeRef::Own(n)) => {
+                    let (kind, target) = match &n.content {
+                        Content::Dir(_) => (KIND_DIR, Target::Hash(self.tree_of(store, c, hot, links)?)),
+                        Content::Blob(h) => (KIND_FILE, Target::Hash(*h)),
+                        Content::Upper { path, .. } => {
+                            (KIND_FILE, Target::Upper(path.file_name().unwrap().to_string_lossy().to_string()))
+                        }
+                        Content::Symlink(t) => (KIND_SYMLINK, Target::Symlink(t.clone())),
+                    };
+                    let size = match &n.content {
+                        Content::Upper { path, .. } => fs::metadata(path).map(|m| m.len()).unwrap_or(n.size),
+                        _ => n.size,
+                    };
+                    Entry {
+                        name,
+                        kind,
+                        perm: n.perm,
+                        mtime_s: if kind == KIND_DIR { 0 } else { n.mtime_s },
+                        mtime_ns: if kind == KIND_DIR { 0 } else { n.mtime_ns },
+                        size: if kind == KIND_FILE { size } else { 0 },
+                        target,
+                        link: links.get(&c).copied().unwrap_or(0),
+                    }
+                }
+            };
+            entries.push(e);
+        }
+        Ok(store.put(&tree::encode(&entries))?.0)
+    }
+
+    /// Rebuild a workspace from a saved header: diff its tree against the base and only
+    /// materialize what differs.
+    pub fn load(
+        store: &Store,
+        hdr: &WsHeader,
+        get_base: &mut dyn FnMut(&str) -> io::Result<Arc<Base>>,
+    ) -> io::Result<WsState> {
+        let mut st = WsState::new(&hdr.name);
+        if let Some(b) = &hdr.base {
+            st.base = Some(get_base(b)?);
+        }
+        let root = unhex(&hdr.root).ok_or_else(|| io::Error::other("bad root hash"))?;
+        let mut links = HashMap::new();
+        let base_root = st.base.as_ref().map(|_| 0u32);
+        let m = st.load_dir(store, &root, base_root, hdr.saved, &mut links)?;
+        if let Some(Node { content: Content::Dir(r), mtime_s, .. }) = st.nodes.get_mut(&ROOT_IDX) {
+            *r = m;
+            *mtime_s = hdr.saved;
+        }
+        st.saved_root = Some(root);
+        Ok(st)
+    }
+
+    fn load_dir(
+        &mut self,
+        store: &Store,
+        tree_h: &Hash,
+        base_dir: Option<u32>,
+        dir_mtime: i64,
+        links: &mut HashMap<u64, u64>,
+    ) -> io::Result<BTreeMap<String, u64>> {
+        let entries = tree::decode(&store.read(tree_h)?)?;
+        let base = self.base.clone();
+        let mut m = BTreeMap::new();
+        for e in entries {
+            let bc = match (&base, base_dir) {
+                (Some(b), Some(d)) => b.find_child(d, &e.name).map(|c| (b.clone(), c)),
+                _ => None,
+            };
+            let idx = match e.kind {
+                KIND_DIR => {
+                    let th = *e.hash().ok_or_else(|| io::Error::other("dir entry without tree"))?;
+                    match &bc {
+                        Some((b, c)) if b.node(*c).kind == KIND_DIR => {
+                            if b.node(*c).hash == Some(th) && b.node(*c).perm == e.perm {
+                                *c as u64
+                            } else {
+                                let sub = self.load_dir(store, &th, Some(*c), dir_mtime, links)?;
+                                self.nodes.insert(
+                                    *c as u64,
+                                    Node { perm: e.perm, mtime_s: dir_mtime, mtime_ns: 0, size: 0, content: Content::Dir(sub), nlink: 1 },
+                                );
+                                *c as u64
+                            }
+                        }
+                        _ => {
+                            let sub = self.load_dir(store, &th, None, dir_mtime, links)?;
+                            self.alloc(Node { perm: e.perm, mtime_s: dir_mtime, mtime_ns: 0, size: 0, content: Content::Dir(sub), nlink: 1 })
+                        }
+                    }
+                }
+                _ => {
+                    if e.link != 0 {
+                        if let Some(&i) = links.get(&e.link) {
+                            if let Some(n) = self.nodes.get_mut(&i) {
+                                n.nlink += 1;
+                            }
+                            m.insert(e.name, i);
+                            continue;
+                        }
+                    }
+                    let same_as_base = match &bc {
+                        Some((b, c)) => e.link == 0 && b.entry(*c) == Entry { name: b.node(*c).name.clone(), ..e.clone() },
+                        None => false,
+                    };
+                    if same_as_base {
+                        bc.as_ref().unwrap().1 as u64
+                    } else {
+                        let content = match &e.target {
+                            Target::Hash(h) => Content::Blob(*h),
+                            Target::Upper(n) => Content::Upper { path: store.tmp_dir().join(n), generation: 0 },
+                            Target::Symlink(t) => Content::Symlink(t.clone()),
+                        };
+                        let size = if e.kind == KIND_SYMLINK {
+                            if let Target::Symlink(t) = &e.target { t.len() as u64 } else { 0 }
+                        } else {
+                            e.size
+                        };
+                        let i = self.alloc(Node { perm: e.perm, mtime_s: e.mtime_s, mtime_ns: e.mtime_ns, size, content, nlink: 1 });
+                        if e.link != 0 {
+                            links.insert(e.link, i);
+                        }
+                        i
+                    }
+                }
+            };
+            m.insert(e.name, idx);
+        }
+        Ok(m)
+    }
+
+    pub fn header(&self, root: &Hash) -> WsHeader {
+        WsHeader {
+            name: self.name.clone(),
+            base: self.base.as_ref().map(|b| b.name().to_string()),
+            root: hex(root),
+            saved: now_ts().0,
+        }
+    }
+}
+
+pub fn write_ws_header(home: &Path, h: &WsHeader) -> io::Result<()> {
+    let p = ws_header_path(home, &h.name);
+    let tmp = p.with_extension("ws.tmp");
+    fs::write(&tmp, serde_json::to_vec(h).map_err(io::Error::other)?)?;
+    fs::rename(tmp, p)
 }
 
 pub fn now_ts() -> (i64, u32) {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     (d.as_secs() as i64, d.subsec_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aivs-ws-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn blob(store: &Store, s: &str) -> Hash {
+        store.put(s.as_bytes()).unwrap().0
+    }
+
+    fn mkfile(st: &mut WsState, dir: u64, name: &str, h: Hash, size: u64) -> u64 {
+        let i = st.alloc(Node { perm: 0o644, mtime_s: 100, mtime_ns: 5, size, content: Content::Blob(h), nlink: 1 });
+        if let Some(Content::Dir(m)) = st.materialize(dir).map(|n| &mut n.content) {
+            m.insert(name.into(), i);
+        }
+        i
+    }
+
+    fn mkdir(st: &mut WsState, dir: u64, name: &str) -> u64 {
+        let i = st.alloc(Node { perm: 0o755, mtime_s: 1, mtime_ns: 0, size: 0, content: Content::Dir(BTreeMap::new()), nlink: 1 });
+        if let Some(Content::Dir(m)) = st.materialize(dir).map(|n| &mut n.content) {
+            m.insert(name.into(), i);
+        }
+        i
+    }
+
+    #[test]
+    fn identical_subtrees_are_shared_and_reload_roundtrips() {
+        let d = tmpdir("merkle");
+        let store = Store::open(&d.join("store")).unwrap();
+        // Base: src/a.txt
+        let src = d.join("src");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/a.txt"), "hello").unwrap();
+        let (root, _) = crate::base::import(&store, &src, &[], false).unwrap();
+        let hdr = crate::base::BaseHeader { name: "b".into(), root: hex(&root), source_dir: String::new(), jj_rev: None, created: 7 };
+        let base = Arc::new(Base::expand(&store, hdr).unwrap());
+
+        // Two workspaces install the same "node_modules" tree independently.
+        let mut roots = vec![];
+        let mut wss = vec![];
+        for name in ["w1", "w2"] {
+            let mut st = WsState::new(name);
+            st.bind(base.clone());
+            let nm = mkdir(&mut st, ROOT_IDX, "node_modules");
+            for i in 0..50 {
+                let p = mkdir(&mut st, nm, &format!("pkg{i}"));
+                let h = blob(&store, &format!("index of {i}"));
+                let f = mkfile(&mut st, p, "index.js", h, 10);
+                // hard link inside the workspace
+                st.nodes.get_mut(&f).unwrap().nlink = 2;
+                if let Some(Content::Dir(m)) = st.materialize(p).map(|n| &mut n.content) {
+                    m.insert("alias.js".into(), f);
+                }
+            }
+            let r = st.save_tree(&store).unwrap();
+            roots.push(r);
+            wss.push(st);
+        }
+        assert_eq!(roots[0], roots[1], "identical views have identical root trees");
+        // An unedited workspace's tree is the base's root (plus nothing).
+        let mut st3 = WsState::new("w3");
+        st3.bind(base.clone());
+        assert_eq!(st3.save_tree(&store).unwrap(), base.root_tree());
+
+        // Reload w1 and check content, links and that unmodified base nodes are not overridden.
+        let hdr = wss[0].header(&roots[0]);
+        let mut gb = |_: &str| Ok(base.clone());
+        let back = WsState::load(&store, &hdr, &mut gb).unwrap();
+        let nm = back.lookup_child(ROOT_IDX, "node_modules").unwrap();
+        let p7 = back.lookup_child(nm, "pkg7").unwrap();
+        let a = back.lookup_child(p7, "index.js").unwrap();
+        let b = back.lookup_child(p7, "alias.js").unwrap();
+        assert_eq!(a, b, "hard link restored");
+        assert_eq!(back.nodes[&a].nlink, 2);
+        let srcdir = back.lookup_child(ROOT_IDX, "src").unwrap();
+        assert!(srcdir < OWN_START && !back.nodes.contains_key(&srcdir), "base subtree not materialized");
+        assert_eq!(back.save_tree(&store).unwrap(), roots[0], "reload is lossless");
+        assert_eq!(back.logical_size(), wss[0].logical_size());
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

@@ -1,17 +1,31 @@
-//! FUSE overlay: one mount, every workspace is a top-level directory.
+//! FUSE overlay: one mount, every workspace is a top-level directory, plus one *stable path*.
 //!
-//!   <mnt>/<ws>/...   = base manifest (shared) + per-workspace overridden nodes
+//!   <mnt>/<ws>/...   = base (shared Merkle tree) + per-workspace overridden nodes
+//!   <mnt>/ws/...     = the calling process's workspace (resolved per request from its pid)
 //!
-//! Reads of unmodified files are served from the CAS blob (kernel page cache kept across opens).
-//! Writes go to a per-node upper temp file; when the last writable handle is released the file
-//! is hashed *asynchronously* on a thread pool and either linked into the store or, if the
-//! content already exists, dropped in favour of the existing blob. Until then it is served
-//! from the upper file. Path metadata (mode, mtime, size) lives in the node, independent of the
-//! shared blob, so cargo's mtime fingerprints are preserved per workspace.
+//! Reads of unmodified files are served from the CAS (loose file or a slice of a pack, kernel page
+//! cache kept across opens). Writes go to a per-node upper temp file; when the last writable handle
+//! is released the file is hashed *asynchronously* on a thread pool and either stored or, if the
+//! content already exists, dropped in favour of the existing object. Path metadata (mode, mtime,
+//! size) lives in the node, so cargo's mtime fingerprints are preserved per workspace.
+//!
+//! Stable path design (see docs/phase1-results.md): every workspace is visible to its own processes
+//! at the same absolute path, so compilers produce byte-identical outputs and path-bound caches
+//! (rustc incremental) are reusable across workspaces. The kernel has one dcache for the mount, so:
+//! * directories below `ws/` get *path-interned* inode numbers ("vids") shared by all workspaces.
+//!   A process's cwd dentry therefore never changes identity when another workspace walks the same
+//!   path, and getcwd() stays correct. Attributes of vid inodes are never cached (TTL 0) and every
+//!   operation on a vid is resolved against the caller's workspace.
+//! * files and symlinks keep their per-workspace inodes (page cache, mmap and hard links stay
+//!   per workspace) and their dentries get entry TTL 0, so the kernel revalidates them on every
+//!   path walk and never hands one workspace's file to another.
+//! * the caller's workspace comes from `AIVS_WORKSPACE` in /proc/<pid>/environ (set by `aivs run`),
+//!   else from a registered session pid found on the ppid chain; cached per pid for 1 s
+//!   (pid_max is 4M, so a pid cannot be recycled within that window).
 
-use crate::base::{Base, KIND_DIR, KIND_FILE, KIND_SYMLINK};
-use crate::store::{Hash, Store};
-use crate::ws::{now_ts, Content, Node, NodeRef, WsState, OWN_START, ROOT_IDX};
+use crate::base::{self, Base, KIND_DIR, KIND_FILE, KIND_SYMLINK};
+use crate::store::{Hash, Obj, Store};
+use crate::ws::{self, now_ts, Content, Node, NodeRef, WsState, OWN_START, ROOT_IDX};
 use crossbeam_channel::{Receiver, Sender};
 use fuser::*;
 use parking_lot::{Mutex, RwLock};
@@ -22,12 +36,21 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MOUNT_ROOT: u64 = 1;
 const IDX_BITS: u64 = 40;
 const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
+/// Inode numbers with this bit set are stable-path directory ids (vids); vid 0 is `<mnt>/ws`.
+pub const VID_BIT: u64 = 1 << 62;
+const ZERO: Duration = Duration::ZERO;
+const CALLER_TTL: Duration = Duration::from_secs(1);
+
+static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AIVS_TRACE").is_some());
+macro_rules! trace {
+    ($($a:tt)*) => { if *TRACE { eprintln!($($a)*); } };
+}
 
 #[derive(Clone, Debug)]
 pub struct Opts {
@@ -36,6 +59,15 @@ pub struct Opts {
     pub hash_threads: usize,
     pub passthrough: bool,
     pub writeback: bool,
+    /// Automatic gc period (0 = off).
+    pub gc_interval: Duration,
+    /// Name of the stable entry at the mount root (empty = disabled).
+    pub stable_name: String,
+    /// Entry TTL of stable-path *directory* dentries. 0 (default) = strict: every path walk asks
+    /// the daemon, so a workspace never acts on another workspace's cached directory entry (e.g.
+    /// creating a file where another workspace has a directory). > 0 is faster but can return
+    /// EISDIR/ENOENT in such type-divergent cases until the entry expires.
+    pub stable_dir_ttl: Duration,
 }
 
 pub struct Ws {
@@ -50,8 +82,13 @@ struct Table {
     by_name: BTreeMap<String, usize>,
 }
 
+enum Src {
+    File(File),
+    Obj(Obj),
+}
+
 struct Handle {
-    file: File,
+    src: Src,
     ws: Arc<Ws>,
     idx: u64,
     writable: bool,
@@ -76,6 +113,26 @@ pub struct Stats {
     pub copy_up_bytes: AtomicU64,
     pub passthrough_opens: AtomicU64,
     pub passthrough_fail: AtomicU64,
+    pub saves: AtomicU64,
+    pub gc_runs: AtomicU64,
+    pub gc_objects: AtomicU64,
+    pub gc_bytes: AtomicU64,
+    pub cross_links: AtomicU64,
+    pub caller_misses: AtomicU64,
+    pub heals: AtomicU64,
+}
+
+/// Stable-path directory ids: (parent vid, name) <-> vid, shared by all workspaces.
+struct VidTable {
+    by_key: HashMap<(u64, String), u64>,
+    info: Vec<(u64, String)>,
+}
+
+/// What an inode number refers to.
+#[derive(Clone, Copy)]
+enum Sel {
+    Idx(u64),
+    Vid(u64),
 }
 
 pub struct Shared {
@@ -95,6 +152,14 @@ pub struct Shared {
     commit_tx: Sender<Job>,
     pub stats: Stats,
     pending: AtomicU64,
+    vids: RwLock<VidTable>,
+    callers: Mutex<HashMap<u32, (Instant, Option<usize>)>>,
+    sessions: Mutex<HashMap<u32, (u64, String)>>,
+    notifier: OnceLock<Notifier>,
+    /// Per-workspace-path dentries to invalidate after a name changed via the stable path.
+    inval_tx: Sender<(u64, String, Option<Sender<()>>)>,
+    /// Bumped by every change that can create garbage (commit, save, delete).
+    changes: AtomicU64,
 }
 
 pub struct AivsFs(pub Arc<Shared>);
@@ -104,16 +169,15 @@ fn ino_of(slot: usize, idx: u64) -> u64 {
 }
 
 fn split(ino: u64) -> Option<(usize, u64)> {
+    if ino & VID_BIT != 0 {
+        return None;
+    }
     let hi = ino >> IDX_BITS;
     if hi == 0 { None } else { Some(((hi - 1) as usize, ino & IDX_MASK)) }
 }
 
 fn ts(s: i64, ns: u32) -> SystemTime {
-    if s >= 0 {
-        UNIX_EPOCH + Duration::new(s as u64, ns)
-    } else {
-        UNIX_EPOCH
-    }
+    if s >= 0 { UNIX_EPOCH + Duration::new(s as u64, ns) } else { UNIX_EPOCH }
 }
 
 fn ftype(kind: u8) -> FileType {
@@ -141,12 +205,18 @@ fn time_or_now(t: TimeOrNow) -> (i64, u32) {
 fn set_file_mtime(path: &Path, s: i64, ns: u32) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    let times = [
-        libc::timespec { tv_sec: s, tv_nsec: ns as i64 },
-        libc::timespec { tv_sec: s, tv_nsec: ns as i64 },
-    ];
+    let times = [libc::timespec { tv_sec: s, tv_nsec: ns as i64 }, libc::timespec { tv_sec: s, tv_nsec: ns as i64 }];
     let r = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// (ppid, starttime) of a process/thread from /proc/<pid>/stat.
+pub fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &s[s.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split(' ').collect();
+    // after "comm": state(0) ppid(1) ... starttime is field 22 overall => index 19 here
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
 }
 
 impl Shared {
@@ -155,6 +225,7 @@ impl Shared {
         fs::create_dir_all(home.join("ws"))?;
         fs::create_dir_all(home.join("bases"))?;
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+        let (itx, irx) = crossbeam_channel::unbounded::<(u64, String, Option<Sender<()>>)>();
         let sh = Arc::new(Shared {
             home: home.to_path_buf(),
             store,
@@ -172,6 +243,12 @@ impl Shared {
             commit_tx: tx,
             stats: Stats::default(),
             pending: AtomicU64::new(0),
+            vids: RwLock::new(VidTable { by_key: HashMap::new(), info: vec![(0, String::new())] }),
+            callers: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            notifier: OnceLock::new(),
+            inval_tx: itx,
+            changes: AtomicU64::new(0),
         });
         sh.load_workspaces()?;
         for _ in 0..sh.opts.hash_threads.max(1) {
@@ -185,12 +262,59 @@ impl Shared {
                 }
             });
         }
+        {
+            // The same workspace is visible at <mnt>/<ws>/... and (for its processes) at <mnt>/ws/...
+            // The kernel caches entries per path. Stable-path entries are never cached for files
+            // (TTL 0); per-workspace entries are, so a name removed or replaced through the stable
+            // path must be invalidated under the per-workspace path too.
+            let w = Arc::downgrade(&sh);
+            std::thread::spawn(move || {
+                while let Ok((parent, name, done)) = irx.recv() {
+                    let Some(sh) = w.upgrade() else { break };
+                    if let Some(n) = sh.notifier.get() {
+                        let _ = n.inval_entry(INodeNo(parent), OsStr::new(&name));
+                    }
+                    if let Some(d) = done {
+                        let _ = d.send(());
+                    }
+                }
+            });
+        }
         let w = Arc::downgrade(&sh);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
             let Some(sh) = w.upgrade() else { break };
-            let _ = sh.flush_all(false);
+            if let Err(e) = sh.flush_all(false) {
+                eprintln!("aivs: flush failed: {e}");
+            }
         });
+        if !sh.opts.gc_interval.is_zero() {
+            let w = Arc::downgrade(&sh);
+            let every = sh.opts.gc_interval;
+            std::thread::spawn(move || {
+                let mut seen = u64::MAX;
+                loop {
+                    std::thread::sleep(every);
+                    let Some(sh) = w.upgrade() else { break };
+                    let now = sh.changes.load(Ordering::SeqCst);
+                    if now == seen {
+                        continue;
+                    }
+                    // Persist first so that superseded trees are garbage too.
+                    let _ = sh.flush_all(false);
+                    match sh.gc(0.25) {
+                        Ok(Some((n, b))) => {
+                            seen = sh.changes.load(Ordering::SeqCst);
+                            if n > 0 {
+                                eprintln!("aivs: auto-gc removed {n} objects, {b} bytes");
+                            }
+                        }
+                        Ok(None) => {} // an import holds the store lock; retry next tick
+                        Err(e) => eprintln!("aivs: auto-gc failed: {e}"),
+                    }
+                }
+            });
+        }
         Ok(sh)
     }
 
@@ -199,23 +323,17 @@ impl Shared {
         if let Some(x) = b.get(name) {
             return Ok(x.clone());
         }
-        let base = Arc::new(Base::load(&self.home.join("bases").join(format!("{name}.json")))?);
+        self.store.refresh()?;
+        let base = Arc::new(Base::load(&self.store, &self.home, name)?);
         b.insert(name.to_string(), base.clone());
         Ok(base)
     }
 
     fn load_workspaces(self: &Arc<Self>) -> io::Result<()> {
-        let mut names = vec![];
-        for e in fs::read_dir(self.home.join("ws"))? {
-            let p = e?.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                names.push(p);
-            }
-        }
-        names.sort();
+        let hdrs = ws::list_ws_headers(&self.home)?;
         let mut t = self.table.write();
-        for p in names {
-            let st = WsState::load(&p, &mut |b| self.get_base(b))?;
+        for hdr in hdrs {
+            let st = WsState::load(&self.store, &hdr, &mut |b| self.get_base(b))?;
             // Re-queue uncommitted upper files left from a previous run.
             let uppers: Vec<(u64, PathBuf)> = st
                 .nodes
@@ -227,8 +345,7 @@ impl Shared {
                 .collect();
             let slot = t.slots.len();
             let ws = Arc::new(Ws { slot, st: Mutex::new(st), dirty: AtomicBool::new(false) });
-            let name = ws.st.lock().name.clone();
-            t.by_name.insert(name, slot);
+            t.by_name.insert(hdr.name.clone(), slot);
             t.slots.push(Some(ws.clone()));
             for (idx, path) in uppers {
                 self.enqueue(Job { ws: ws.clone(), idx, generation: 0, path });
@@ -237,32 +354,43 @@ impl Shared {
         Ok(())
     }
 
-    fn ws_path(&self, name: &str) -> PathBuf {
-        self.home.join("ws").join(format!("{name}.json"))
+    /// Persist one workspace (tree objects + header).
+    fn save_ws(&self, ws: &Ws) -> io::Result<()> {
+        let _g = self.gc_lock.read();
+        let mut st = ws.st.lock();
+        if st.deleted {
+            return Ok(());
+        }
+        let root = st.save_tree(&self.store)?;
+        if st.saved_root != Some(root) {
+            ws::write_ws_header(&self.home, &st.header(&root))?;
+            st.saved_root = Some(root);
+            self.changes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.stats.saves.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn flush_all(&self, force: bool) -> io::Result<()> {
         let wss: Vec<Arc<Ws>> = self.table.read().slots.iter().flatten().cloned().collect();
         for ws in wss {
             if force || ws.dirty.swap(false, Ordering::SeqCst) {
-                let st = ws.st.lock();
-                if !st.deleted {
-                    st.save(&self.ws_path(&st.name))?;
+                if let Err(e) = self.save_ws(&ws) {
+                    ws.dirty.store(true, Ordering::SeqCst);
+                    return Err(e);
                 }
             }
         }
         let s = &self.stats;
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let j = serde_json::json!({
-            "commits": s.commits.load(Ordering::Relaxed),
-            "dedup_hits": s.dedup_hits.load(Ordering::Relaxed),
-            "dedup_bytes": s.dedup_bytes.load(Ordering::Relaxed),
-            "new_blobs": s.new_blobs.load(Ordering::Relaxed),
-            "new_bytes": s.new_bytes.load(Ordering::Relaxed),
-            "copy_ups": s.copy_ups.load(Ordering::Relaxed),
-            "copy_up_bytes": s.copy_up_bytes.load(Ordering::Relaxed),
+            "commits": l(&s.commits), "dedup_hits": l(&s.dedup_hits), "dedup_bytes": l(&s.dedup_bytes),
+            "new_blobs": l(&s.new_blobs), "new_bytes": l(&s.new_bytes),
+            "copy_ups": l(&s.copy_ups), "copy_up_bytes": l(&s.copy_up_bytes),
             "passthrough_enabled": self.passthrough_ok.load(Ordering::Relaxed),
-            "passthrough_opens": s.passthrough_opens.load(Ordering::Relaxed),
-            "passthrough_fail": s.passthrough_fail.load(Ordering::Relaxed),
+            "passthrough_opens": l(&s.passthrough_opens), "passthrough_fail": l(&s.passthrough_fail),
+            "saves": l(&s.saves), "gc_runs": l(&s.gc_runs), "gc_objects": l(&s.gc_objects), "gc_bytes": l(&s.gc_bytes),
+            "cross_ws_links": l(&s.cross_links), "caller_lookups": l(&s.caller_misses), "stable_heals": l(&s.heals),
             "pending_commits": self.pending.load(Ordering::Relaxed),
         });
         fs::write(self.home.join("daemon-stats.json"), serde_json::to_vec_pretty(&j).unwrap())?;
@@ -271,6 +399,11 @@ impl Shared {
 
     fn ws(&self, slot: usize) -> Option<Arc<Ws>> {
         self.table.read().slots.get(slot).cloned().flatten()
+    }
+
+    fn ws_by_name(&self, name: &str) -> Option<Arc<Ws>> {
+        let t = self.table.read();
+        t.by_name.get(name).and_then(|&s| t.slots[s].clone())
     }
 
     fn enqueue(&self, job: Job) {
@@ -285,9 +418,9 @@ impl Shared {
         }
     }
 
-    /// Hash an upper file and turn it into a blob reference (or drop it on dedup hit).
+    /// Hash an upper file and turn it into an object reference (or drop it on a dedup hit).
     fn commit(&self, job: Job) {
-        let Ok((hash, _len)) = Store::hash_file(&job.path) else { return };
+        let Ok((hash, len, data)) = Store::hash_file_keep(&job.path) else { return };
         let _g = self.gc_lock.read();
         let mut st = job.ws.st.lock();
         if st.deleted {
@@ -297,7 +430,7 @@ impl Shared {
         if st.writers.get(&job.idx).copied().unwrap_or(0) > 0 {
             return;
         }
-        let Some(n) = st.nodes.get_mut(&job.idx) else {
+        let Some(n) = st.nodes.get(&job.idx) else {
             let _ = fs::remove_file(&job.path);
             return;
         };
@@ -305,52 +438,225 @@ impl Shared {
             Content::Upper { path, generation } if *path == job.path && (*generation == job.generation || job.generation == 0) => {}
             _ => return, // stale: file was reopened for writing / replaced
         }
-        let Ok(md) = fs::metadata(&job.path) else { return };
-        let size = md.len();
-        match self.store.adopt(&job.path, &hash) {
-            Ok(created) => {
-                self.stats.commits.fetch_add(1, Ordering::Relaxed);
-                if created {
-                    self.stats.new_blobs.fetch_add(1, Ordering::Relaxed);
-                    self.stats.new_bytes.fetch_add(size, Ordering::Relaxed);
-                } else {
-                    self.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
-                    self.stats.dedup_bytes.fetch_add(size, Ordering::Relaxed);
-                }
-                n.content = Content::Blob(hash);
-                n.size = size;
-                n.mtime_s = md.mtime();
-                n.mtime_ns = md.mtime_nsec() as u32;
-                job.ws.dirty.store(true, Ordering::Relaxed);
-            }
-            Err(e) => eprintln!("aivs: commit failed for {:?}: {e}", job.path),
+        if let Err(e) = self.commit_locked(&mut st, job.idx, &job.path, hash, len, data.as_deref()) {
+            eprintln!("aivs: commit failed for {:?}: {e}", job.path);
         }
+        job.ws.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Mark-and-sweep: every blob not referenced by any base or any workspace node is deleted.
-    pub fn gc(&self) -> io::Result<(u64, u64)> {
+    /// Store the upper file of node `idx` (caller holds gc_lock.read and the ws lock).
+    fn commit_locked(&self, st: &mut WsState, idx: u64, path: &Path, hash: Hash, len: u64, data: Option<&[u8]>) -> io::Result<()> {
+        let md = fs::metadata(path)?;
+        if md.len() != len {
+            return Err(io::Error::other("file changed while hashing"));
+        }
+        let created = self.store.adopt(path, &hash, len, data)?;
+        self.stats.commits.fetch_add(1, Ordering::Relaxed);
+        if created {
+            self.stats.new_blobs.fetch_add(1, Ordering::Relaxed);
+            self.stats.new_bytes.fetch_add(len, Ordering::Relaxed);
+        } else {
+            self.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            self.stats.dedup_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        let n = st.nodes.get_mut(&idx).unwrap();
+        n.content = Content::Blob(hash);
+        n.size = len;
+        n.mtime_s = md.mtime();
+        n.mtime_ns = md.mtime_nsec() as u32;
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Mark-and-sweep: every object not reachable from a base or a workspace (in memory or its
+    /// last saved tree) is deleted. Returns None if an offline import holds the store lock.
+    pub fn gc(&self, min_dead_ratio: f64) -> io::Result<Option<(u64, u64)>> {
+        let Some(_imp) = import_lock(&self.store, false)? else { return Ok(None) };
         self.drain();
+        self.store.refresh()?;
         let _g = self.gc_lock.write();
         let mut live: HashSet<Hash> = HashSet::new();
-        for e in fs::read_dir(self.home.join("bases"))? {
-            let p = e?.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                let name = p.file_stem().unwrap().to_string_lossy().to_string();
-                let b = self.get_base(&name)?;
-                live.extend(b.all_hashes().copied());
-            }
+        for name in base::list_bases(&self.home)? {
+            let b = self.get_base(&name)?;
+            live.extend(b.all_hashes().copied());
         }
-        for ws in self.table.read().slots.iter().flatten() {
+        let wss: Vec<Arc<Ws>> = self.table.read().slots.iter().flatten().cloned().collect();
+        for ws in wss {
             let st = ws.st.lock();
             live.extend(st.own_blobs().copied());
+            if let Some(r) = &st.saved_root {
+                base::reachable(&self.store, r, &mut live)?;
+            }
         }
-        self.store.sweep(&live)
+        let (n, b) = self.store.sweep(&live, min_dead_ratio)?;
+        self.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
+        self.stats.gc_objects.fetch_add(n, Ordering::Relaxed);
+        self.stats.gc_bytes.fetch_add(b, Ordering::Relaxed);
+        let _ = fs::write(
+            self.home.join("last-gc.json"),
+            format!("{{\"objects\":{n},\"bytes\":{b},\"live\":{},\"time\":{}}}", live.len(), now_ts().0),
+        );
+        Ok(Some((n, b)))
     }
 
-    fn attr_base(&self, ino: u64, b: &Base, i: u32) -> FileAttr {
-        let n = b.node(i);
-        self.mk_attr(ino, n.kind, n.perm, n.size, n.mtime_s, n.mtime_ns)
+    /// Freeze a workspace's current view into a new base (zero copy: same objects).
+    fn snapshot(&self, ws_name: &str, base_name: &str) -> io::Result<()> {
+        let ws = self.ws_by_name(ws_name).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?;
+        self.drain();
+        let _g = self.gc_lock.read();
+        let mut st = ws.st.lock();
+        if st.nodes.values().any(|n| matches!(n.content, Content::Upper { .. })) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let root = st.save_tree(&self.store)?;
+        ws::write_ws_header(&self.home, &st.header(&root))?;
+        st.saved_root = Some(root);
+        // The base excludes the workspace's own VCS metadata, like `aivs import` does.
+        let entries: Vec<crate::tree::Entry> = crate::tree::decode(&self.store.read(&root)?)?
+            .into_iter()
+            .filter(|e| e.name != ".jj" && e.name != ".git")
+            .collect();
+        let root = self.store.put(&crate::tree::encode(&entries))?.0;
+        if let Some(b) = &st.base {
+            let _ = fs::copy(base::tree_state_path(&self.home, b.name()), base::tree_state_path(&self.home, base_name));
+        }
+        let jj_rev = st.base.as_ref().and_then(|b| b.header.jj_rev.clone());
+        let src = st.base.as_ref().map(|b| b.header.source_dir.clone()).unwrap_or_default();
+        base::write_header(
+            &self.home,
+            &base::BaseHeader { name: base_name.into(), root: crate::store::hex(&root), source_dir: src, jj_rev, created: now_ts().0 },
+        )?;
+        self.bases.lock().remove(base_name);
+        Ok(())
     }
+
+    // ---------- stable path ----------
+
+    fn intern(&self, parent: u64, name: &str) -> u64 {
+        if let Some(&v) = self.vids.read().by_key.get(&(parent, name.to_string())) {
+            return v;
+        }
+        let mut t = self.vids.write();
+        if let Some(&v) = t.by_key.get(&(parent, name.to_string())) {
+            return v;
+        }
+        let v = t.info.len() as u64;
+        t.info.push((parent, name.to_string()));
+        t.by_key.insert((parent, name.to_string()), v);
+        v
+    }
+
+    /// Workspace slot of the process that sent a request.
+    fn caller_slot(&self, pid: u32) -> Option<usize> {
+        if pid == 0 {
+            return None;
+        }
+        if let Some((t, s)) = self.callers.lock().get(&pid) {
+            if t.elapsed() < CALLER_TTL {
+                return *s;
+            }
+        }
+        self.stats.caller_misses.fetch_add(1, Ordering::Relaxed);
+        let s = self.resolve_pid(pid);
+        let mut c = self.callers.lock();
+        if c.len() > 100_000 {
+            c.retain(|_, (t, _)| t.elapsed() < CALLER_TTL);
+        }
+        c.insert(pid, (Instant::now(), s));
+        s
+    }
+
+    fn resolve_pid(&self, pid: u32) -> Option<usize> {
+        let name = |n: &str| self.table.read().by_name.get(n).copied();
+        if let Ok(env) = fs::read(format!("/proc/{pid}/environ")) {
+            for kv in env.split(|&b| b == 0) {
+                if let Some(v) = kv.strip_prefix(b"AIVS_WORKSPACE=") {
+                    return name(&String::from_utf8_lossy(v));
+                }
+            }
+        }
+        let sessions = self.sessions.lock().clone();
+        if sessions.is_empty() {
+            return None;
+        }
+        let mut p = pid;
+        for _ in 0..128 {
+            let (ppid, start) = proc_stat(p)?;
+            if let Some((st, ws)) = sessions.get(&p) {
+                if *st == start {
+                    return name(ws);
+                }
+            }
+            if ppid <= 1 {
+                return None;
+            }
+            p = ppid;
+        }
+        None
+    }
+
+    fn caller_ws(&self, req: &Request) -> Option<Arc<Ws>> {
+        self.caller_slot(req.pid()).and_then(|s| self.ws(s))
+    }
+
+    /// Node index of stable directory `vid` in `st`. Err(ENOENT) if the caller's workspace has no
+    /// directory there; if it has a non-directory, the kernel's cached dentry is expired.
+    fn resolve_vid(&self, st: &mut WsState, vid: u64) -> Result<u64, Errno> {
+        if vid == 0 {
+            return Ok(ROOT_IDX);
+        }
+        if let Some(&i) = st.vid_memo.get(&vid) {
+            return Ok(i);
+        }
+        let (p, name) = self.vids.read().info.get(vid as usize).cloned().ok_or(Errno::ENOENT)?;
+        let pi = self.resolve_vid(st, p)?;
+        let c = st.lookup_child(pi, &name).ok_or(Errno::ENOENT)?;
+        if st.get(c).map(|r| r.kind()) != Some(KIND_DIR) {
+            self.heal(p, &name);
+            return Err(Errno::ENOENT);
+        }
+        st.vid_memo.insert(vid, c);
+        Ok(c)
+    }
+
+    /// Ask the kernel to revalidate a stable-path dentry (asynchronously: the kernel may hold
+    /// the parent's lock until the current request is answered).
+    fn heal(&self, parent_vid: u64, name: &str) {
+        let Some(n) = self.notifier.get().cloned() else { return };
+        self.stats.heals.fetch_add(1, Ordering::Relaxed);
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let p = INodeNo(VID_BIT | parent_vid);
+            if n.expire_entry(p, OsStr::new(&name)).is_err() {
+                let _ = n.inval_entry(p, OsStr::new(&name));
+            }
+        });
+    }
+
+    /// After a name was removed/replaced in directory `dir` of workspace `slot` via the stable
+    /// path, drop the kernel's cached per-workspace-path entry for it.
+    /// Waits (bounded) until the kernel has processed it, so the caller's next operation through
+    /// the per-workspace path already sees the change. Must be called before replying.
+    fn inval_perws(&self, slot: usize, dir: u64, name: &str) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = self.inval_tx.send((ino_of(slot, dir), name.to_string(), Some(tx)));
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+
+    fn register_session(&self, pid: u32, ws: &str) -> io::Result<()> {
+        let (_, start) = proc_stat(pid).ok_or(io::Error::from_raw_os_error(libc::ESRCH))?;
+        if self.ws_by_name(ws).is_none() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        let mut s = self.sessions.lock();
+        s.retain(|p, (st, _)| proc_stat(*p).map(|x| x.1) == Some(*st));
+        s.insert(pid, (start, ws.to_string()));
+        drop(s);
+        self.callers.lock().clear();
+        Ok(())
+    }
+
+    // ---------- attributes ----------
 
     fn mk_attr(&self, ino: u64, kind: u8, perm: u16, size: u64, ms: i64, mns: u32) -> FileAttr {
         let t = ts(ms, mns);
@@ -373,10 +679,12 @@ impl Shared {
         }
     }
 
-    fn attr_of(&self, slot: usize, idx: u64, r: &NodeRef) -> FileAttr {
-        let ino = ino_of(slot, idx);
+    fn attr_of(&self, ino: u64, r: &NodeRef) -> FileAttr {
         match r {
-            NodeRef::Base(b, i) => self.attr_base(ino, b, *i),
+            NodeRef::Base(b, i) => {
+                let n = b.node(*i);
+                self.mk_attr(ino, n.kind, n.perm, n.size, n.mtime_s, n.mtime_ns)
+            }
             NodeRef::Own(n) => {
                 if let Content::Upper { path, .. } = &n.content {
                     if let Ok(md) = fs::metadata(path) {
@@ -399,6 +707,29 @@ impl Shared {
         a.mtime = SystemTime::now();
         a
     }
+
+    /// Inode number and TTLs (attr, entry) for child `c` named `name` of a directory that was
+    /// reached via `stable` (the directory's vid) or via a per-workspace path (None).
+    fn child_ino(&self, slot: usize, st: &mut WsState, stable: Option<u64>, name: &str, c: u64) -> (u64, Duration, Duration) {
+        let kind = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
+        match stable {
+            None => (ino_of(slot, c), self.opts.ttl, self.opts.ttl),
+            Some(pv) if kind == KIND_DIR => {
+                let v = self.intern(pv, name);
+                st.vid_memo.insert(v, c);
+                (VID_BIT | v, ZERO, self.opts.stable_dir_ttl)
+            }
+            Some(_) => (ino_of(slot, c), self.opts.ttl, ZERO),
+        }
+    }
+
+    fn reply_entry(&self, slot: usize, st: &mut WsState, stable: Option<u64>, name: &str, c: u64, reply: ReplyEntry) {
+        let (ino, attr_ttl, entry_ttl) = self.child_ino(slot, st, stable, name, c);
+        let r = st.get(c).unwrap();
+        reply.entry_with_ttls(&attr_ttl, &entry_ttl, &self.attr_of(ino, &r), Generation(0));
+    }
+
+    // ---------- tree mutations ----------
 
     fn touch_dir(st: &mut WsState, dir: u64) {
         let (s, ns) = now_ts();
@@ -440,6 +771,10 @@ impl Shared {
                 let _ = fs::remove_file(path);
             }
         }
+        if idx < OWN_START {
+            // A base node that was never overridden: shadow it out of every map (it is simply no
+            // longer referenced by its parent, which was materialized by dir_remove).
+        }
     }
 
     fn new_upper(&self, slot: usize, idx_hint: u64) -> io::Result<(PathBuf, File)> {
@@ -448,9 +783,9 @@ impl Shared {
         Ok((p, f))
     }
 
-    /// Ensure the node is an upper file (copy-up from its blob unless truncating) and return its path.
+    /// Ensure the node is an upper file (copy-up from its object unless truncating) and return its path.
     fn copy_up(&self, slot: usize, st: &mut WsState, idx: u64, truncate: bool) -> io::Result<PathBuf> {
-        let blob_path = match &st.materialize(idx).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?.content {
+        let hash = match &st.materialize(idx).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?.content {
             Content::Upper { path, .. } => {
                 let path = path.clone();
                 if truncate {
@@ -462,15 +797,23 @@ impl Shared {
                 }
                 return Ok(path);
             }
-            Content::Blob(h) => self.store.blob_path(h),
+            Content::Blob(h) => *h,
             Content::Dir(_) => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
             Content::Symlink(_) => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
         };
         let (p, f) = self.new_upper(slot, idx)?;
         if !truncate {
-            let mut src = File::open(&blob_path)?;
-            let mut dst = f;
-            let n = io::copy(&mut src, &mut dst)?;
+            let n = match self.store.open_obj(&hash)? {
+                Obj::Loose(mut src) => {
+                    let mut dst = f;
+                    io::copy(&mut src, &mut dst)?
+                }
+                o @ Obj::Packed { .. } => {
+                    let data = o.read_all()?;
+                    f.write_all_at(&data, 0)?;
+                    data.len() as u64
+                }
+            };
             self.stats.copy_ups.fetch_add(1, Ordering::Relaxed);
             self.stats.copy_up_bytes.fetch_add(n, Ordering::Relaxed);
             // Preserve the node's mtime on the upper file until it is actually written.
@@ -503,11 +846,7 @@ impl Shared {
         let mut cache = self.backing.lock();
         if let Some((p, w)) = cache.get(&(slot, idx)) {
             if let Some(b) = w.upgrade() {
-                if p == path {
-                    return Some(b);
-                }
-                // Inode already has a different backing file attached; fall back.
-                return None;
+                return if p == path { Some(b) } else { None };
             }
         }
         match open(file) {
@@ -529,15 +868,19 @@ impl Shared {
     }
 
     fn create_ws(&self, name: &str) -> io::Result<Arc<Ws>> {
+        if name == self.opts.stable_name {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
         let mut t = self.table.write();
         if t.by_name.contains_key(name) {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
         let slot = t.slots.len();
-        let st = WsState::new(name);
-        let ws = Arc::new(Ws { slot, st: Mutex::new(st), dirty: AtomicBool::new(true) });
+        let ws = Arc::new(Ws { slot, st: Mutex::new(WsState::new(name)), dirty: AtomicBool::new(true) });
         t.by_name.insert(name.to_string(), slot);
         t.slots.push(Some(ws.clone()));
+        drop(t);
+        self.callers.lock().clear();
         Ok(ws)
     }
 
@@ -547,6 +890,7 @@ impl Shared {
             let slot = t.by_name.remove(name).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?;
             t.slots[slot].take().unwrap()
         };
+        self.callers.lock().clear();
         let mut st = ws.st.lock();
         st.deleted = true;
         for n in st.nodes.values() {
@@ -555,9 +899,65 @@ impl Shared {
             }
         }
         st.nodes.clear();
-        let _ = fs::remove_file(self.ws_path(name));
+        st.saved_root = None;
+        let _ = fs::remove_file(ws::ws_header_path(&self.home, name));
+        self.changes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    /// Hard link across workspaces: the new name gets the source's committed content and
+    /// metadata (a copy-on-write "snapshot link": later writes through one name are not seen
+    /// through the other). Uncommitted sources are committed inline first.
+    fn cross_link(&self, src: &Arc<Ws>, sidx: u64) -> Result<Node, Errno> {
+        let mut st = src.st.lock();
+        let n = match st.get(sidx) {
+            None => return Err(Errno::ENOENT),
+            Some(NodeRef::Base(b, i)) => {
+                let bn = b.node(i);
+                match bn.kind {
+                    KIND_DIR => return Err(Errno::EPERM),
+                    KIND_SYMLINK => Node { perm: bn.perm, mtime_s: bn.mtime_s, mtime_ns: bn.mtime_ns, size: bn.size, content: Content::Symlink(bn.target.clone().unwrap_or_default()), nlink: 1 },
+                    _ => Node { perm: bn.perm, mtime_s: bn.mtime_s, mtime_ns: bn.mtime_ns, size: bn.size, content: Content::Blob(bn.hash.unwrap()), nlink: 1 },
+                }
+            }
+            Some(NodeRef::Own(n)) => {
+                let n = n.clone();
+                match &n.content {
+                    Content::Dir(_) => return Err(Errno::EPERM),
+                    Content::Upper { path, .. } => {
+                        if st.writers.get(&sidx).copied().unwrap_or(0) > 0 {
+                            return Err(Errno::EXDEV);
+                        }
+                        let path = path.clone();
+                        let (h, len, data) = Store::hash_file_keep(&path).map_err(errno)?;
+                        self.commit_locked(&mut st, sidx, &path, h, len, data.as_deref()).map_err(errno)?;
+                        src.dirty.store(true, Ordering::Relaxed);
+                        let mut n = st.nodes[&sidx].clone();
+                        n.nlink = 1;
+                        n
+                    }
+                    _ => Node { nlink: 1, ..n },
+                }
+            }
+        };
+        Ok(n)
+    }
+}
+
+/// Shared (import) / exclusive (gc) lock on the store, so gc never sweeps objects an offline
+/// `aivs import` has written but not yet published in a base header.
+pub fn import_lock(store: &Store, shared: bool) -> io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(store.root.join("import.lock"))?;
+    let op = if shared { libc::LOCK_SH } else { libc::LOCK_EX | libc::LOCK_NB };
+    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    Ok(Some(f))
 }
 
 macro_rules! tryr {
@@ -573,9 +973,32 @@ macro_rules! tryr {
 }
 
 impl AivsFs {
-    fn ws_of(&self, ino: u64) -> Result<(Arc<Ws>, u64), Errno> {
+    /// Workspace and node selector for an inode (vids resolve to the caller's workspace).
+    fn sel(&self, req: &Request, ino: u64) -> Result<(Arc<Ws>, Sel), Errno> {
+        if ino & VID_BIT != 0 {
+            let ws = self.0.caller_ws(req).ok_or(Errno::ENOENT)?;
+            return Ok((ws, Sel::Vid(ino & !VID_BIT)));
+        }
         let (slot, idx) = split(ino).ok_or(Errno::EPERM)?;
-        Ok((self.0.ws(slot).ok_or(Errno::ENOENT)?, idx))
+        Ok((self.0.ws(slot).ok_or(Errno::ENOENT)?, Sel::Idx(idx)))
+    }
+
+    fn res(&self, st: &mut WsState, s: Sel) -> Result<(u64, Option<u64>), Errno> {
+        match s {
+            Sel::Idx(i) => Ok((i, None)),
+            Sel::Vid(v) => Ok((self.0.resolve_vid(st, v)?, Some(v))),
+        }
+    }
+
+    fn stable_root_attr(&self, req: &Request) -> FileAttr {
+        let sh = &self.0;
+        if let Some(ws) = sh.caller_ws(req) {
+            let st = ws.st.lock();
+            if let Some(r) = st.get(ROOT_IDX) {
+                return sh.attr_of(VID_BIT, &r);
+            }
+        }
+        sh.mk_attr(VID_BIT, KIND_DIR, 0o755, 0, 0, 0)
     }
 }
 
@@ -587,10 +1010,8 @@ impl Filesystem for AivsFs {
         let _ = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS);
         let _ = config.set_max_background(256);
         let _ = config.set_congestion_threshold(192);
-        if self.0.opts.writeback {
-            if config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE).is_err() {
-                eprintln!("aivs: kernel refused writeback cache");
-            }
+        if self.0.opts.writeback && config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE).is_err() {
+            eprintln!("aivs: kernel refused writeback cache");
         }
         if self.0.opts.passthrough {
             if config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_err() {
@@ -608,42 +1029,53 @@ impl Filesystem for AivsFs {
         let _ = self.0.flush_all(true);
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
-            let slot = sh.table.read().by_name.get(name.as_ref()).copied();
-            let Some(slot) = slot else { return reply.error(Errno::ENOENT) };
-            let ws = sh.ws(slot).unwrap();
+            if !sh.opts.stable_name.is_empty() && name == sh.opts.stable_name {
+                // The stable entry itself is the same inode for everyone (cached); its attributes
+                // depend on the caller (never cached).
+                return reply.entry_with_ttls(&ZERO, &sh.opts.ttl, &self.stable_root_attr(req), Generation(0));
+                // (the root entry itself never diverges: it is the same inode for every caller)
+            }
+            let Some(ws) = sh.ws_by_name(&name) else { return reply.error(Errno::ENOENT) };
             let st = ws.st.lock();
             let r = st.get(ROOT_IDX).unwrap();
-            return reply.entry(&sh.opts.ttl, &sh.attr_of(slot, ROOT_IDX, &r), Generation(0));
+            return reply.entry(&sh.opts.ttl, &sh.attr_of(ino_of(ws.slot, ROOT_IDX), &r), Generation(0));
         }
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
-        let st = ws.st.lock();
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
+        let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         let Some(c) = st.lookup_child(dir, &name) else { return reply.error(Errno::ENOENT) };
-        let r = st.get(c).unwrap();
-        reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, c, &r), Generation(0));
+        sh.reply_entry(ws.slot, &mut st, stable, &name, c, reply);
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let sh = &self.0;
+        trace!("getattr ino={:#x} fh={fh:?} pid={}", ino.0, req.pid());
         if ino.0 == MOUNT_ROOT {
             return reply.attr(&Duration::from_secs(1), &sh.root_attr());
         }
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
-        let st = ws.st.lock();
+        if ino.0 == VID_BIT {
+            return reply.attr(&ZERO, &self.stable_root_attr(req));
+        }
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
+        let mut st = ws.st.lock();
+        let (idx, stable) = tryr!(reply, self.res(&mut st, s));
         match st.get(idx) {
-            Some(r) => reply.attr(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r)),
+            Some(r) => reply.attr(if stable.is_some() { &ZERO } else { &sh.opts.ttl }, &sh.attr_of(ino.0, &r)),
             None => {
                 // Unlinked but still open: answer from the handle.
                 if let Some(h) = fh.and_then(|f| sh.handles.lock().get(&f.0).cloned()) {
-                    if let Ok(md) = h.file.metadata() {
-                        return reply.attr(
-                            &sh.opts.ttl,
-                            &sh.mk_attr(ino.0, KIND_FILE, 0o644, md.len(), md.mtime(), md.mtime_nsec() as u32),
-                        );
-                    }
+                    let (len, ms, mns) = match &h.src {
+                        Src::File(f) => match f.metadata() {
+                            Ok(md) => (md.len(), md.mtime(), md.mtime_nsec() as u32),
+                            Err(e) => return reply.error(errno(e)),
+                        },
+                        Src::Obj(o) => (match o { Obj::Loose(f) => f.metadata().map(|m| m.len()).unwrap_or(0), Obj::Packed { len, .. } => *len }, 0, 0),
+                    };
+                    return reply.attr(&sh.opts.ttl, &sh.mk_attr(ino.0, KIND_FILE, 0o644, len, ms, mns));
                 }
                 reply.error(Errno::ENOENT)
             }
@@ -652,7 +1084,7 @@ impl Filesystem for AivsFs {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         _uid: Option<u32>,
@@ -670,13 +1102,36 @@ impl Filesystem for AivsFs {
         reply: ReplyAttr,
     ) {
         let sh = &self.0;
+        trace!("setattr ino={:#x} mode={mode:?} size={size:?} mtime={mtime:?} ctime={_ctime:?} fh={_fh:?}", ino.0);
         if ino.0 == MOUNT_ROOT {
             return reply.attr(&Duration::from_secs(1), &sh.root_attr());
         }
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
         let mut st = ws.st.lock();
+        let (idx, stable) = tryr!(reply, self.res(&mut st, s));
         if st.get(idx).is_none() {
-            return reply.error(Errno::ENOENT);
+            // Unlinked but still open (the kernel flushes cached times/size on close, and
+            // ftruncate works on an unlinked fd): apply to the handle, never fail the close.
+            drop(st);
+            let h = _fh.and_then(|f| sh.handles.lock().get(&f.0).cloned());
+            let mut len = 0;
+            if let Some(h) = &h {
+                if let Src::File(f) = &h.src {
+                    if let Some(sz) = size {
+                        tryr!(reply, f.set_len(sz).map_err(errno));
+                    }
+                    len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                } else if let Src::Obj(o) = &h.src {
+                    len = match o { Obj::Loose(f) => f.metadata().map(|m| m.len()).unwrap_or(0), Obj::Packed { len, .. } => *len };
+                }
+            } else if size.is_some() {
+                return reply.error(Errno::ENOENT);
+            }
+            let (ms, mns) = mtime.map(time_or_now).unwrap_or((0, 0));
+            let perm = mode.map(|m| (m & 0o7777) as u16).unwrap_or(0o644);
+            let mut a = sh.mk_attr(ino.0, KIND_FILE, perm, len, ms, mns);
+            a.nlink = 0;
+            return reply.attr(&ZERO, &a);
         }
         if let Some(sz) = size {
             let p = tryr!(reply, sh.copy_up(ws.slot, &mut st, idx, sz == 0).map_err(errno));
@@ -701,12 +1156,13 @@ impl Filesystem for AivsFs {
         }
         ws.dirty.store(true, Ordering::Relaxed);
         let r = st.get(idx).unwrap();
-        reply.attr(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r));
+        reply.attr(if stable.is_some() { &ZERO } else { &sh.opts.ttl }, &sh.attr_of(ino.0, &r));
     }
 
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
-        let st = ws.st.lock();
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
+        let mut st = ws.st.lock();
+        let (idx, _) = tryr!(reply, self.res(&mut st, s));
         match st.get(idx) {
             Some(NodeRef::Base(b, i)) => reply.data(b.node(i).target.as_deref().unwrap_or("").as_bytes()),
             Some(NodeRef::Own(Node { content: Content::Symlink(t), .. })) => reply.data(t.as_bytes()),
@@ -716,7 +1172,7 @@ impl Filesystem for AivsFs {
 
     fn mknod(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -729,9 +1185,10 @@ impl Filesystem for AivsFs {
             return reply.error(Errno::EPERM);
         }
         let sh = &self.0;
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = name.to_string_lossy();
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         if st.lookup_child(dir, &name).is_some() {
             return reply.error(Errno::EEXIST);
         }
@@ -748,31 +1205,22 @@ impl Filesystem for AivsFs {
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         ws.dirty.store(true, Ordering::Relaxed);
         sh.enqueue(Job { ws: ws.clone(), idx, generation: 1, path: p });
-        let r = st.get(idx).unwrap();
-        reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r), Generation(0));
+        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
     }
 
-    fn mkdir(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _owner: Owner,
-        reply: ReplyEntry,
-    ) {
+    fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, _owner: Owner, reply: ReplyEntry) {
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
             let ws = tryr!(reply, sh.create_ws(&name).map_err(errno));
+            tryr!(reply, sh.save_ws(&ws).map_err(errno));
             let st = ws.st.lock();
-            let _ = st.save(&sh.ws_path(&name));
             let r = st.get(ROOT_IDX).unwrap();
-            return reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, ROOT_IDX, &r), Generation(0));
+            return reply.entry(&sh.opts.ttl, &sh.attr_of(ino_of(ws.slot, ROOT_IDX), &r), Generation(0));
         }
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         if st.lookup_child(dir, &name).is_some() {
             return reply.error(Errno::EEXIST);
         }
@@ -787,14 +1235,14 @@ impl Filesystem for AivsFs {
         });
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         ws.dirty.store(true, Ordering::Relaxed);
-        let r = st.get(idx).unwrap();
-        reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r), Generation(0));
+        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = name.to_string_lossy();
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         let Some(c) = st.lookup_child(dir, &name) else { return reply.error(Errno::ENOENT) };
         if st.get(c).map(|r| r.kind()) == Some(KIND_DIR) {
             return reply.error(Errno::EISDIR);
@@ -802,19 +1250,27 @@ impl Filesystem for AivsFs {
         Shared::dir_remove(&mut st, dir, &name);
         Shared::drop_node(&mut st, c);
         ws.dirty.store(true, Ordering::Relaxed);
+        drop(st);
+        if stable.is_some() {
+            self.0.inval_perws(ws.slot, dir, &name);
+        }
         reply.ok();
     }
 
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let sh = &self.0;
         let name = name.to_string_lossy();
         if parent.0 == MOUNT_ROOT {
+            if name == sh.opts.stable_name {
+                return reply.error(Errno::EBUSY);
+            }
             // Removing a top-level directory deletes the whole workspace.
             tryr!(reply, sh.delete_ws(&name).map_err(errno));
             return reply.ok();
         }
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         let Some(c) = st.lookup_child(dir, &name) else { return reply.error(Errno::ENOENT) };
         if st.get(c).map(|r| r.kind()) != Some(KIND_DIR) {
             return reply.error(Errno::ENOTDIR);
@@ -824,23 +1280,21 @@ impl Filesystem for AivsFs {
         }
         Shared::dir_remove(&mut st, dir, &name);
         Shared::drop_node(&mut st, c);
+        st.vid_memo.clear();
         ws.dirty.store(true, Ordering::Relaxed);
+        drop(st);
+        if stable.is_some() {
+            self.0.inval_perws(ws.slot, dir, &name);
+        }
         reply.ok();
     }
 
-    fn symlink(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        link_name: &OsStr,
-        target: &Path,
-        _owner: Owner,
-        reply: ReplyEntry,
-    ) {
+    fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, _owner: Owner, reply: ReplyEntry) {
         let sh = &self.0;
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = link_name.to_string_lossy();
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         if st.lookup_child(dir, &name).is_some() {
             return reply.error(Errno::EEXIST);
         }
@@ -855,13 +1309,12 @@ impl Filesystem for AivsFs {
         });
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         ws.dirty.store(true, Ordering::Relaxed);
-        let r = st.get(idx).unwrap();
-        reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r), Generation(0));
+        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
     }
 
     fn rename(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -873,8 +1326,8 @@ impl Filesystem for AivsFs {
         if parent.0 == MOUNT_ROOT || newparent.0 == MOUNT_ROOT {
             return reply.error(Errno::EPERM);
         }
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
-        let (ws2, ndir) = tryr!(reply, self.ws_of(newparent.0));
+        let (ws, s1) = tryr!(reply, self.sel(req, parent.0));
+        let (ws2, s2) = tryr!(reply, self.sel(req, newparent.0));
         if ws.slot != ws2.slot {
             return reply.error(Errno::EXDEV);
         }
@@ -884,6 +1337,8 @@ impl Filesystem for AivsFs {
         let name = name.to_string_lossy();
         let newname = newname.to_string_lossy();
         let mut st = ws.st.lock();
+        let (dir, ostable) = tryr!(reply, self.res(&mut st, s1));
+        let (ndir, nstable) = tryr!(reply, self.res(&mut st, s2));
         let Some(src) = st.lookup_child(dir, &name) else { return reply.error(Errno::ENOENT) };
         let src_kind = st.get(src).map(|r| r.kind()).unwrap_or(KIND_FILE);
         if let Some(dst) = st.lookup_child(ndir, &newname) {
@@ -909,21 +1364,51 @@ impl Filesystem for AivsFs {
         }
         Shared::dir_remove(&mut st, dir, &name);
         tryr!(reply, Shared::dir_insert(&mut st, ndir, &newname, src));
+        if src_kind == KIND_DIR {
+            st.vid_memo.clear();
+        }
         ws.dirty.store(true, Ordering::Relaxed);
+        drop(st);
+        if ostable.is_some() || nstable.is_some() {
+            self.0.inval_perws(ws.slot, dir, &name);
+            self.0.inval_perws(ws.slot, ndir, &newname);
+        }
         reply.ok();
+        // The kernel moved the old directory dentry (old vid) to the new name; under the stable
+        // path the new name has its own vid, so make the kernel look it up again.
+        if src_kind == KIND_DIR {
+            if let Some(nv) = nstable {
+                self.0.heal(nv, &newname);
+            }
+        }
     }
 
-    fn link(&self, _req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
+    fn link(&self, req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
         // A hard link is the same node index under a second name. cargo uplifts every final
         // artifact with hard links on *every* build, and rustc's incremental cache uses them too.
         let sh = &self.0;
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
-        let (ws2, ndir) = tryr!(reply, self.ws_of(newparent.0));
-        if ws.slot != ws2.slot {
-            return reply.error(Errno::EXDEV);
-        }
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
+        let (ws2, s2) = tryr!(reply, self.sel(req, newparent.0));
         let newname = newname.to_string_lossy();
+        if ws.slot != ws2.slot {
+            // Across workspaces (e.g. pnpm linking from a store that lives in another top-level dir).
+            let Sel::Idx(sidx) = s else { return reply.error(Errno::EPERM) };
+            let _g = sh.gc_lock.read();
+            let node = tryr!(reply, sh.cross_link(&ws, sidx));
+            let mut st = ws2.st.lock();
+            let (ndir, nstable) = tryr!(reply, self.res(&mut st, s2));
+            if st.lookup_child(ndir, &newname).is_some() {
+                return reply.error(Errno::EEXIST);
+            }
+            let idx = st.alloc(node);
+            tryr!(reply, Shared::dir_insert(&mut st, ndir, &newname, idx));
+            ws2.dirty.store(true, Ordering::Relaxed);
+            sh.stats.cross_links.fetch_add(1, Ordering::Relaxed);
+            return sh.reply_entry(ws2.slot, &mut st, nstable, &newname, idx, reply);
+        }
         let mut st = ws.st.lock();
+        let (idx, _) = tryr!(reply, self.res(&mut st, s));
+        let (ndir, nstable) = tryr!(reply, self.res(&mut st, s2));
         match st.get(idx).map(|r| r.kind()) {
             None => return reply.error(Errno::ENOENT),
             Some(KIND_DIR) => return reply.error(Errno::EPERM),
@@ -935,41 +1420,64 @@ impl Filesystem for AivsFs {
         st.materialize(idx).unwrap().nlink += 1;
         tryr!(reply, Shared::dir_insert(&mut st, ndir, &newname, idx));
         ws.dirty.store(true, Ordering::Relaxed);
-        let r = st.get(idx).unwrap();
-        reply.entry(&sh.opts.ttl, &sh.attr_of(ws.slot, idx, &r), Generation(0));
+        sh.reply_entry(ws.slot, &mut st, nstable, &newname, idx, reply);
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         let sh = &self.0;
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
         let writable = flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
         let trunc = flags.0 & libc::O_TRUNC != 0;
         let mut st = ws.st.lock();
-        let (path, file, fopen) = if writable || trunc {
+        let (idx, _) = tryr!(reply, self.res(&mut st, s));
+        let (src, path, fopen) = if writable || trunc {
+            // No default_permissions on this mount: enforce the owner write bit ourselves.
+            let perm = match st.get(idx) {
+                Some(NodeRef::Base(b, i)) => b.node(i).perm,
+                Some(NodeRef::Own(n)) => n.perm,
+                None => return reply.error(Errno::ENOENT),
+            };
+            if perm & 0o200 == 0 {
+                return reply.error(Errno::EACCES);
+            }
             let p = tryr!(reply, sh.copy_up(ws.slot, &mut st, idx, trunc).map_err(errno));
             let f = tryr!(reply, OpenOptions::new().read(true).write(true).open(&p).map_err(errno));
             *st.writers.entry(idx).or_insert(0) += 1;
             ws.dirty.store(true, Ordering::Relaxed);
-            (p, f, FopenFlags::empty())
+            (Src::File(f), Some(p), FopenFlags::empty())
         } else {
-            let (p, keep) = match st.get(idx) {
-                Some(NodeRef::Base(b, i)) => match b.hashes[i as usize] {
-                    Some(h) => (sh.store.blob_path(&h), true),
-                    None => return reply.error(Errno::EISDIR),
+            let hash = match st.get(idx) {
+                Some(NodeRef::Base(b, i)) => match (b.node(i).kind, b.node(i).hash) {
+                    (KIND_FILE, Some(h)) => Ok(h),
+                    _ => return reply.error(Errno::EISDIR),
                 },
                 Some(NodeRef::Own(n)) => match &n.content {
-                    Content::Blob(h) => (sh.store.blob_path(h), true),
-                    Content::Upper { path, .. } => (path.clone(), false),
+                    Content::Blob(h) => Ok(*h),
+                    Content::Upper { path, .. } => Err(path.clone()),
                     _ => return reply.error(Errno::EISDIR),
                 },
                 None => return reply.error(Errno::ENOENT),
             };
-            let f = tryr!(reply, File::open(&p).map_err(errno));
-            (p, f, if keep { FopenFlags::FOPEN_KEEP_CACHE } else { FopenFlags::empty() })
+            match hash {
+                Ok(h) => {
+                    let o = tryr!(reply, sh.store.open_obj(&h).map_err(errno));
+                    let p = match &o {
+                        Obj::Loose(_) => Some(sh.store.loose_path(&h)),
+                        _ => None,
+                    };
+                    (Src::Obj(o), p, FopenFlags::FOPEN_KEEP_CACHE)
+                }
+                Err(p) => (Src::File(tryr!(reply, File::open(&p).map_err(errno))), Some(p), FopenFlags::empty()),
+            }
         };
         drop(st);
-        let backing = sh.backing_for(ws.slot, idx, &path, &file, &|f| reply.open_backing(f));
-        let fh = sh.register_handle(Handle { file, ws: ws.clone(), idx, writable: writable || trunc, _backing: backing.clone() });
+        let backing = match (&src, &path) {
+            (Src::File(f), Some(p)) | (Src::Obj(Obj::Loose(f)), Some(p)) => {
+                sh.backing_for(ws.slot, idx, p, f, &|f| reply.open_backing(f))
+            }
+            _ => None,
+        };
+        let fh = sh.register_handle(Handle { src, ws: ws.clone(), idx, writable: writable || trunc, _backing: backing.clone() });
         match backing {
             Some(b) => reply.opened_passthrough(FileHandle(fh), fopen, &b),
             None => reply.opened(FileHandle(fh), fopen),
@@ -991,7 +1499,11 @@ impl Filesystem for AivsFs {
         let mut buf = vec![0u8; size as usize];
         let mut n = 0;
         while n < buf.len() {
-            match h.file.read_at(&mut buf[n..], offset + n as u64) {
+            let r = match &h.src {
+                Src::File(f) => f.read_at(&mut buf[n..], offset + n as u64),
+                Src::Obj(o) => o.read_at(&mut buf[n..], offset + n as u64),
+            };
+            match r {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1014,14 +1526,16 @@ impl Filesystem for AivsFs {
         reply: ReplyWrite,
     ) {
         let Some(h) = self.0.handles.lock().get(&fh.0).cloned() else { return reply.error(Errno::EBADF) };
+        let Src::File(f) = &h.src else { return reply.error(Errno::EBADF) };
         if !h.writable {
             return reply.error(Errno::EBADF);
         }
-        tryr!(reply, h.file.write_all_at(data, offset).map_err(errno));
+        tryr!(reply, f.write_all_at(data, offset).map_err(errno));
         reply.written(data.len() as u32);
     }
 
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lo: LockOwner, reply: ReplyEmpty) {
+        trace!("flush ino={:#x}", _ino.0);
         reply.ok();
     }
 
@@ -1056,26 +1570,32 @@ impl Filesystem for AivsFs {
         reply.ok();
     }
 
-    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let sh = &self.0;
-        let mut entries: Vec<(u64, FileType, String)> = vec![
-            (ino.0, FileType::Directory, ".".into()),
-            (ino.0, FileType::Directory, "..".into()),
-        ];
+        let mut entries: Vec<(u64, FileType, String)> =
+            vec![(ino.0, FileType::Directory, ".".into()), (ino.0, FileType::Directory, "..".into())];
         if ino.0 == MOUNT_ROOT {
+            if !sh.opts.stable_name.is_empty() {
+                entries.push((VID_BIT, FileType::Directory, sh.opts.stable_name.clone()));
+            }
             let t = sh.table.read();
             for (n, &s) in &t.by_name {
                 entries.push((ino_of(s, ROOT_IDX), FileType::Directory, n.clone()));
             }
         } else {
-            let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
-            let st = ws.st.lock();
+            let (ws, s) = tryr!(reply, self.sel(req, ino.0));
+            let mut st = ws.st.lock();
+            let (idx, stable) = tryr!(reply, self.res(&mut st, s));
             if st.get(idx).map(|r| r.kind()) != Some(KIND_DIR) {
                 return reply.error(Errno::ENOTDIR);
             }
             for (n, c) in st.children(idx) {
                 let k = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
-                entries.push((ino_of(ws.slot, c), ftype(k), n));
+                let ino = match stable {
+                    Some(pv) if k == KIND_DIR => VID_BIT | sh.intern(pv, &n),
+                    _ => ino_of(ws.slot, c),
+                };
+                entries.push((ino, ftype(k), n));
             }
         }
         let fh = sh.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -1098,6 +1618,10 @@ impl Filesystem for AivsFs {
         reply.ok();
     }
 
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        reply.ok();
+    }
+
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(self.0.store.root.as_os_str().as_bytes()).unwrap();
@@ -1108,25 +1632,19 @@ impl Filesystem for AivsFs {
         reply.statfs(s.f_blocks, s.f_bfree, s.f_bavail, s.f_files, s.f_ffree, s.f_bsize as u32, 255, s.f_frsize as u32);
     }
 
-    fn setxattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        name: &OsStr,
-        value: &[u8],
-        _flags: i32,
-        _pos: u32,
-        reply: ReplyEmpty,
-    ) {
+    fn setxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, value: &[u8], _flags: i32, _pos: u32, reply: ReplyEmpty) {
         let sh = &self.0;
         let name = name.to_string_lossy();
         let val = String::from_utf8_lossy(value).to_string();
         if ino.0 == MOUNT_ROOT {
             match name.as_ref() {
                 "user.aivs.gc" => {
-                    let (n, b) = tryr!(reply, sh.gc().map_err(errno));
-                    eprintln!("aivs: gc removed {n} blobs, {b} bytes");
-                    let _ = fs::write(sh.home.join("last-gc.json"), format!("{{\"blobs\":{n},\"bytes\":{b}}}"));
+                    let ratio = val.trim().parse::<f64>().unwrap_or(0.0);
+                    tryr!(reply, sh.flush_all(true).map_err(errno));
+                    match tryr!(reply, sh.gc(ratio).map_err(errno)) {
+                        Some((n, b)) => eprintln!("aivs: gc removed {n} objects, {b} bytes"),
+                        None => return reply.error(Errno::EBUSY),
+                    }
                     return reply.ok();
                 }
                 "user.aivs.flush" => {
@@ -1134,23 +1652,39 @@ impl Filesystem for AivsFs {
                     tryr!(reply, sh.flush_all(true).map_err(errno));
                     return reply.ok();
                 }
+                "user.aivs.snapshot" => {
+                    let mut it = val.split_whitespace();
+                    let (Some(w), Some(b)) = (it.next(), it.next()) else { return reply.error(Errno::EINVAL) };
+                    tryr!(reply, sh.snapshot(w, b).map_err(errno));
+                    return reply.ok();
+                }
+                "user.aivs.session" => {
+                    let mut it = val.split_whitespace();
+                    let (Some(p), Some(w)) = (it.next().and_then(|p| p.parse().ok()), it.next()) else {
+                        return reply.error(Errno::EINVAL);
+                    };
+                    tryr!(reply, sh.register_session(p, w).map_err(errno));
+                    return reply.ok();
+                }
                 _ => return reply.error(Errno::ENOTSUP),
             }
         }
-        let (ws, idx) = tryr!(reply, self.ws_of(ino.0));
-        if idx == ROOT_IDX && name == "user.aivs.bind" {
-            let base = tryr!(reply, sh.get_base(&val).map_err(errno));
-            let mut st = ws.st.lock();
-            st.bind(base);
-            ws.dirty.store(true, Ordering::Relaxed);
-            return reply.ok();
+        let (ws, s) = tryr!(reply, self.sel(req, ino.0));
+        if let Sel::Idx(ROOT_IDX) = s {
+            if name == "user.aivs.bind" {
+                let base = tryr!(reply, sh.get_base(&val).map_err(errno));
+                let mut st = ws.st.lock();
+                st.bind(base);
+                ws.dirty.store(true, Ordering::Relaxed);
+                return reply.ok();
+            }
         }
         reply.error(Errno::ENOTSUP)
     }
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -1161,9 +1695,10 @@ impl Filesystem for AivsFs {
         reply: ReplyCreate,
     ) {
         let sh = &self.0;
-        let (ws, dir) = tryr!(reply, self.ws_of(parent.0));
+        let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let name = name.to_string_lossy();
         let mut st = ws.st.lock();
+        let (dir, stable) = tryr!(reply, self.res(&mut st, s));
         if st.lookup_child(dir, &name).is_some() {
             return reply.error(Errno::EEXIST);
         }
@@ -1180,13 +1715,15 @@ impl Filesystem for AivsFs {
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         st.writers.insert(idx, 1);
         ws.dirty.store(true, Ordering::Relaxed);
-        let attr = sh.attr_of(ws.slot, idx, &st.get(idx).unwrap());
+        let attr = sh.attr_of(ino_of(ws.slot, idx), &st.get(idx).unwrap());
         drop(st);
+        // Under the stable path a file dentry must be revalidated on every walk (TTL 0).
+        let ttl = if stable.is_some() { ZERO } else { sh.opts.ttl };
         let backing = sh.backing_for(ws.slot, idx, &p, &f, &|f| reply.open_backing(f));
-        let fh = sh.register_handle(Handle { file: f, ws: ws.clone(), idx, writable: true, _backing: backing.clone() });
+        let fh = sh.register_handle(Handle { src: Src::File(f), ws: ws.clone(), idx, writable: true, _backing: backing.clone() });
         match backing {
-            Some(b) => reply.created_passthrough(&sh.opts.ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty(), &b),
-            None => reply.created(&sh.opts.ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty()),
+            Some(b) => reply.created_passthrough(&ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty(), &b),
+            None => reply.created(&ttl, &attr, Generation(0), FileHandle(fh), FopenFlags::empty()),
         }
     }
 }
@@ -1194,15 +1731,14 @@ impl Filesystem for AivsFs {
 pub fn mount(home: &Path, mnt: &Path, opts: Opts) -> io::Result<()> {
     let sh = Shared::new(home, opts.clone())?;
     let mut cfg = Config::default();
-    cfg.mount_options = vec![
-        MountOption::FSName("aivs".into()),
-        MountOption::Subtype("aivs".into()),
-        MountOption::DefaultPermissions,
-        MountOption::NoAtime,
-    ];
+    // No DefaultPermissions: the kernel would otherwise fetch attributes for every path component
+    // (stable-path directories have attribute TTL 0). Single-user mount; open() checks write bits.
+    cfg.mount_options = vec![MountOption::FSName("aivs".into()), MountOption::Subtype("aivs".into()), MountOption::NoAtime];
     cfg.n_threads = Some(opts.threads.max(1));
     cfg.clone_fd = opts.threads > 1;
-    fuser::mount(AivsFs(sh), mnt, &cfg)
+    let session = Session::new(AivsFs(sh.clone()), mnt, &cfg)?;
+    let _ = sh.notifier.set(session.notifier());
+    session.run()
 }
 
 /// Used by tests: whether `ino` encodes a workspace-local own node.
