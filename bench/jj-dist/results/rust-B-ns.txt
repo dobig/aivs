@@ -1,0 +1,78 @@
+   clone: rc=0 270 ms  units=0
+   init: rc=0 36 ms  units=0
+   prep-create: rc=0 105 ms  units=0
+   prep-build: rc=0 6904 ms  units=147
+   prep-snapshot: rc=0 10 ms  units=0
+   prep-forget: rc=0 71 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B-ns/): 1251336192
+   store: 1250291712 (objects 1235464192, packs 14819328, tmp 4096)  bases: 20480  ws hdr: 4096  base dir (.jj only): 970752
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 87 ms  units=0
+   ws1-jjst: rc=0 13 ms  units=0
+   ws1-build: rc=0 71 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B-ns/): 1251446784
+   store: 1250332672 (objects 1235464192, packs 14860288, tmp 4096)  bases: 20480  ws hdr: 8192  base dir (.jj only): 1036288
+   du: ws1                              1812        41.8 KB        37.5 KB           12
+   du: workspace-exclusive bytes (sum): 41.8 KB
+   ws2-create: rc=0 88 ms  units=0
+   ws2-jjst: rc=0 13 ms  units=0
+   ws2-build: rc=0 68 ms  units=0
+   ws3-create: rc=0 88 ms  units=0
+   ws3-jjst: rc=0 13 ms  units=0
+   ws3-build: rc=0 67 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B-ns/): 1251590144
+   store: 1250336768 (objects 1235464192, packs 14864384, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1167360
+   du: ws1                              1812         2.5 KB         2.3 KB            7
+   du: ws2                              1812         2.5 KB         2.3 KB            7
+   du: ws3                              1812         2.5 KB         2.3 KB            7
+   du: workspace-exclusive bytes (sum): 7.5 KB
+   outputs (target/debug, excl. incremental/): 1288 files; differing ws1 vs ws2: 0, ws1 vs ws3: 0
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 523 ms  units=2
+   ws1-noop: rc=0 61 ms  units=0
+   ws2-rebuild: rc=0 363 ms  units=1
+   ws2-noop: rc=0 61 ms  units=0
+   ws3-rebuild: rc=0 510 ms  units=2
+   ws3-noop: rc=0 62 ms  units=0
+   ws1-noop-counted: rc=0 60 ms  units=0
+   opstat lookup          324 calls       0.4 ms
+   opstat getattr         452 calls       0.4 ms
+   opstat open            477 calls       0.8 ms
+   ws1-noop-before-jjst: rc=0 63 ms  units=0
+   jj st [dirty set, 1st after build]: 11 (dirty set: 1709 paths) 
+   jj st [dirty set, steady]: 7 (dirty set: 0 paths) 7 (dirty set: 0 paths) 7 (dirty set: 0 paths) 7 (dirty set: 0 paths) 7 (dirty set: 0 paths) 
+   jj st [full scan]: 8 8 8 8 9 
+   jj st [dirty set, 1 new file]: 49 (dirty set: 1 paths) 
+   jj st [dirty set, file removed]: 38 (dirty set: 1 paths) 
+   jj st [full scan, 1 new file]: 45 
+   jj st [full scan, file removed]: 46 
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B-ns/): 1656733696
+   store: 1655103488 (objects 1639653376, packs 15441920, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1544192
+   du: ws1                              1820       141.9 MB       122.7 KB           32
+   du: ws2                              1816       119.5 MB        94.6 KB           23
+   du: ws3                              1820       141.3 MB       122.7 KB           31
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   gc: rc=0 28 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B-ns/): 1295077376
+   store: 1293443072 (objects 1280638976, packs 12795904, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1544192
+   du: ws1                              1820       141.9 MB       122.7 KB           32
+   du: ws2                              1816       119.5 MB        94.6 KB           23
+   du: ws3                              1820       141.3 MB       122.7 KB           31
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   verify: rc=0 71 ms  units=0
+   verify: unreferenced (garbage) 0 objects, 0.0 KB
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    9.0 KB
+   verify: bases:                 2 (logical 1.10 GB)
+   verify: workspaces:            3 (logical sum 3.52 GB)
+   verify: TOTAL logical 4.62 GB vs physical 1.29 GB  => 3.6x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: ws1                              1820       141.9 MB       122.7 KB           32
+   verify: ws2                              1816       119.5 MB        94.6 KB           23
+   verify: ws3                              1820       141.3 MB       122.7 KB           31
+   verify: workspace-exclusive bytes (sum): 402.7 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: ns (ns)
+done

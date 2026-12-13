@@ -159,7 +159,14 @@ pub fn new_ws(mnt: &Path, wsn: &str, basename: &str) -> Result<Duration> {
 
 /// Delete an aivs workspace (its exclusive objects become garbage).
 pub fn rm_ws(mnt: &Path, wsn: &str) -> Result<()> {
-    std::fs::remove_dir(mnt.join(wsn)).with_context(|| format!("remove aivs workspace {wsn}"))?;
+    if !mnt.join(wsn).is_dir() {
+        bail!("no aivs workspace {wsn} under {}", mnt.display());
+    }
+    setxattr(mnt, "user.aivs.rmws", wsn).with_context(|| format!("remove aivs workspace {wsn}"))?;
+    let t = Instant::now();
+    while mnt.join(wsn).exists() && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 

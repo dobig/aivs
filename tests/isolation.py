@@ -18,6 +18,12 @@ W = os.path.abspath(sys.argv[1])
 HOME = os.path.join(W, "home")
 M = os.path.join(W, "mnt")
 ENV = dict(os.environ, AIVS_HOME=HOME, JJ_USER="iso", JJ_EMAIL="iso@localhost")
+# `jj` is this jj distribution (upstream jj cannot open aivs working copies).
+JJBIN = os.path.join(W, "bin")
+os.makedirs(JJBIN, exist_ok=True)
+if not os.path.exists(os.path.join(JJBIN, "jj")):
+    os.symlink(AIVS_NS, os.path.join(JJBIN, "jj"))
+ENV["PATH"] = JJBIN + ":" + ENV["PATH"]
 FAILS = []
 RESULTS = []
 KINDS = ["perws", "stable"]  # + "ns" when the namespace mode is available (see main)
@@ -90,7 +96,7 @@ class Agent:
         cmd = [sys.executable, "-u", "-c", AGENT]
         if kind == "ns":
             # <mnt>/ws is a bind mount of <mnt>/<ws> in a private user+mount namespace
-            cmd = [AIVS_NS, "run", ws, "--mnt", M, "--mode", "ns", "--no-cd", "--"] + cmd
+            cmd = [AIVS_NS, "aivs", "run", ws, "--mnt", M, "--mode", "ns", "--no-cd", "--"] + cmd
         self.p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True)
 
@@ -142,7 +148,7 @@ def write(kind, ws, rel, data):
 
 
 def verify_ok(tag):
-    r = subprocess.run([AIVS, "verify", "--mnt", M], env=ENV, capture_output=True, text=True)
+    r = subprocess.run([AIVS, "aivs", "verify", "--mnt", M], env=ENV, capture_output=True, text=True)
     ok = r.returncode == 0 and "INVARIANT OK" in r.stdout
     check(f"{tag}: aivs verify passes (re-hash, no duplicates, no dangling refs)", ok, r.stdout[-600:] + r.stderr[-300:])
     return r.stdout
@@ -158,16 +164,16 @@ def setup():
     open(os.path.join(src, "p.txt"), "wb").write(ORIG_P)
     open(os.path.join(src, "q.bin"), "wb").write(ORIG_Q)
     open(os.path.join(src, "sub/r.txt"), "wb").write(b"r\n")
-    sh(AIVS, "import", "iso", src)
+    sh(AIVS, "aivs", "import", "iso", src)
     os.makedirs(M, exist_ok=True)
-    daemon = subprocess.Popen([AIVS, "mount", M, "--gc-interval", "1"], env=ENV,
+    daemon = subprocess.Popen([AIVS, "aivs", "mount", M, "--foreground", "--gc-interval", "1"], env=ENV,
                               stdout=open(os.path.join(W, "daemon.log"), "a"), stderr=subprocess.STDOUT)
     for _ in range(200):
         if os.path.ismount(M):
             break
         time.sleep(0.05)
     for i in range(1, 11):
-        sh(AIVS, "new", f"w{i}", "--mnt", M, "--base", "iso")
+        sh(AIVS, "aivs", "new", f"w{i}", "--mnt", M, "--base", "iso")
     return daemon
 
 
@@ -185,7 +191,7 @@ def t1_sequential():
             check(f"1/{kind}: w1 sees X via {k2}", read(k2, "w1", f) == X)
             check(f"1/{kind}: w2 sees Y via {k2}", read(k2, "w2", f) == Y)
             check(f"1/{kind}: w3 (untouched) sees original via {k2}", read(k2, "w3", f) == ORIG_P)
-    sh(AIVS, "new", "fresh1", "--mnt", M, "--base", "iso")
+    sh(AIVS, "aivs", "new", "fresh1", "--mnt", M, "--base", "iso")
     check("1: a new workspace from the base sees the original", read("perws", "fresh1", "p.txt") == ORIG_P)
     verify_ok("1")
 
@@ -257,8 +263,8 @@ def t3_same_content():
         write(kind, "w1", "same.txt", s)
         write(kind, "w2", "same.txt", s)
         flush()
-        out1 = sh(AIVS, "du", "--paths", "w1")
-        out2 = sh(AIVS, "du", "--paths", "w2")
+        out1 = sh(AIVS, "aivs", "du", "--paths", "w1")
+        out2 = sh(AIVS, "aivs", "du", "--paths", "w2")
         for nm in ("same.bin", "same.txt"):
             check(f"3/{kind}: both see {nm}", read(kind, "w1", nm) == read(kind, "w2", nm) == (S if nm.endswith("bin") else s))
             check(f"3/{kind}: {nm} is stored once (shared, exclusive to neither)",
@@ -266,7 +272,7 @@ def t3_same_content():
         write(kind, "w1", "same.bin", b"changed by w1")
         check(f"3/{kind}: w1 changed same.bin, w2 unaffected", read(kind, "w2", "same.bin") == S and read(kind, "w1", "same.bin") == b"changed by w1")
         flush()
-        out2 = sh(AIVS, "du", "--paths", "w2")
+        out2 = sh(AIVS, "aivs", "du", "--paths", "w2")
         check(f"3/{kind}: after the change the old content is now exclusive to w2 (still stored once)", "/same.bin\tblob" in out2)
     verify_ok("3")
 
@@ -447,9 +453,11 @@ def t7_jj():
         sh("jj", "describe", "-m", "base", cwd=repo)
         sh("jj", "new", cwd=repo)
         sh("jj", "st", cwd=repo)
-    sh(AIVS, "import", "jjb", repo, "--jj")
+    sh(AIVS, "aivs", "import", "jjb", repo)
+    # jj-dist: `jj workspace add` creates the aivs workspace (repo settings given with --config here).
+    cfg = ["--config", "aivs.enabled=true", "--config", f"aivs.home={HOME}", "--config", f"aivs.mnt={M}"]
     for w in ("j1", "j2", "j3"):
-        sh(AIVS, "new", w, "--mnt", M, "--base", "jjb", "--jj-repo", repo)
+        sh("jj", "-R", repo, *cfg, "workspace", "add", w, "--base", "jjb")
     sh("sed", "-i", "s/line2/line2 changed by j1/", f"{M}/j1/P.txt")
     a = Agent("j2")
     a.do(f"s = open({M + '/ws/P.txt'!r}).read().replace('line2', 'line2 changed by j2'); open({M + '/ws/P.txt'!r},'w').write(s)")
@@ -458,8 +466,8 @@ def t7_jj():
     d2 = sh("jj", "diff", "--git", env=dict(ENV, AIVS_WORKSPACE="j2"), cwd=f"{M}/ws")
     d3 = sh("jj", "diff", "--stat", env=dict(ENV, AIVS_WORKSPACE="j3"), cwd=f"{M}/ws")
     if "ns" in KINDS:
-        d2n = sh(AIVS_NS, "run", "j2", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--git")
-        d3n = sh(AIVS_NS, "run", "j3", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--stat")
+        d2n = sh(AIVS_NS, "aivs", "run", "j2", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--git")
+        d3n = sh(AIVS_NS, "aivs", "run", "j3", "--mnt", M, "--mode", "ns", "--", "jj", "diff", "--stat")
         check("7/ns: j2's jj diff in the namespace mode equals the pid-mode one", d2n == d2, d2n)
         check("7/ns: untouched j3 has no changes in the namespace mode", "0 files changed" in d3n or d3n.strip() == "", d3n)
     log("    jj diff in j1:\n      " + "\n      ".join(d1.strip().splitlines()))
@@ -500,7 +508,7 @@ print(json.dumps({"mode": os.environ.get("AIVS_MODE"), "cwd": os.getcwd(), "uid"
 
 
 def ns_json(ws, *extra, binary=None, mode="ns"):
-    r = subprocess.run([binary or AIVS_NS, "run", ws, "--mnt", M, "--mode", mode, *extra, "--", sys.executable, "-c", NS_PROBE],
+    r = subprocess.run([binary or AIVS_NS, "aivs", "run", ws, "--mnt", M, "--mode", mode, *extra, "--", sys.executable, "-c", NS_PROBE],
                        env=ENV, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr)
@@ -544,8 +552,8 @@ def t8_ns():
           a2.do(f"r = open({M + '/ws/p.txt'!r},'rb').read().decode()") == "w2 ns data")
     a1.close(); a2.close()
     # nesting: inside ns w1, aivs run w2 sees w2; the outer view is unchanged afterwards
-    out = subprocess.run([AIVS_NS, "run", "w1", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
-                          f"cat {M}/ws/p.txt; echo; {AIVS_NS} run w2 -- sh -c 'cat {M}/ws/p.txt; echo; echo $AIVS_MODE'; cat {M}/ws/p.txt; echo; echo $AIVS_MODE"],
+    out = subprocess.run([AIVS_NS, "aivs", "run", "w1", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
+                          f"cat {M}/ws/p.txt; echo; {AIVS_NS} aivs run w2 -- sh -c 'cat {M}/ws/p.txt; echo; echo $AIVS_MODE'; cat {M}/ws/p.txt; echo; echo $AIVS_MODE"],
                          env=ENV, capture_output=True, text=True)
     check("8: nested aivs run (w1 -> w2 -> back): each level sees its own workspace",
           out.stdout.split("\n")[:5] == ["w1 rewrote in ns", "w2 ns data", "ns", "w1 rewrote in ns", "ns"], out.stdout + out.stderr)
@@ -553,7 +561,7 @@ def t8_ns():
     res = os.path.join(W, "ns-daemon.out")
     if os.path.exists(res):
         os.unlink(res)
-    subprocess.run([AIVS_NS, "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
+    subprocess.run([AIVS_NS, "aivs", "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
                     f"setsid sh -c 'sleep 1.5; cat {M}/ws/p.txt > {res}.tmp; mv {res}.tmp {res}' </dev/null >/dev/null 2>&1 &"],
                    env=ENV, check=True)
     for _ in range(100):
@@ -576,7 +584,7 @@ def t8_ns():
             check("8: auto-mode fallback", False, repr(e))
     j, err = ns_json("w2", mode="pid")
     check("8: --mode pid still works", j["mode"] == "pid" and bytes.fromhex(j["data"]) == b"w2 ns data", err)
-    r = subprocess.run([AIVS_NS, "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c", f"ls {M}/ws/ >/dev/null && {AIVS_NS} gc --mnt {M} --full >/dev/null && echo ok"],
+    r = subprocess.run([AIVS_NS, "aivs", "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c", f"ls {M}/ws/ >/dev/null && {AIVS_NS} aivs gc --mnt {M} --full >/dev/null && echo ok"],
                        env=ENV, capture_output=True, text=True)
     check("8: daemon control (aivs gc via setxattr) works from inside the namespace", r.stdout.strip() == "ok", r.stderr)
     write("perws", "w1", "p.txt", ORIG_P); write("perws", "w2", "p.txt", ORIG_P)
@@ -585,7 +593,7 @@ def t8_ns():
 
 def main():
     daemon = setup()
-    r = subprocess.run([AIVS_NS, "run", "w1", "--mnt", M, "--mode", "ns", "--", "true"], env=ENV, capture_output=True, text=True)
+    r = subprocess.run([AIVS_NS, "aivs", "run", "w1", "--mnt", M, "--mode", "ns", "--", "true"], env=ENV, capture_output=True, text=True)
     if r.returncode == 0:
         KINDS.append("ns")
         log(f"namespace mode available ({AIVS_NS}): access paths = {KINDS}")

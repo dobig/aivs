@@ -26,3 +26,7 @@ fastcdc = "5.0.0"
 [profile.release]
 # jj-cli is large; thin LTO keeps release builds reasonable
 lto = "thin"
+
+[features]
+# Only for running jj's own CLI test suite against this binary (test signing/secret backends).
+test-fakes = ["jj-lib/testing"]

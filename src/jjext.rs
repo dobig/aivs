@@ -15,7 +15,7 @@ use crate::{base, ctl, ops, wc, ws};
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 use futures::future::try_join_all;
 use jj_cli::cli_util::{BoxedAsyncCliDispatch, CliRunner, CommandHelper, RevisionArg, WorkspaceCommandHelper};
-use jj_cli::command_error::{user_error, CommandError};
+use jj_cli::command_error::{internal_error_with_message, user_error, CommandError};
 use jj_cli::description_util::{add_trailers, join_message_paragraphs};
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
@@ -356,7 +356,10 @@ fn aivs_name_of(repo: &jj_lib::repo::ReadonlyRepo, loc: &Loc, name: &WorkspaceNa
 
 /// Release an aivs workspace's space, and its base if it was created for it alone.
 fn release(ui: &Ui, loc: &Loc, aname: &str) -> Result<(), CommandError> {
-    let base = ws::read_ws_header(&ws::ws_header_path(&loc.home, aname)).ok().and_then(|h| h.base);
+    let base = wc::read_meta(&loc.mnt.join(aname).join(".jj/working_copy"))
+        .map(|m| m.base)
+        .filter(|b| !b.is_empty())
+        .or_else(|| ws::read_ws_header(&ws::ws_header_path(&loc.home, aname)).ok().and_then(|h| h.base));
     ops::rm_ws(&loc.mnt, aname).map_err(ae)?;
     writeln!(ui.status(), "Released aivs workspace {aname} ({})", loc.mnt.join(aname).display())?;
     if let Some(b) = base {
@@ -775,7 +778,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
     let Top::Aivs(cmd) = cmd;
     match cmd {
         AivsCmd::Init { base: bname, consume, no_base, loc: la } => {
-            let wsc = helper.workspace_helper(ui).await?;
+            let mut wsc = helper.workspace_helper(ui).await?;
             if wsc.working_copy().name() == wc::NAME {
                 return Err(user_error("Run `jj aivs init` in a regular workspace (e.g. the main one)"));
             }
@@ -790,6 +793,21 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
                     ops::import(&loc.home, &bname, &root, consume, Some(meta), false).map_err(ae)?;
+                    if consume {
+                        // The files now live only in the base. Give this workspace an empty sparse set
+                        // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
+                        let (mut locked, _) = wsc.start_working_copy_mutation().await?;
+                        locked.locked_wc().set_sparse_patterns(vec![]).await.map_err(|e| {
+                            internal_error_with_message("Failed to clear the sparse patterns", e)
+                        })?;
+                        let op_id = locked.locked_wc().old_operation_id().clone();
+                        locked.finish(op_id).await?;
+                        writeln!(
+                            ui.status(),
+                            "Workspace {} now checks out no files (sparse patterns cleared; `jj sparse reset` restores them)",
+                            wsc.workspace_name().as_symbol()
+                        )?;
+                    }
                 }
             }
             let exe = std::env::current_exe()?;

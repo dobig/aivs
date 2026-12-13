@@ -1,7 +1,37 @@
 # aivs
 
-Incremental, isolated workspaces for AI coding agents, backed by jj. N workspaces of a
-built Rust repo (including `target/`) cost roughly one copy plus their deltas.
+Incremental, isolated workspaces for AI coding agents, as a **jj distribution**: one binary built on
+`jj-cli` 0.48 that behaves exactly like jj, plus copy-on-write agent workspaces. N workspaces of a built
+repo (including `target/`, `node_modules/`) cost roughly one copy plus their deltas, are created in O(1),
+and every agent sees its workspace at the same stable path.
 
-**Status: Phase 0 spike.** See [docs/phase0-findings.md](docs/phase0-findings.md) for the
-design, measurements and Phase 1 plan, and `demo/demo.sh` for an end-to-end run.
+## Install
+
+```sh
+cargo build --release
+cp target/release/aivs ~/.local/bin/aivs.new && mv -f ~/.local/bin/aivs.new ~/.local/bin/aivs
+ln -sfn ~/.local/bin/aivs ~/.local/bin/jj     # must be a symlink (AppArmor userns profile is on the aivs path)
+```
+
+## Usage
+
+```sh
+jj git clone <url> proj && cd proj
+cargo build                         # optional: outputs become part of the base
+jj aivs init                        # import this checkout as base `main`, enable aivs for the repo
+jj workspace add agent1             # O(1) CoW workspace at .jj/aivs/mnt/agent1 (daemon auto-starts)
+jj workspace add agent2 -r main
+jj workspace run agent1 -- cargo test       # run at the stable path <mnt>/ws (private namespace)
+jj workspace shell agent2
+jj st / jj diff / jj commit / jj rebase …   # plain jj, in any workspace
+jj workspace list --aivs            # daemon, bases, workspaces
+jj workspace forget agent1          # also deletes the CoW workspace
+jj aivs snapshot agent2 built && jj workspace add agent3 --base built   # fork a built state
+jj aivs gc | verify | du | status   # store maintenance
+```
+
+`jj workspace add --plain <path>` makes a regular jj workspace; repos without `aivs.enabled` are untouched.
+
+Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, limitations);
+history: [phase 0](docs/phase0-findings.md), [phase 1](docs/phase1-results.md),
+[phase 1-ns](docs/phase1-ns-results.md).

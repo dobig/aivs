@@ -61,7 +61,7 @@ class Agent:
     def __init__(self, kind, ws):
         cmd = [sys.executable, "-u", "-c", AGENT]
         if kind == "ns":
-            cmd = [AIVS_NS, "run", ws, "--mnt", M, "--mode", "ns", "--no-cd", "--"] + cmd
+            cmd = [AIVS_NS, "aivs", "run", ws, "--mnt", M, "--mode", "ns", "--no-cd", "--"] + cmd
         self.p = subprocess.Popen(cmd, env=dict(ENV, AIVS_WORKSPACE=ws), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def do(self, code):
@@ -110,23 +110,23 @@ def setup():
     src = os.path.join(W, "src")
     os.makedirs(os.path.join(src, "gc"), exist_ok=True)
     open(os.path.join(src, "keep.txt"), "w").write("keep\n")
-    subprocess.run([AIVS, "import", "gcb", src], env=ENV, check=True, capture_output=True)
+    subprocess.run([AIVS, "aivs", "import", "gcb", src], env=ENV, check=True, capture_output=True)
     os.makedirs(M, exist_ok=True)
-    d = subprocess.Popen([AIVS, "mount", M, "--gc-interval", "1"], env=dict(ENV, AIVS_TEST_COMMIT_DELAY_MS=str(DELAY_MS)),
+    d = subprocess.Popen([AIVS, "aivs", "mount", M, "--foreground", "--gc-interval", "1"], env=dict(ENV, AIVS_TEST_COMMIT_DELAY_MS=str(DELAY_MS)),
                          stdout=open(os.path.join(W, "daemon.log"), "a"), stderr=subprocess.STDOUT)
     for _ in range(200):
         if os.path.ismount(M):
             break
         time.sleep(0.05)
     for w in ("g1", "g2"):
-        subprocess.run([AIVS, "new", w, "--mnt", M, "--base", "gcb"], env=ENV, check=True, capture_output=True)
+        subprocess.run([AIVS, "aivs", "new", w, "--mnt", M, "--base", "gcb"], env=ENV, check=True, capture_output=True)
     return d
 
 
 def ns_available():
     if not os.path.exists(AIVS_NS):
         return False
-    r = subprocess.run([AIVS_NS, "run", "g1", "--mnt", M, "--mode", "ns", "--", "true"], env=ENV, capture_output=True)
+    r = subprocess.run([AIVS_NS, "aivs", "run", "g1", "--mnt", M, "--mode", "ns", "--", "true"], env=ENV, capture_output=True)
     return r.returncode == 0
 
 
@@ -226,7 +226,7 @@ def main():
         stop.set()
         t.join()
         check(f"gc --full loop never failed ({runs[0]} runs)", not errs, str(errs[:3]))
-        r = subprocess.run([AIVS, "verify", "--mnt", M], env=ENV, capture_output=True, text=True)
+        r = subprocess.run([AIVS, "aivs", "verify", "--mnt", M], env=ENV, capture_output=True, text=True)
         check("aivs verify: invariant OK, no dangling refs", "INVARIANT OK" in r.stdout and "dangling refs:         0" in r.stdout,
               r.stdout[-500:])
         g2 = open(f"{M}/g2/keep.txt").read()

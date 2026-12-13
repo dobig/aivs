@@ -1362,7 +1362,14 @@ impl Filesystem for AivsFs {
             if name == sh.opts.stable_name {
                 return reply.error(Errno::EBUSY);
             }
-            // Removing a top-level directory deletes the whole workspace.
+            // rmdir of a workspace root behaves like any rmdir: only an empty one goes away.
+            // (Tools remove "empty" parent directories by trying rmdir and expecting ENOTEMPTY;
+            // jj's checkout does that up to the workspace root.) Deleting a workspace with
+            // contents is explicit: setxattr user.aivs.rmws on the mount root.
+            let Some(ws) = sh.ws_by_name(&name) else { return reply.error(Errno::ENOENT) };
+            if !ws.st.lock().children(ROOT_IDX).is_empty() {
+                return reply.error(Errno::ENOTEMPTY);
+            }
             tryr!(reply, sh.delete_ws(&name).map_err(errno));
             return reply.ok();
         }
@@ -1800,6 +1807,13 @@ impl Filesystem for AivsFs {
                     tryr!(reply, sh.snapshot(w, b, it.next()).map_err(errno));
                     return reply.ok();
                 }
+                "user.aivs.rmws" => {
+                    tryr!(reply, sh.delete_ws(val.trim()).map_err(errno));
+                    // Drop the kernel's cached entry for <mnt>/<ws> (asynchronously: the kernel
+                    // holds the mount root's lock until this request is answered).
+                    let _ = sh.inval_tx.send((MOUNT_ROOT, val.trim().to_string(), None));
+                    return reply.ok();
+                }
                 "user.aivs.session" => {
                     let mut it = val.split_whitespace();
                     let (Some(p), Some(w)) = (it.next().and_then(|p| p.parse().ok()), it.next()) else {
@@ -1817,7 +1831,10 @@ impl Filesystem for AivsFs {
                 let base = tryr!(reply, sh.get_base(&val).map_err(errno));
                 let mut st = ws.st.lock();
                 st.bind(base);
+                drop(st);
+                // Persist right away: the header names the base (used when releasing the workspace).
                 ws.dirty.store(true, Ordering::Relaxed);
+                tryr!(reply, sh.save_ws(&ws).map_err(errno));
                 return reply.ok();
             }
         }

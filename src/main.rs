@@ -57,7 +57,10 @@ fn flags(args: &[String], switches: &[&str]) -> (Vec<String>, HashMap<String, St
 pub const MOUNT_SWITCHES: &[&str] = &["passthrough", "no-writeback", "foreground"];
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    // Non-UTF-8 argv can't be one of ours: let the jj CLI report it exactly like upstream.
+    let Ok(args) = std::env::args_os().map(|a| a.into_string()).collect::<Result<Vec<String>, _>>() else {
+        return jjext::run();
+    };
     // cargo's RUSTC_WRAPPER must be a bare executable: a symlink named aivs-rustc-wrapper works.
     if Path::new(&args[0]).file_name().and_then(|n| n.to_str()) == Some("aivs-rustc-wrapper") {
         return ops::rustc_wrapper(&args[1..]).map_or_else(fail, |_| ExitCode::SUCCESS);
