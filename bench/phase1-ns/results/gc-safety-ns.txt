@@ -1,0 +1,134 @@
+== access path: perws
+  ok   perws/packed/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/committed/unlink: gc kept the object while the handle is open (found in store: pack)
+  ok   perws/packed/committed/unlink: P is gone for new opens
+  ok   perws/packed/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/packed/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/committed/rename: gc kept the object while the handle is open (found in store: pack)
+  ok   perws/packed/committed/rename: new opens see the replacement
+  ok   perws/packed/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   perws/packed/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/hashing/unlink: P is gone for new opens
+  ok   perws/packed/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/packed/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/hashing/rename: new opens see the replacement
+  ok   perws/packed/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   perws/packed/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/hashing-then-committed/unlink: P is gone for new opens
+  ok   perws/packed/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/packed/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/packed/hashing-then-committed/rename: new opens see the replacement
+  ok   perws/packed/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   perws/loose/committed/unlink: P is gone for new opens
+  ok   perws/loose/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   perws/loose/committed/rename: new opens see the replacement
+  ok   perws/loose/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/hashing/unlink: P is gone for new opens
+  ok   perws/loose/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/hashing/rename: new opens see the replacement
+  ok   perws/loose/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/hashing-then-committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   perws/loose/hashing-then-committed/unlink: P is gone for new opens
+  ok   perws/loose/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   perws/loose/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   perws/loose/hashing-then-committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   perws/loose/hashing-then-committed/rename: new opens see the replacement
+  ok   perws/loose/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+== access path: stable
+  ok   stable/packed/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/committed/unlink: gc kept the object while the handle is open (found in store: pack)
+  ok   stable/packed/committed/unlink: P is gone for new opens
+  ok   stable/packed/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/packed/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/committed/rename: gc kept the object while the handle is open (found in store: pack)
+  ok   stable/packed/committed/rename: new opens see the replacement
+  ok   stable/packed/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   stable/packed/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/hashing/unlink: P is gone for new opens
+  ok   stable/packed/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/packed/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/hashing/rename: new opens see the replacement
+  ok   stable/packed/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   stable/packed/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/hashing-then-committed/unlink: P is gone for new opens
+  ok   stable/packed/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/packed/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/packed/hashing-then-committed/rename: new opens see the replacement
+  ok   stable/packed/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   stable/loose/committed/unlink: P is gone for new opens
+  ok   stable/loose/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   stable/loose/committed/rename: new opens see the replacement
+  ok   stable/loose/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/hashing/unlink: P is gone for new opens
+  ok   stable/loose/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/hashing/rename: new opens see the replacement
+  ok   stable/loose/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/hashing-then-committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   stable/loose/hashing-then-committed/unlink: P is gone for new opens
+  ok   stable/loose/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   stable/loose/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   stable/loose/hashing-then-committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   stable/loose/hashing-then-committed/rename: new opens see the replacement
+  ok   stable/loose/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+== access path: ns
+  ok   ns/packed/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/committed/unlink: gc kept the object while the handle is open (found in store: pack)
+  ok   ns/packed/committed/unlink: P is gone for new opens
+  ok   ns/packed/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/packed/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/committed/rename: gc kept the object while the handle is open (found in store: pack)
+  ok   ns/packed/committed/rename: new opens see the replacement
+  ok   ns/packed/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   ns/packed/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/hashing/unlink: P is gone for new opens
+  ok   ns/packed/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/packed/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/hashing/rename: new opens see the replacement
+  ok   ns/packed/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   ns/packed/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/hashing-then-committed/unlink: P is gone for new opens
+  ok   ns/packed/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/packed/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/packed/hashing-then-committed/rename: new opens see the replacement
+  ok   ns/packed/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   ns/loose/committed/unlink: P is gone for new opens
+  ok   ns/loose/committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   ns/loose/committed/rename: new opens see the replacement
+  ok   ns/loose/committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/hashing/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/hashing/unlink: P is gone for new opens
+  ok   ns/loose/hashing/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/hashing/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/hashing/rename: new opens see the replacement
+  ok   ns/loose/hashing/rename: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/hashing-then-committed/unlink: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/hashing-then-committed/unlink: gc kept the object while the handle is open (found in store: loose)
+  ok   ns/loose/hashing-then-committed/unlink: P is gone for new opens
+  ok   ns/loose/hashing-then-committed/unlink: after close, gc --full reclaims the original (no leak)
+  ok   ns/loose/hashing-then-committed/rename: open handle reads the original bytes throughout gc (first + 12 reads + after 2x gc --full)
+  ok   ns/loose/hashing-then-committed/rename: gc kept the object while the handle is open (found in store: loose)
+  ok   ns/loose/hashing-then-committed/rename: new opens see the replacement
+  ok   ns/loose/hashing-then-committed/rename: after close, gc --full reclaims the original (no leak)
+  ok   gc --full loop never failed (3671 runs)
+  ok   aivs verify: invariant OK, no dangling refs
+  ok   untouched workspace g2 intact
+
+RESULT: 129/129 checks passed

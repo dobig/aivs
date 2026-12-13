@@ -3,11 +3,12 @@
 Branch `phase1-ns`, from `phase1` @ 3c2b0aa. Same machine, projects, arms and scripts as phase 1 (`docs/phase1-results.md`).
 Raw logs are in `bench/phase1-ns/results/`.
 
-> **Status: the namespace mode is implemented but not yet measured.** The AppArmor profile that allows
-> `$HOME/.local/bin/aivs` to create user namespaces (`/etc/apparmor.d/aivs`) was not loaded while this work was done.
-> Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` lets `unshare(CLONE_NEWUSER)` succeed, but then denies writing
-> `/proc/self/setgroups` and `uid_map`. So `aivs run --mode ns` refuses, and `--mode auto` falls back to pid mode with a message.
-> Every result below that needs the namespace mode is marked **pending**; nothing in this document is estimated.
+> **Status: the namespace mode is implemented and measured.** The first pass was done without the AppArmor profile
+> (`/etc/apparmor.d/aivs`), so every ns result was pending. Under Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`,
+> `unshare(CLONE_NEWUSER)` succeeds, but writing `/proc/self/setgroups` and `uid_map` is then denied. The profile is now loaded
+> (the sysctl is still 1) and the ns columns below are measured with `$HOME/.local/bin/aivs`, a byte-identical copy of `target/release/aivs`.
+> Inside `aivs run --mode ns`: `uid_map`/`gid_map` = `1000 1000 1`, `setgroups` = `deny`, `id` = uid/gid 1000, and the bind `/w1 → <mnt>/ws`
+> (`fuse.aivs`) is visible in `/proc/self/mountinfo`. FUSE reads and writes work without `allow_other`.
 
 ## 1. What was implemented
 
@@ -57,7 +58,11 @@ daemon outliving `aivs run`, the auto→pid fallback with its message, `--mode p
 | run | result |
 |---|---|
 | without the AppArmor profile (`bench/phase1-ns/results/isolation-no-ns.txt`) | **110 / 111**: all phase-1 checks pass through perws + pid paths; the one failure is "namespace mode available" |
-| with the profile, ns as third path | **pending** |
+| with the profile, ns as third path (`bench/phase1-ns/results/isolation.txt`) | **189 / 189** (first run 188 / 189, see below) |
+
+The one failure in the first run with the profile was a **test bug**, not an aivs bug. The nested-run check (case 8) printed the third `cat` and
+`echo $AIVS_MODE` with no newline between them (`p.txt` has no trailing newline), so the line comparison failed even though every level saw
+the right workspace. The fix: separate them, and also assert that the inner `aivs run w2` is itself in ns mode (`AIVS_MODE=ns` at both levels).
 
 ## 3. gc safety with open handles (new test) — bug found and fixed
 
@@ -83,7 +88,7 @@ collects the object. `last-gc.json` reports `pinned_by_handles`.
 |---|---|
 | phase-1 gc (pinning disabled, same test) | 75 / 87: 12 × "gc kept the object while the handle is open" failed |
 | fixed (`bench/phase1-ns/results/gc-safety.txt`) | **87 / 87** (perws + pid paths) |
-| fixed, + ns path | **pending** |
+| fixed, + ns path (`bench/phase1-ns/results/gc-safety-ns.txt`) | **129 / 129** (87 + 42 through the ns path; 3,671 `gc --full` runs, none failed) |
 
 The "still hashing" cases never depended on the store: the handle reads the upper file, which `drop_node` unlinks while the fd stays valid. They pass before and after.
 The commit worker drops a stale upper once it sees that the node is gone.
@@ -98,46 +103,76 @@ it and dumped after it.
 
 | step | A2 git | B2 pid | **B2 ns** | B pid | **B ns** |
 |---|---|---|---|---|---|
-| cold build (ws1/2/3) | 6,477 / 6,449 / 6,497 | 7,105 / 7,066 / 7,057 | pending | inherited 111 / 84 / 105 | pending |
-| first rebuild after edit | **437 / 280 / 404** | 767 / 509 / 723 | pending | 776 / 543 / 721 | pending |
-| no-op build | 46–49 | 75–100 | pending | 76–98 | pending |
-| FUSE lookups in one no-op | — | 9,037 | pending | 9,037 | pending |
-| `jj st` | — | 10–12 | pending | 9–10 | pending |
-| identical outputs ws1 vs ws2/ws3 | — | 1,286 / 1,288 | pending | 1,288 / 1,288 | pending |
+| cold build (ws1/2/3) | 6,477 / 6,449 / 6,497 | 7,105 / 7,066 / 7,057 | **6,938 / 6,828 / 6,846** | inherited 111 / 84 / 105 | inherited **60 / 58 / 57** |
+| first rebuild after edit | **437 / 280 / 404** | 767 / 509 / 723 | **519 / 341 / 486** | 776 / 543 / 721 | **519 / 332 / 486** |
+| no-op build | 46–49 | 75–100 | **54–55** | 76–98 | **53–57** |
+| FUSE lookups in one no-op | — | 9,037 | **324** | 9,037 | **324** |
+| `jj st` | — | 10–12 | 9–11 | 9–10 | 9–10 |
+| identical outputs ws1 vs ws2/ws3 (of 1,288) | — | 1,286 / 1,286 | **1,286 / 1,286** | 1,288 / 1,288 | **1,288 / 1,288** |
 
 | disk (GB) | A2 git | B2 pid | B2 ns | B pid | B ns |
 |---|---|---|---|---|---|
-| P1 1 ws ready | 0.898 | 1.253 | pending | 1.251 | pending |
-| P2 3 ws ready | 2.688 | 1.288 | pending | 1.252 | pending |
-| P3 edited + rebuilt | 2.771 | 1.693 | pending | 1.657 | pending |
-| after gc --full | — | 1.212 | pending | 1.295 | pending |
+| P1 1 ws ready | 0.898 | 1.253 | 1.253 | 1.251 | 1.253 |
+| P2 3 ws ready | 2.688 | 1.288 | 1.288 | 1.252 | 1.253 |
+| P3 edited + rebuilt | 2.771 | 1.693 | 1.693 | 1.657 | 1.658 |
+| after gc --full | — | 1.212 | 1.212 | 1.295 | 1.295 |
 
 ### t3code, ms
 
 | step | A2 git | B2 pid | **B2 ns** | B pid | **B ns** |
 |---|---|---|---|---|---|
-| `jj st` | — | 336–424 | pending | 355–380 | pending |
-| install | 9,917 (cold) / 692–696 | 12,701 / 3,818–3,934 | pending | 501–522 | pending |
-| typecheck | 11,596–11,630 | 14,329–14,646 | pending | 5,491–5,591 | pending |
-| build (`vp build`) | 5,764–5,777 | 8,877–9,116 | pending | 8,772–8,896 | pending |
-| re-typecheck after edit | 11,586 / 4,551 / 11,561 | 15,196 / 6,687 / 15,276 | pending | 15,201 / 6,458 / 15,060 | pending |
-| rebuild after edit | 5,781–5,911 | 9,180–9,372 | pending | 8,862–9,189 | pending |
-| no-op build | — | 8,974–9,135 | pending | 8,684–8,838 | pending |
-| FUSE lookups in one no-op build | — | **1,251,636** | pending | 1,252,937 | pending |
-| identical dist files ws1 vs ws2/ws3 | — | 4,199 / 4,201 of 4,205 | pending | 4,201 / 4,199 | pending |
+| `jj st` | — | 336–424 | **76–77** | 355–380 | **78–89** |
+| install | 9,917 (cold) / 692–696 | 12,701 / 3,818–3,934 | 13,151 / 4,771–4,897 | 501–522 | **391–405** |
+| typecheck | 11,596–11,630 | 14,329–14,646 | **11,825–12,132** | 5,491–5,591 | **3,214–3,329** |
+| build (`vp build`) | 5,764–5,777 | 8,877–9,116 | **6,540–6,704** | 8,772–8,896 | **6,455–6,540** |
+| re-typecheck after edit | 11,586 / 4,551 / 11,561 | 15,196 / 6,687 / 15,276 | **12,007 / 4,904 / 12,176** | 15,201 / 6,458 / 15,060 | **11,931 / 4,740 / 11,904** |
+| rebuild after edit | 5,781–5,911 | 9,180–9,372 | **6,614–6,734** | 8,862–9,189 | **6,519–6,588** |
+| no-op build | — | 8,974–9,135 | **6,541–6,740** | 8,684–8,838 | **6,448–6,567** |
+| FUSE lookups in one no-op build | — | **1,251,636** | **51,749** | 1,252,937 | **61,668** |
+| identical dist files ws1 vs ws2/ws3 (of 4,205) | — | 4,199 / 4,201 | 4,197 / 4,199 | 4,201 / 4,199 | 4,199 / 4,197 |
 
 | disk (GB) | A2 git | B2 pid | B2 ns | B pid | B ns |
 |---|---|---|---|---|---|
-| P1 | 5.264 | 3.522 | pending | 3.571 | pending |
-| P2 | 7.450 | 3.599 | pending | 3.627 | pending |
-| P3 | 7.456 | 3.856 | pending | 3.914 | pending |
-| after gc --full | — | 3.820 | pending | 3.881 | pending |
+| P1 | 5.264 | 3.522 | 3.523 | 3.571 | 3.568 |
+| P2 | 7.450 | 3.599 | 3.623 | 3.627 | 3.629 |
+| P3 | 7.456 | 3.856 | 3.867 | 3.914 | 3.940 |
+| after gc --full | — | 3.820 | 3.833 | 3.881 | 3.886 |
 
 The no-op counter confirms the phase-1 diagnosis. A t3code no-op `vp build` costs 1.25 M FUSE lookups (≈1.8 s of daemon handler time
 alone, plus a round trip each) in pid mode.
 
+**FUSE ops in one no-op build, pid vs ns** (`ws1-noop-counted`):
+
+| op | Rust pid (B2 / B) | Rust ns (B2 / B) | t3code pid (B2 / B) | t3code ns (B2 / B) |
+|---|---|---|---|---|
+| lookup | 9,037 / 9,037 | **324 / 324** | 1,251,636 / 1,252,937 | **51,749 / 61,668** |
+| getattr | 303 / 303 | 452 / 452 | 27,068 / 27,149 | 34,455 / 25,843 |
+| open | 477 / 477 | 477 / 477 | 30,267 / 30,279 | 30,242 / 30,243 |
+| read | 393 / 393 | 0 / 0 | 13,958 / 13,926 | **2 / 2** |
+| readdir | — | — | 6,922 / 6,922 | 6,922 / 6,922 |
+| lookup handler time | 12.4 / 6.2 ms | 0.2 / 0.2 ms | 1,796 / 1,442 ms | 243 / 119 ms |
+
+### Answer: is ns mode close to git speed?
+
+* **Rust: yes.** The no-op build is 53–57 ms vs git 46–49 ms (pid: 75–100). The first rebuild after an edit is 332–519 ms vs git 280–437 ms, ≈ +20 %
+  (pid: +75 %). The cold build is 6.83–6.94 s vs git 6.45–6.50 s (+6 %). Lookups drop 28× (9,037 → 324), because the kernel's dentry cache now
+  works under `<mnt>/ws`. Pid mode forces revalidation of every `ws` path.
+* **t3code: close, not equal.** `vp build` / rebuild / no-op take 6.45–6.74 s vs git 5.76–5.91 s, ≈ +13 % (pid: +55 %). typecheck and re-typecheck
+  are within 2–8 % of git (11.8–12.2 s vs 11.6 s, and 4.7–4.9 s vs 4.55 s). With arm B, the inherited tsbuildinfo makes the first typecheck 3.2–3.3 s, 3.5× faster than git.
+  `jj st` goes from 336–424 ms to 76–89 ms. Lookups drop 20–24× (1.25 M → 52–62 k), and almost no reads reach the daemon (page cache kept).
+  What is left is ~30 k open + ~30 k getattr round trips per build. The opens are not cached (no `FOPEN_KEEP_CACHE`/open caching across processes).
+* **Outputs stay byte-identical** to the pid-mode runs. Rust: 1,288/1,288 in B. In B2, 2 files differ, as in pid mode: `libapp_core.rlib` and its copy in `deps/`, where independent cold builds
+  of that crate are not reproducible. t3code: 4,197–4,199 of 4,205. The 6–8 that differ are vite `.js.map` source maps (each one twice: in `apps/web/dist` and its copy
+  in `apps/server/dist/client`), as in pid mode (4–6 differ there). (Corrected: this table used to say 1,288 for B2 pid ws3. The raw log has 2 differing files.)
+* **Disk is unchanged** vs pid mode (within 0.03 GB in every phase), still 2.1× (Rust) and 2.1× (t3code) less than git at P2.
+
 ## 5. Remaining problems / caveats
 
+* **pnpm install into a fresh workspace (B2) is still slow** in ns mode: 4.8 s vs git 0.69 s (pid 3.9 s). It is write-bound (hardlinks from the
+  `pnpm-store` workspace into node_modules, plus creating every file through FUSE), not lookup-bound, so ns mode doesn't help. Arm B (inherit a
+  base with node_modules) avoids it: 0.39–0.41 s.
+* **t3code builds remain ~13 % slower than git**, dominated by FUSE `open`/`getattr` round trips (~65 k per build). Candidates:
+  `FOPEN_KEEP_CACHE` + open caching for read-only base objects, longer attr TTL for immutable base files, or passthrough (`--passthrough`) for opens.
 * **The namespace mode needs the AppArmor profile** on Ubuntu ≥ 23.10 (or `kernel.apparmor_restrict_unprivileged_userns=0`).
   The profile attaches to the binary's real path, so the binary must be **copied**, not symlinked, to `$HOME/.local/bin/aivs`. Re-copy after each build:
   the scripts compare it with `target/release/aivs` and warn or refuse if they differ.

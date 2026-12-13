@@ -1,0 +1,258 @@
+namespace mode available ($HOME/.local/bin/aivs): access paths = ['perws', 'stable', 'ns']
+== 1. sequential: w1 writes X, then w2 writes Y
+  ok   1/perws: w1 sees X via perws
+  ok   1/perws: w2 sees Y via perws
+  ok   1/perws: w3 (untouched) sees original via perws
+  ok   1/perws: w1 sees X via stable
+  ok   1/perws: w2 sees Y via stable
+  ok   1/perws: w3 (untouched) sees original via stable
+  ok   1/perws: w1 sees X via ns
+  ok   1/perws: w2 sees Y via ns
+  ok   1/perws: w3 (untouched) sees original via ns
+  ok   1/stable: w1 sees X via perws
+  ok   1/stable: w2 sees Y via perws
+  ok   1/stable: w3 (untouched) sees original via perws
+  ok   1/stable: w1 sees X via stable
+  ok   1/stable: w2 sees Y via stable
+  ok   1/stable: w3 (untouched) sees original via stable
+  ok   1/stable: w1 sees X via ns
+  ok   1/stable: w2 sees Y via ns
+  ok   1/stable: w3 (untouched) sees original via ns
+  ok   1/ns: w1 sees X via perws
+  ok   1/ns: w2 sees Y via perws
+  ok   1/ns: w3 (untouched) sees original via perws
+  ok   1/ns: w1 sees X via stable
+  ok   1/ns: w2 sees Y via stable
+  ok   1/ns: w3 (untouched) sees original via stable
+  ok   1/ns: w1 sees X via ns
+  ok   1/ns: w2 sees Y via ns
+  ok   1/ns: w3 (untouched) sees original via ns
+  ok   1: a new workspace from the base sees the original
+  ok   1: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 2. concurrent: 8 workspaces write the same path at the same time
+  ok   2: 8 workspaces x 150 concurrent writes of 3000 B to p.txt: no torn/mixed/foreign content
+  ok   2: after settling, each workspace has exactly its own last p.txt (both path kinds)
+  ok   2: 8 workspaces x 60 concurrent writes of 70000 B to q.bin: no torn/mixed/foreign content
+  ok   2: after settling, each workspace has exactly its own last q.bin (both path kinds)
+  ok   2: 8 workspaces x 3 concurrent writes of 104857600 B to big.bin: no torn/mixed/foreign content
+  ok   2: after settling, each workspace has exactly its own last big.bin (both path kinds)
+  ok   2: untouched workspace w9 still has the original p.txt
+  ok   2: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 3. same content written by two workspaces
+  ok   3/perws: both see same.bin
+  ok   3/perws: same.bin is stored once (shared, exclusive to neither)
+  ok   3/perws: both see same.txt
+  ok   3/perws: same.txt is stored once (shared, exclusive to neither)
+  ok   3/perws: w1 changed same.bin, w2 unaffected
+  ok   3/perws: after the change the old content is now exclusive to w2 (still stored once)
+  ok   3/stable: both see same.bin
+  ok   3/stable: same.bin is stored once (shared, exclusive to neither)
+  ok   3/stable: both see same.txt
+  ok   3/stable: same.txt is stored once (shared, exclusive to neither)
+  ok   3/stable: w1 changed same.bin, w2 unaffected
+  ok   3/stable: after the change the old content is now exclusive to w2 (still stored once)
+  ok   3/ns: both see same.bin
+  ok   3/ns: same.bin is stored once (shared, exclusive to neither)
+  ok   3/ns: both see same.txt
+  ok   3/ns: same.txt is stored once (shared, exclusive to neither)
+  ok   3/ns: w1 changed same.bin, w2 unaffected
+  ok   3/ns: after the change the old content is now exclusive to w2 (still stored once)
+  ok   3: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 4. write patterns, each isolated per workspace
+  ok   4/perws/p.txt: final content after all patterns
+  ok   4/perws/p.txt: chmod/mtime applied in w4
+  ok   4/perws/p.txt: w5 keeps its own content (via perws)
+  ok   4/perws/p.txt: w9 untouched (via perws)
+  ok   4/perws/p.txt: w5 keeps its own content (via stable)
+  ok   4/perws/p.txt: w9 untouched (via stable)
+  ok   4/perws/p.txt: w5 keeps its own content (via ns)
+  ok   4/perws/p.txt: w9 untouched (via ns)
+  ok   4/perws/p.txt: w9 mode/mtime untouched
+  ok   4/perws/q.bin: final content after all patterns
+  ok   4/perws/q.bin: chmod/mtime applied in w4
+  ok   4/perws/q.bin: w5 keeps its own content (via perws)
+  ok   4/perws/q.bin: w9 untouched (via perws)
+  ok   4/perws/q.bin: w5 keeps its own content (via stable)
+  ok   4/perws/q.bin: w9 untouched (via stable)
+  ok   4/perws/q.bin: w5 keeps its own content (via ns)
+  ok   4/perws/q.bin: w9 untouched (via ns)
+  ok   4/perws/q.bin: w9 mode/mtime untouched
+  ok   4/perws: delete in w4 while w5 keeps P open: w5 reads its data
+  ok   4/perws: w4's own unlinked-but-open handle still reads
+  ok   4/perws: P is gone in w4 only
+  ok   4/perws: unlink-while-open (dirty): ftruncate+read+close succeed
+  ok   4/perws: unlink-while-open (committed): ftruncate+read+close succeed
+  ok   4/stable/p.txt: final content after all patterns
+  ok   4/stable/p.txt: chmod/mtime applied in w4
+  ok   4/stable/p.txt: w5 keeps its own content (via perws)
+  ok   4/stable/p.txt: w9 untouched (via perws)
+  ok   4/stable/p.txt: w5 keeps its own content (via stable)
+  ok   4/stable/p.txt: w9 untouched (via stable)
+  ok   4/stable/p.txt: w5 keeps its own content (via ns)
+  ok   4/stable/p.txt: w9 untouched (via ns)
+  ok   4/stable/p.txt: w9 mode/mtime untouched
+  ok   4/stable/q.bin: final content after all patterns
+  ok   4/stable/q.bin: chmod/mtime applied in w4
+  ok   4/stable/q.bin: w5 keeps its own content (via perws)
+  ok   4/stable/q.bin: w9 untouched (via perws)
+  ok   4/stable/q.bin: w5 keeps its own content (via stable)
+  ok   4/stable/q.bin: w9 untouched (via stable)
+  ok   4/stable/q.bin: w5 keeps its own content (via ns)
+  ok   4/stable/q.bin: w9 untouched (via ns)
+  ok   4/stable/q.bin: w9 mode/mtime untouched
+  ok   4/stable: delete in w4 while w5 keeps P open: w5 reads its data
+  ok   4/stable: w4's own unlinked-but-open handle still reads
+  ok   4/stable: P is gone in w4 only
+  ok   4/stable: unlink-while-open (dirty): ftruncate+read+close succeed
+  ok   4/stable: unlink-while-open (committed): ftruncate+read+close succeed
+  ok   4/ns/p.txt: final content after all patterns
+  ok   4/ns/p.txt: chmod/mtime applied in w4
+  ok   4/ns/p.txt: w5 keeps its own content (via perws)
+  ok   4/ns/p.txt: w9 untouched (via perws)
+  ok   4/ns/p.txt: w5 keeps its own content (via stable)
+  ok   4/ns/p.txt: w9 untouched (via stable)
+  ok   4/ns/p.txt: w5 keeps its own content (via ns)
+  ok   4/ns/p.txt: w9 untouched (via ns)
+  ok   4/ns/p.txt: w9 mode/mtime untouched
+  ok   4/ns/q.bin: final content after all patterns
+  ok   4/ns/q.bin: chmod/mtime applied in w4
+  ok   4/ns/q.bin: w5 keeps its own content (via perws)
+  ok   4/ns/q.bin: w9 untouched (via perws)
+  ok   4/ns/q.bin: w5 keeps its own content (via stable)
+  ok   4/ns/q.bin: w9 untouched (via stable)
+  ok   4/ns/q.bin: w5 keeps its own content (via ns)
+  ok   4/ns/q.bin: w9 untouched (via ns)
+  ok   4/ns/q.bin: w9 mode/mtime untouched
+  ok   4/ns: delete in w4 while w5 keeps P open: w5 reads its data
+  ok   4/ns: w4's own unlinked-but-open handle still reads
+  ok   4/ns: P is gone in w4 only
+  ok   4/ns: unlink-while-open (dirty): ftruncate+read+close succeed
+  ok   4/ns: unlink-while-open (committed): ftruncate+read+close succeed
+  ok   4: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 5. open handles and page cache across workspaces
+  ok   5/perws/p.txt: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/perws/p.txt: w7's mmap keeps w7's data
+  ok   5/perws/p.txt: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/perws/p.txt: w8 sees its own write
+  ok   5/perws/q.bin: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/perws/q.bin: w7's mmap keeps w7's data
+  ok   5/perws/q.bin: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/perws/q.bin: w8 sees its own write
+  ok   5/perws: cached read in w8, write in w7, re-read in w8 shows w8's data
+  ok   5/perws: w7 sees its new data
+  ok   5/stable/p.txt: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/stable/p.txt: w7's mmap keeps w7's data
+  ok   5/stable/p.txt: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/stable/p.txt: w8 sees its own write
+  ok   5/stable/q.bin: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/stable/q.bin: w7's mmap keeps w7's data
+  ok   5/stable/q.bin: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/stable/q.bin: w8 sees its own write
+  ok   5/stable: cached read in w8, write in w7, re-read in w8 shows w8's data
+  ok   5/stable: w7 sees its new data
+  ok   5/ns/p.txt: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/ns/p.txt: w7's mmap keeps w7's data
+  ok   5/ns/p.txt: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/ns/p.txt: w8 sees its own write
+  ok   5/ns/q.bin: w7's open handle keeps w7's data after w8 modifies P
+  ok   5/ns/q.bin: w7's mmap keeps w7's data
+  ok   5/ns/q.bin: w7 re-open after w8's write: no stale/leaked page cache
+  ok   5/ns/q.bin: w8 sees its own write
+  ok   5/ns: cached read in w8, write in w7, re-read in w8 shows w8's data
+  ok   5/ns: w7 sees its new data
+  ok   5/mixed: per-ws read of w7 unaffected by w8's stable-path write
+  ok   5/mixed: per-ws read of w8 sees its stable-path write
+  ok   5: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 6. background hashing race + concurrent gc
+  ok   6: final contents correct after racing writes (34688 gc runs in parallel)
+  ok   6: gc never failed
+  ok   6: untouched workspace still reads the original
+  ok   6: aivs verify passes (re-hash, no duplicates, no dangling refs)
+  ok   6: no dangling references (gc deleted nothing in use)
+== 7. jj: two workspaces change the same file differently
+  ok   7/ns: j2's jj diff in the namespace mode equals the pid-mode one
+  ok   7/ns: untouched j3 has no changes in the namespace mode
+    jj diff in j1:
+      diff --git a/P.txt b/P.txt
+      index 83db48f84e..abb529cc05 100644
+      --- a/P.txt
+      +++ b/P.txt
+      @@ -1,3 +1,3 @@ line1
+       line1
+      -line2
+      +line2 changed by j1
+       line3
+    jj diff in j2 (run at the stable path):
+      diff --git a/P.txt b/P.txt
+      index 83db48f84e..b058d21563 100644
+      --- a/P.txt
+      +++ b/P.txt
+      @@ -1,3 +1,3 @@ line1
+       line1
+      -line2
+      +line2 changed by j2
+       line3
+  ok   7: j1's jj diff shows only j1's change
+  ok   7: j2's jj diff shows only j2's change
+  ok   7: untouched j3 has no changes
+    jj new j1@ j2@ (in j3): Working copy  (@) now at: myzntwox e559c3ed (conflict) (empty) merge j1+j2
+      Parent commit (@-)      : wtrqnsvk 9cf41900 j1 edit
+      Parent commit (@-)      : woqxqkrk 2eb396bf j2 edit
+      Added 0 files, modified 1 files, removed 0 files
+      Warning: There are unresolved conflicts at these paths:
+      P.txt    2-sided conflict
+    jj st:
+      The working copy has no changes.
+      Working copy  (@) : myzntwox e559c3ed (conflict) (empty) merge j1+j2
+      Parent commit (@-): wtrqnsvk 9cf41900 j1 edit
+      Parent commit (@-): woqxqkrk 2eb396bf j2 edit
+      Warning: There are unresolved conflicts at these paths:
+      P.txt    2-sided conflict
+    P.txt in j3:
+      line1
+      <<<<<<< conflict 1 of 1
+      %%%%%%% diff from: qopvtlqk 5bb00713
+      \\\\\\\        to: wtrqnsvk 9cf41900 "j1 edit"
+      -line2
+      +line2 changed by j1
+      +++++++ woqxqkrk 2eb396bf "j2 edit"
+      line2 changed by j2
+      >>>>>>> conflict 1 of 1 ends
+      line3
+  ok   7: merging both changes reports a conflict on P.txt (nothing silently lost)
+  ok   7: conflict markers carry both sides
+    jj rebase -r j2@ -d j1@: Rebased 1 commits to destination.
+      Rebased 1 descendant commits.
+      Working copy  (@) now at: myzntwox fb0ac998 (empty) merge j1+j2
+      Parent commit (@-)      : wtrqnsvk 9cf41900 j1 edit
+      Parent commit (@-)      : qopvtlqk 5bb00713 (empty) (no description set)
+      Added 0 files, modified 1 files, removed 0 files
+      New conflicts appeared in 1 commits:
+        woqxqkrk 3c9c75dc (conflict) j2 edit
+      Hint: To resolve the conflicts, start by creating a commit on top of
+      the conflicted commit:
+        jj new woqxqkrk
+      Then use `jj resolve`, or edit the conflict markers in the file directly.
+      Once the conflicts are resolved, you can inspect the result with `jj diff`.
+      Then run `jj squash` to move the resolution into the conflicted commit.
+  ok   7: rebasing j2's change onto j1's marks j2's commit conflicted
+  ok   7: j1's file is untouched by all of this
+  ok   7: aivs verify passes (re-hash, no duplicates, no dangling refs)
+== 8. namespace mode: visibility, ownership, lifetime, nesting, fallback
+  ok   8: AIVS_MODE=ns, cwd is <mnt>/ws
+  ok   8: own uid/gid unchanged inside (1:1 map) and files owned by the caller
+  ok   8: private user and mount namespaces
+  ok   8: w1 sees w1's data at <mnt>/ws
+  ok   8: the bind mount is invisible outside (mountinfo) while a ns agent runs
+  ok   8: outside, an unregistered process gets ENOENT at <mnt>/ws (pid mode unchanged)
+  ok   8: outside, a pid-mode w2 process sees w2 at <mnt>/ws concurrently
+  ok   8: two ns agents (w1, w2) at the same stable path: 2 x 3000 concurrent reads, 0 foreign
+  ok   8: a write in ns w1 lands in w1 only
+  ok   8: nested aivs run (w1 -> w2 -> back): each level sees its own workspace
+  ok   8: a daemonized child (setsid, reparented) still sees its workspace after aivs run exited
+  ok   8: auto mode falls back to pid mode with a message when userns is denied
+  ok   8: --mode pid still works
+  ok   8: daemon control (aivs gc via setxattr) works from inside the namespace
+  ok   8: aivs verify passes (re-hash, no duplicates, no dangling refs)
+
+RESULT: 189/189 checks passed

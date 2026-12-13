@@ -545,10 +545,10 @@ def t8_ns():
     a1.close(); a2.close()
     # nesting: inside ns w1, aivs run w2 sees w2; the outer view is unchanged afterwards
     out = subprocess.run([AIVS_NS, "run", "w1", "--mnt", M, "--mode", "ns", "--", "sh", "-c",
-                          f"cat {M}/ws/p.txt; echo; {AIVS_NS} run w2 -- cat {M}/ws/p.txt; echo; cat {M}/ws/p.txt; echo $AIVS_MODE"],
+                          f"cat {M}/ws/p.txt; echo; {AIVS_NS} run w2 -- sh -c 'cat {M}/ws/p.txt; echo; echo $AIVS_MODE'; cat {M}/ws/p.txt; echo; echo $AIVS_MODE"],
                          env=ENV, capture_output=True, text=True)
     check("8: nested aivs run (w1 -> w2 -> back): each level sees its own workspace",
-          out.stdout.split("\n")[:4] == ["w1 rewrote in ns", "w2 ns data", "w1 rewrote in ns", "ns"], out.stdout + out.stderr)
+          out.stdout.split("\n")[:5] == ["w1 rewrote in ns", "w2 ns data", "ns", "w1 rewrote in ns", "ns"], out.stdout + out.stderr)
     # lifetime: a detached daemon keeps the namespace (and the workspace view) after aivs run exits
     res = os.path.join(W, "ns-daemon.out")
     if os.path.exists(res):

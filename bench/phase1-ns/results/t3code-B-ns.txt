@@ -1,0 +1,88 @@
+   clone: rc=0 8084 ms  units=0
+   import: rc=0 237 ms  units=0
+   prep-create: rc=0 180 ms  units=0
+   prep-install: rc=0 13186 ms  units=0
+   prep-typecheck: rc=0 12015 ms  units=0
+   prep-build: rc=0 6696 ms  units=0
+   prep-snapshot: rc=0 70 ms  units=0
+   prep-rm: rc=0 516 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B-ns/): 3528019968
+   store: 3084922880 (objects 2410385408, packs 674529280, tmp 4096)  bases: 4984832  ws hdr: 8192  base dir (.jj only): 438087680
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: workspace-exclusive bytes (sum): 69.3 MB
+   ws1-create: rc=0 135 ms  units=0
+   ws1-jjst: rc=0 89 ms  units=0
+   ws1-install: rc=0 405 ms  units=0
+   ws1-typecheck: rc=0 3329 ms  units=0
+   ws1-build: rc=0 6455 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B-ns/): 3567837184
+   store: 3124490240 (objects 2449870848, packs 674611200, tmp 4096)  bases: 4984832  ws hdr: 12288  base dir (.jj only): 438333440
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201612        37.1 MB       553.2 KB           53
+   du: workspace-exclusive bytes (sum): 106.4 MB
+   ws2-create: rc=0 101 ms  units=0
+   ws2-jjst: rc=0 81 ms  units=0
+   ws2-install: rc=0 391 ms  units=0
+   ws2-typecheck: rc=0 3229 ms  units=0
+   ws2-build: rc=0 6540 ms  units=0
+   ws3-create: rc=0 98 ms  units=0
+   ws3-jjst: rc=0 78 ms  units=0
+   ws3-install: rc=0 395 ms  units=0
+   ws3-typecheck: rc=0 3214 ms  units=0
+   ws3-build: rc=0 6537 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B-ns/): 3628797952
+   store: 3184951296 (objects 2510168064, packs 674775040, tmp 4096)  bases: 4984832  ws hdr: 20480  base dir (.jj only): 438824960
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201612        29.9 MB       552.7 KB           47
+   du: ws2                            201612        30.3 MB       552.6 KB           48
+   du: ws3                            201612        35.0 MB       552.7 KB           49
+   du: workspace-exclusive bytes (sum): 164.5 MB
+   outputs (apps/server/dist apps/web/dist, excl. incremental/): 4205 files; differing ws1 vs ws2: 6, ws1 vs ws3: 8
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-retypecheck: rc=0 11931 ms  units=0
+   ws1-rebuild: rc=0 6519 ms  units=0
+   ws1-noop: rc=0 6448 ms  units=0
+   ws2-retypecheck: rc=0 4740 ms  units=0
+   ws2-rebuild: rc=0 6588 ms  units=0
+   ws2-noop: rc=0 6553 ms  units=0
+   ws3-retypecheck: rc=0 11904 ms  units=0
+   ws3-rebuild: rc=0 6535 ms  units=0
+   ws3-noop: rc=0 6537 ms  units=0
+   ws1-noop-counted: rc=0 6567 ms  units=0
+   opstat lookup        61668 calls     118.9 ms
+   opstat getattr       25843 calls      39.0 ms
+   opstat open          30243 calls      82.7 ms
+   opstat read              2 calls       0.0 ms
+   opstat readdir        6922 calls       7.1 ms
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B-ns/): 3939713024
+   store: 3495387136 (objects 2805833728, packs 689545216, tmp 4096)  bases: 4984832  ws hdr: 20480  base dir (.jj only): 439304192
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201612       146.9 MB       566.0 KB          647
+   du: ws2                            201612        83.6 MB       559.2 KB           56
+   du: ws3                            201612       146.9 MB       566.0 KB          647
+   du: workspace-exclusive bytes (sum): 446.8 MB
+   gc: rc=0 353 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B-ns/): 3886350336
+   store: 3442024448 (objects 2770763776, packs 671252480, tmp 4096)  bases: 4984832  ws hdr: 20480  base dir (.jj only): 439304192
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201612       146.9 MB       566.0 KB          647
+   du: ws2                            201612        83.6 MB       559.2 KB           56
+   du: ws3                            201612       146.9 MB       566.0 KB          647
+   du: workspace-exclusive bytes (sum): 446.8 MB
+   verify: rc=0 655 ms  units=0
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    5.0 MB
+   verify: bases:                 2 (logical 3.76 GB)
+   verify: workspaces:            4 (logical sum 12.77 GB)
+   verify: TOTAL logical 16.54 GB vs physical 3.44 GB  => 4.8x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   verify: ws1                            201612       146.9 MB       566.0 KB          647
+   verify: ws2                            201612        83.6 MB       559.2 KB           56
+   verify: ws3                            201612       146.9 MB       566.0 KB          647
+   verify: workspace-exclusive bytes (sum): 446.8 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: ns (ns)
+done

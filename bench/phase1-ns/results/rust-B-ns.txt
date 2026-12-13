@@ -1,0 +1,70 @@
+   clone: rc=0 256 ms  units=0
+   import: rc=0 10 ms  units=0
+   prep-create: rc=0 131 ms  units=0
+   prep-build: rc=0 6830 ms  units=147
+   prep-snapshot: rc=0 2 ms  units=0
+   prep-rm: rc=0 64 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B-ns/): 1252663296
+   store: 1251610624 (objects 1236783104, packs 14819328, tmp 4096)  bases: 20480  ws hdr: 4096  base dir (.jj only): 1015808
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 72 ms  units=0
+   ws1-jjst: rc=0 10 ms  units=0
+   ws1-build: rc=0 60 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B-ns/): 1252769792
+   store: 1251647488 (objects 1236783104, packs 14856192, tmp 4096)  bases: 20480  ws hdr: 8192  base dir (.jj only): 1081344
+   du: ws1                              1810        41.6 KB        37.5 KB           10
+   du: workspace-exclusive bytes (sum): 41.6 KB
+   ws2-create: rc=0 69 ms  units=0
+   ws2-jjst: rc=0 9 ms  units=0
+   ws2-build: rc=0 58 ms  units=0
+   ws3-create: rc=0 70 ms  units=0
+   ws3-jjst: rc=0 10 ms  units=0
+   ws3-build: rc=0 57 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B-ns/): 1252909056
+   store: 1251651584 (objects 1236783104, packs 14860288, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1208320
+   du: ws1                              1810         2.2 KB         2.2 KB            6
+   du: ws2                              1810         2.2 KB         2.2 KB            6
+   du: ws3                              1810         2.2 KB         2.2 KB            6
+   du: workspace-exclusive bytes (sum): 6.7 KB
+   outputs (target/debug, excl. incremental/): 1288 files; differing ws1 vs ws2: 0, ws1 vs ws3: 0
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 519 ms  units=2
+   ws1-noop: rc=0 57 ms  units=0
+   ws2-rebuild: rc=0 332 ms  units=1
+   ws2-noop: rc=0 56 ms  units=0
+   ws3-rebuild: rc=0 486 ms  units=2
+   ws3-noop: rc=0 53 ms  units=0
+   ws1-noop-counted: rc=0 52 ms  units=0
+   opstat lookup          324 calls       0.2 ms
+   opstat getattr         452 calls       0.2 ms
+   opstat open            477 calls       0.5 ms
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B-ns/): 1657962496
+   store: 1656467456 (objects 1641046016, packs 15413248, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1445888
+   du: ws1                              1818       141.9 MB       122.7 KB           30
+   du: ws2                              1814       119.5 MB        94.6 KB           22
+   du: ws3                              1818       141.3 MB       122.7 KB           30
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   gc: rc=0 25 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B-ns/): 1294946304
+   store: 1293447168 (objects 1280647168, packs 12791808, tmp 4096)  bases: 20480  ws hdr: 16384  base dir (.jj only): 1445888
+   du: ws1                              1818       141.9 MB       122.7 KB           30
+   du: ws2                              1814       119.5 MB        94.6 KB           22
+   du: ws3                              1818       141.3 MB       122.7 KB           30
+   du: workspace-exclusive bytes (sum): 402.7 MB
+   verify: rc=0 66 ms  units=0
+   verify: unreferenced (garbage) 0 objects, 0.0 KB
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    9.0 KB
+   verify: bases:                 2 (logical 1.10 GB)
+   verify: workspaces:            3 (logical sum 3.52 GB)
+   verify: TOTAL logical 4.62 GB vs physical 1.29 GB  => 3.6x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: ws1                              1818       141.9 MB       122.7 KB           30
+   verify: ws2                              1814       119.5 MB        94.6 KB           22
+   verify: ws3                              1818       141.3 MB       122.7 KB           30
+   verify: workspace-exclusive bytes (sum): 402.7 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: ns (ns)
+done
