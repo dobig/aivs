@@ -1012,14 +1012,14 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::Verify { loc: la } => {
             let loc = loc(helper, &la)?;
             if ops::is_mounted(&loc.mnt) {
-                ops::flush(&loc.mnt).map_err(ae)?;
+                ops::flush(&loc.home, &loc.mnt).map_err(ae)?;
             }
             ops::verify(&loc.home, true, None).map_err(ae)?;
         }
         AivsCmd::Du { paths, loc: la } => {
             let loc = loc(helper, &la)?;
             if ops::is_mounted(&loc.mnt) {
-                ops::flush(&loc.mnt).map_err(ae)?;
+                ops::flush(&loc.home, &loc.mnt).map_err(ae)?;
             }
             ops::verify(&loc.home, false, paths.as_deref()).map_err(ae)?;
         }

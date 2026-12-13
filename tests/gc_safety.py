@@ -10,10 +10,11 @@ not reclaim the stored object that the handle still reads. After close, the obje
 collected (no leak). Matrix: blob size (packed < 64 KiB / loose) x state when opened (committed /
 still hashing / hashing, committed while open) x (unlink / rename-over) x access path
 (per-workspace / stable pid mode / stable ns mode, when available).
-The daemon runs with AIVS_TEST_COMMIT_DELAY_MS so the "still hashing" window is wide and certain.
+The daemon runs with AIVS_TEST_COMMIT_DELAY_MS (for g1, the workspace of the cases) so the "still
+hashing" window is wide and certain; the colocated git loop in g2 writes nonstop meanwhile.
 Exit code = number of failures.
 """
-import hashlib, json, os, random, subprocess, sys, threading, time
+import hashlib, json, os, random, socket, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AIVS = os.environ.get("AIVS_BIN", os.path.join(HERE, "target/release/aivs"))
@@ -94,7 +95,30 @@ def path(kind, ws, rel):
 
 
 def flush():
-    os.setxattr(M, "user.aivs.flush", b"1")  # drains pending commits
+    os.setxattr(M, "user.aivs.flush", b"1")  # waits for the commits queued so far
+
+
+def ctl(req):
+    """One request on the daemon's control socket."""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.path.join(HOME, "ctl.sock"))
+    s.sendall((req + "\n").encode())
+    out = b""
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        out += b
+    s.close()
+    return out.decode()
+
+
+def gc_full():
+    """Synchronous `gc --full` (control socket; the mount root's xattr only starts one)."""
+    r = ctl("gc 0")
+    if not r.startswith("ok "):
+        raise OSError(16 if "busy" in r else 5, r.strip())
+    return json.loads(r[3:])
 
 
 def in_store(data):
@@ -130,7 +154,7 @@ def setup():
     else:
         subprocess.run([AIVS, "aivs", "import", "gcb", src], env=ENV, check=True, capture_output=True)
     os.makedirs(M, exist_ok=True)
-    d = subprocess.Popen([AIVS, "aivs", "mount", M, "--foreground", "--gc-interval", "1"], env=dict(ENV, AIVS_TEST_COMMIT_DELAY_MS=str(DELAY_MS)),
+    d = subprocess.Popen([AIVS, "aivs", "mount", M, "--foreground", "--gc-interval", "1"], env=dict(ENV, AIVS_TEST_COMMIT_DELAY_MS=str(DELAY_MS), AIVS_TEST_COMMIT_DELAY_WS="g1"),
                          stdout=open(os.path.join(W, "daemon.log"), "a"), stderr=subprocess.STDOUT)
     for _ in range(200):
         if os.path.ismount(M):
@@ -182,8 +206,8 @@ def one_case(kind, size, state, op, seed):
                 bad.append(h)
             time.sleep(0.25)
         flush()
-        os.setxattr(M, "user.aivs.gc", b"0")
-        os.setxattr(M, "user.aivs.gc", b"0")
+        gc_full()
+        gc_full()
         h_after = a.do(READ.format(n=size))
         where = in_store(X)
         check(f"{tag}: open handle reads the original bytes throughout gc (first + {int(3 / 0.25)} reads + after 2x gc --full)",
@@ -202,7 +226,7 @@ def one_case(kind, size, state, op, seed):
     finally:
         a.close()
     flush()
-    os.setxattr(M, "user.aivs.gc", b"0")
+    gc_full()
     check(f"{tag}: after close, gc --full reclaims the original (no leak)", in_store(X) is None, str(in_store(X)))
     if op == "rename":
         os.unlink(path("perws", "g1", rel))
@@ -216,7 +240,7 @@ def main():
     def gc_loop():
         while not stop.is_set():
             try:
-                os.setxattr(M, "user.aivs.gc", b"0")
+                gc_full()
                 runs[0] += 1
             except OSError as e:
                 if e.errno != 16:
@@ -246,9 +270,7 @@ def main():
                     if r.returncode != 0:
                         git_errs.append(f"git {c[0]}: {r.stderr.strip()}")
                 git_runs[0] += 1
-                # > AIVS_TEST_COMMIT_DELAY_MS between writes: gc first waits for pending commits to
-                # drain (pending must reach 0), and every commit takes 1.5 s here.
-                stop.wait(2.0)
+                time.sleep(0.05)
 
         if COLOC:
             gt = threading.Thread(target=git_loop)
@@ -269,7 +291,7 @@ def main():
         check(f"gc --full loop never failed ({runs[0]} runs)", not errs, str(errs[:3]))
         if COLOC:
             gt.join()
-            check(f"git status/add/commit loop in g2 never failed during gc ({git_runs[0]} rounds)", not git_errs and git_runs[0] > 5, str(git_errs[:3]))
+            check(f"git status/add/commit loop in g2 never failed during gc ({git_runs[0]} rounds)", not git_errs and git_runs[0] > 10, str(git_errs[:3]))
             h = open(os.path.join(HOME, "bases/gcb.git-index")).read().split()[0]
             obj = os.path.join(STORE, "objects", h[:2], h[2:])
             check("colocated: gc kept the base's git index object", os.path.exists(obj))

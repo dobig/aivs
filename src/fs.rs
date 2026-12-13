@@ -48,10 +48,13 @@ const ZERO: Duration = Duration::ZERO;
 const CALLER_TTL: Duration = Duration::from_secs(1);
 
 static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AIVS_TRACE").is_some());
-/// Test knob (AIVS_TEST_COMMIT_DELAY_MS): delay every background commit.
+/// Test knob (AIVS_TEST_COMMIT_DELAY_MS): delay every background commit (of workspace
+/// AIVS_TEST_COMMIT_DELAY_WS only, if set).
 static COMMIT_DELAY: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
     Duration::from_millis(std::env::var("AIVS_TEST_COMMIT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 });
+static COMMIT_DELAY_WS: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| std::env::var("AIVS_TEST_COMMIT_DELAY_WS").ok());
 macro_rules! trace {
     ($($a:tt)*) => { if *TRACE { eprintln!($($a)*); } };
 }
@@ -110,6 +113,8 @@ struct Job {
     idx: u64,
     generation: u64,
     path: PathBuf,
+    /// Ticket (set by `enqueue`): `drain` waits for the tickets issued before it was called.
+    ticket: u64,
 }
 
 #[derive(Default)]
@@ -154,7 +159,13 @@ pub struct Shared {
     dir_snaps: Mutex<HashMap<u64, Arc<Vec<(u64, FileType, String)>>>>,
     backing: Mutex<HashMap<(usize, u64), (PathBuf, Weak<BackingId>)>>,
     next_fh: AtomicU64,
+    /// Held shared by every operation that creates a reference to a store object (commit, save,
+    /// snapshot, cross-workspace link); gc holds it exclusively only to open its epoch.
     gc_lock: RwLock<()>,
+    /// One gc at a time.
+    gc_run: Mutex<()>,
+    /// A gc requested through the mount root's xattr is queued (runs in the background).
+    gc_queued: AtomicBool,
     pub opts: Opts,
     passthrough_ok: AtomicBool,
     uid: u32,
@@ -162,6 +173,9 @@ pub struct Shared {
     commit_tx: Sender<Job>,
     pub stats: Stats,
     pending: AtomicU64,
+    /// Commit tickets: last issued, and those not finished yet.
+    tickets: AtomicU64,
+    inflight: Mutex<std::collections::BTreeSet<u64>>,
     vids: RwLock<VidTable>,
     callers: Mutex<HashMap<u32, (Instant, Option<usize>)>>,
     sessions: Mutex<HashMap<u32, (u64, String)>>,
@@ -248,6 +262,8 @@ impl Shared {
             backing: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             gc_lock: RwLock::new(()),
+            gc_run: Mutex::new(()),
+            gc_queued: AtomicBool::new(false),
             passthrough_ok: AtomicBool::new(opts.passthrough),
             opts,
             uid: unsafe { libc::getuid() },
@@ -255,6 +271,8 @@ impl Shared {
             commit_tx: tx,
             stats: Stats::default(),
             pending: AtomicU64::new(0),
+            tickets: AtomicU64::new(0),
+            inflight: Mutex::new(std::collections::BTreeSet::new()),
             vids: RwLock::new(VidTable { by_key: HashMap::new(), info: vec![(0, String::new())] }),
             callers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -273,7 +291,9 @@ impl Shared {
             std::thread::spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let Some(sh) = w.upgrade() else { break };
+                    let t = job.ticket;
                     sh.commit(job);
+                    sh.inflight.lock().remove(&t);
                     sh.pending.fetch_sub(1, Ordering::SeqCst);
                 }
             });
@@ -364,7 +384,7 @@ impl Shared {
             t.by_name.insert(hdr.name.clone(), slot);
             t.slots.push(Some(ws.clone()));
             for (idx, path) in uppers {
-                self.enqueue(Job { ws: ws.clone(), idx, generation: 0, path });
+                self.enqueue(Job { ws: ws.clone(), idx, generation: 0, path, ticket: 0 });
             }
         }
         Ok(())
@@ -422,21 +442,31 @@ impl Shared {
         t.by_name.get(name).and_then(|&s| t.slots[s].clone())
     }
 
-    fn enqueue(&self, job: Job) {
+    fn enqueue(&self, mut job: Job) {
         self.pending.fetch_add(1, Ordering::SeqCst);
+        let mut inf = self.inflight.lock();
+        job.ticket = self.tickets.fetch_add(1, Ordering::SeqCst) + 1;
+        inf.insert(job.ticket);
+        drop(inf);
         let _ = self.commit_tx.send(job);
     }
 
-    /// Wait until all queued commits are done (used before verify/gc).
+    /// Wait until the commits queued *before* this call are done (flush, snapshot, unmount).
+    /// Commits queued later are not waited for, so this ends even under writes that never pause.
     pub fn drain(&self) {
-        while self.pending.load(Ordering::SeqCst) > 0 {
-            std::thread::sleep(Duration::from_millis(5));
+        let target = self.tickets.load(Ordering::SeqCst);
+        loop {
+            match self.inflight.lock().first() {
+                Some(&t) if t <= target => {}
+                _ => return,
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
     /// Hash an upper file and turn it into an object reference (or drop it on a dedup hit).
     fn commit(&self, job: Job) {
-        if *COMMIT_DELAY > Duration::ZERO {
+        if *COMMIT_DELAY > Duration::ZERO && COMMIT_DELAY_WS.as_ref().is_none_or(|w| *w == job.ws.st.lock().name) {
             std::thread::sleep(*COMMIT_DELAY); // test knob: widen the "still hashing" window
         }
         let Ok((hash, len, data)) = Store::hash_file_keep(&job.path) else { return };
@@ -489,11 +519,44 @@ impl Shared {
 
     /// Mark-and-sweep: every object not reachable from a base or a workspace (in memory or its
     /// last saved tree) is deleted. Returns None if an offline import holds the store lock.
+    ///
+    /// Concurrent with everything else (no wait for pending commits, no long lock):
+    /// 1. open an epoch: under the exclusive gc lock (which only waits for reference-creating
+    ///    operations already in progress: a commit's link/append, a tree save) the store starts
+    ///    recording every object stored or re-referenced from now on (`Store::touch`);
+    /// 2. mark: roots are read one workspace at a time (own blobs, last saved tree), plus bases,
+    ///    git index objects and objects pinned by open handles. Pending upper files are not
+    ///    objects yet; when they are committed later they are touched;
+    /// 3. sweep: an object is deleted only if it was unmarked *and* not touched since the epoch
+    ///    began, checked per object atomically with `touch` (a dedup hit racing with the sweep
+    ///    either keeps the object or finds it gone and stores it again).
     pub fn gc(&self, min_dead_ratio: f64) -> io::Result<Option<(u64, u64)>> {
+        let _run = self.gc_run.lock();
         let Some(_imp) = import_lock(&self.store, false)? else { return Ok(None) };
-        self.drain();
+        let t0 = Instant::now();
         self.store.refresh()?;
-        let _g = self.gc_lock.write();
+        {
+            let _g = self.gc_lock.write();
+            self.store.begin_gc_epoch();
+        }
+        let r = self.gc_mark_sweep(min_dead_ratio);
+        let touched = self.store.end_gc_epoch();
+        let (n, b, live, pinned) = r?;
+        self.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
+        self.stats.gc_objects.fetch_add(n, Ordering::Relaxed);
+        self.stats.gc_bytes.fetch_add(b, Ordering::Relaxed);
+        let _ = fs::write(
+            self.home.join("last-gc.json"),
+            format!(
+                "{{\"objects\":{n},\"bytes\":{b},\"live\":{live},\"pinned_by_handles\":{pinned},\"touched_during_gc\":{touched},\"ms\":{},\"time\":{}}}",
+                t0.elapsed().as_millis(),
+                now_ts().0
+            ),
+        );
+        Ok(Some((n, b)))
+    }
+
+    fn gc_mark_sweep(&self, min_dead_ratio: f64) -> io::Result<(u64, u64, usize, usize)> {
         let mut live: HashSet<Hash> = HashSet::new();
         for name in base::list_bases(&self.home)? {
             let b = self.get_base(&name)?;
@@ -502,19 +565,25 @@ impl Shared {
         // Git indexes generated for bases (worktrees hard-link them; see gitwt.rs).
         live.extend(crate::gitwt::all_base_index_hashes(&self.home));
         let wss: Vec<Arc<Ws>> = self.table.read().slots.iter().flatten().cloned().collect();
+        let mut roots = vec![];
         for ws in wss {
-            let st = ws.st.lock();
-            live.extend(st.own_blobs().copied());
-            if let Some(r) = &st.saved_root {
-                base::reachable(&self.store, r, &mut live)?;
-            }
+            let (own, root) = {
+                let st = ws.st.lock();
+                (st.own_blobs().copied().collect::<Vec<Hash>>(), st.saved_root)
+            };
+            live.extend(own);
+            roots.extend(root);
+        }
+        for r in &roots {
+            base::reachable(&self.store, r, &mut live)?;
         }
         // Open handles pin what they read, even after the name is gone (unlink, rename-over): an
         // object handle pins its hash; an upper-file handle pins the file's inode, which becomes
         // a loose object if the content is committed while the handle is open.
         let mut pinned_files: HashSet<(u64, u64)> = HashSet::new();
         let mut pinned = 0usize;
-        for h in self.handles.lock().values() {
+        let hs: Vec<Arc<Handle>> = self.handles.lock().values().cloned().collect();
+        for h in hs {
             if let Some(p) = h.pin {
                 pinned += live.insert(p) as usize;
             }
@@ -525,14 +594,27 @@ impl Shared {
             }
         }
         let (n, b) = self.store.sweep(&live, min_dead_ratio, &pinned_files)?;
-        self.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
-        self.stats.gc_objects.fetch_add(n, Ordering::Relaxed);
-        self.stats.gc_bytes.fetch_add(b, Ordering::Relaxed);
-        let _ = fs::write(
-            self.home.join("last-gc.json"),
-            format!("{{\"objects\":{n},\"bytes\":{b},\"live\":{},\"pinned_by_handles\":{pinned},\"time\":{}}}", live.len(), now_ts().0),
-        );
-        Ok(Some((n, b)))
+        Ok((n, b, live.len(), pinned))
+    }
+
+    /// gc requested through the mount root's xattr: the kernel holds the root directory's lock
+    /// until the request is answered (blocking `ls <mnt>` and lookups at the root), so the gc
+    /// runs in the background and the request returns at once. `jj aivs gc` uses the control
+    /// socket instead (synchronous, no kernel lock).
+    fn gc_async(self: &Arc<Self>, ratio: f64) {
+        if self.gc_queued.swap(true, Ordering::SeqCst) {
+            return; // one is queued already and will run after the current one
+        }
+        let sh = self.clone();
+        std::thread::spawn(move || {
+            let _ = sh.flush_all(true);
+            sh.gc_queued.store(false, Ordering::SeqCst);
+            match sh.gc(ratio) {
+                Ok(Some((n, b))) => eprintln!("aivs: gc removed {n} objects, {b} bytes"),
+                Ok(None) => {}
+                Err(e) => eprintln!("aivs: gc failed: {e}"),
+            }
+        });
     }
 
     /// Paths of `ws_name` changed after sequence `since` of daemon run `instance`.
@@ -1004,6 +1086,11 @@ impl Shared {
                         n.nlink = 1;
                         n
                     }
+                    Content::Blob(h) => {
+                        // A new reference to an existing object (gc epoch, see Store::touch).
+                        self.store.touch(h);
+                        Node { nlink: 1, ..n }
+                    }
                     _ => Node { nlink: 1, ..n },
                 }
             }
@@ -1236,7 +1323,7 @@ impl Filesystem for AivsFs {
             tryr!(reply, OpenOptions::new().write(true).open(&p).and_then(|f| f.set_len(sz)).map_err(errno));
             if st.writers.get(&idx).copied().unwrap_or(0) == 0 {
                 if let Some(Node { content: Content::Upper { path, generation }, .. }) = st.nodes.get(&idx) {
-                    sh.enqueue(Job { ws: ws.clone(), idx, generation: *generation, path: path.clone() });
+                    sh.enqueue(Job { ws: ws.clone(), idx, generation: *generation, path: path.clone(), ticket: 0 });
                 }
             }
         }
@@ -1308,7 +1395,7 @@ impl Filesystem for AivsFs {
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         st.mark_name(dir, &name);
         ws.dirty.store(true, Ordering::Relaxed);
-        sh.enqueue(Job { ws: ws.clone(), idx, generation: 1, path: p });
+        sh.enqueue(Job { ws: ws.clone(), idx, generation: 1, path: p, ticket: 0 });
         sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
     }
 
@@ -1712,7 +1799,7 @@ impl Filesystem for AivsFs {
                 st.writers.remove(&h.idx);
                 if let Some(Node { content: Content::Upper { path, generation }, .. }) = st.nodes.get(&h.idx) {
                     // Return immediately; hash + dedup happens on the commit pool.
-                    sh.enqueue(Job { ws: h.ws.clone(), idx: h.idx, generation: *generation, path: path.clone() });
+                    sh.enqueue(Job { ws: h.ws.clone(), idx: h.idx, generation: *generation, path: path.clone(), ticket: 0 });
                 }
             }
         }
@@ -1794,12 +1881,8 @@ impl Filesystem for AivsFs {
         if ino.0 == MOUNT_ROOT {
             match name.as_ref() {
                 "user.aivs.gc" => {
-                    let ratio = val.trim().parse::<f64>().unwrap_or(0.0);
-                    tryr!(reply, sh.flush_all(true).map_err(errno));
-                    match tryr!(reply, sh.gc(ratio).map_err(errno)) {
-                        Some((n, b)) => eprintln!("aivs: gc removed {n} objects, {b} bytes"),
-                        None => return reply.error(Errno::EBUSY),
-                    }
+                    // Asynchronous (see gc_async); `jj aivs gc` waits through the control socket.
+                    sh.gc_async(val.trim().parse::<f64>().unwrap_or(0.0));
                     return reply.ok();
                 }
                 "user.aivs.stats" => {

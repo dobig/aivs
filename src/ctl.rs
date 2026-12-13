@@ -5,6 +5,8 @@
 //!   `ping`                              -> `ok <instance> <pid>`
 //!   `dirty <instance> <since> <ws>`     -> `ok <instance> <seq> full`
 //!                                       |  `ok <instance> <seq> paths <n>` + n NUL-terminated paths
+//!   `gc <min dead ratio>`               -> `ok <json stats>` (flush, then a synchronous gc)
+//!   `flush`                             -> `ok` (pending commits queued so far, then save all)
 //!   errors                              -> `err <message>`
 
 use crate::fs::Shared;
@@ -67,14 +69,38 @@ fn handle(sh: &Shared, c: UnixStream) -> io::Result<()> {
                 Err(e) => writeln!(w, "err {e}")?,
             }
         }
+        ["gc", ratio] => {
+            // Synchronous gc without any kernel lock (unlike the mount root's xattr).
+            let ratio = ratio.parse::<f64>().unwrap_or(0.0);
+            let r = sh.flush_all(true).and_then(|_| sh.gc(ratio));
+            match r {
+                Ok(Some(_)) => {
+                    let j = std::fs::read_to_string(sh.home.join("last-gc.json")).unwrap_or_default();
+                    writeln!(w, "ok {}", j.trim())?
+                }
+                Ok(None) => writeln!(w, "err busy: an import holds the store lock")?,
+                Err(e) => writeln!(w, "err {e}")?,
+            }
+        }
+        ["flush"] => {
+            sh.drain();
+            match sh.flush_all(true) {
+                Ok(()) => writeln!(w, "ok")?,
+                Err(e) => writeln!(w, "err {e}")?,
+            }
+        }
         _ => writeln!(w, "err bad request")?,
     }
     w.flush()
 }
 
 fn request(home: &Path, req: &str) -> io::Result<Vec<u8>> {
+    request_t(home, req, Duration::from_secs(10))
+}
+
+fn request_t(home: &Path, req: &str, timeout: Duration) -> io::Result<Vec<u8>> {
     let mut c = UnixStream::connect(sock_path(home))?;
-    c.set_read_timeout(Some(Duration::from_secs(10)))?;
+    c.set_read_timeout(Some(timeout))?;
     c.write_all(req.as_bytes())?;
     c.write_all(b"\n")?;
     let mut out = vec![];
@@ -124,4 +150,22 @@ pub fn dirty(home: &Path, ws: &str, token: Option<(u64, u64)>) -> io::Result<Dir
         }
         _ => Err(io::Error::other(format!("daemon: {head}"))),
     }
+}
+
+/// Run a gc in the daemon and wait for it; returns its stats (JSON).
+pub fn gc(home: &Path, ratio: f64) -> io::Result<String> {
+    let out = request_t(home, &format!("gc {ratio}"), Duration::from_secs(3600))?;
+    let s = String::from_utf8_lossy(&out).trim().to_string();
+    match s.strip_prefix("ok ") {
+        Some(j) => Ok(j.to_string()),
+        None if s.contains("busy") => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+        None => Err(io::Error::other(format!("daemon: {s}"))),
+    }
+}
+
+/// Wait for the commits queued so far and save every workspace.
+pub fn flush(home: &Path) -> io::Result<()> {
+    let out = request_t(home, "flush", Duration::from_secs(3600))?;
+    let s = String::from_utf8_lossy(&out).trim().to_string();
+    if s == "ok" { Ok(()) } else { Err(io::Error::other(format!("daemon: {s}"))) }
 }

@@ -312,8 +312,18 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
 pub fn gc(home: &Path, mnt: Option<&Path>, full: bool) -> Result<()> {
     let ratio = if full { 0.0 } else { 0.25 };
     if let Some(mnt) = mnt {
-        setxattr(mnt, "user.aivs.gc", &ratio.to_string())?;
-        println!("{}", std::fs::read_to_string(home.join("last-gc.json")).unwrap_or_default());
+        // The control socket of the daemon serving `mnt` (synchronous; the mount root's xattr
+        // only starts a gc in the background).
+        match crate::ctl::gc(home, ratio) {
+            Ok(j) => println!("{j}"),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => bail!("gc: {e}"),
+            Err(e) => {
+                // No control socket for this home (e.g. a daemon started with another home):
+                // ask through the mount (the gc then runs in the background).
+                eprintln!("aivs: control socket unavailable ({e}); gc started in the background via {}", mnt.display());
+                setxattr(mnt, "user.aivs.gc", &ratio.to_string())?;
+            }
+        }
     } else {
         let store = Store::open(&home.join("store"))?;
         let mut live = HashSet::new();
@@ -331,7 +341,10 @@ pub fn gc(home: &Path, mnt: Option<&Path>, full: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn flush(mnt: &Path) -> Result<()> {
+pub fn flush(home: &Path, mnt: &Path) -> Result<()> {
+    if crate::ctl::flush(home).is_ok() {
+        return Ok(());
+    }
     setxattr(mnt, "user.aivs.flush", "1").context("flush daemon")?;
     Ok(())
 }

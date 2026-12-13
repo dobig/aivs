@@ -52,7 +52,7 @@ pub const PACK_THRESHOLD: u64 = 64 * 1024;
 /// Start a new pack once the active one reaches this size.
 const PACK_ROLL: u64 = 64 << 20;
 const IDX_REC: usize = 48;
-/// Files at or above this size are hashed with mmap + rayon (multithreaded BLAKE3).
+/// Files at or above this size are hashed in parallel (rayon, multithreaded BLAKE3).
 const PARALLEL_HASH_MIN: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +97,10 @@ pub struct Store {
     tmp_counter: AtomicU64,
     inner: RwLock<Inner>,
     writer: Mutex<Writer>,
+    /// gc epoch: while a gc runs, every object stored or re-referenced (dedup hit) is recorded
+    /// here and survives that gc's sweep, whatever the mark phase saw (see `touch`, `sweep`).
+    gc_active: std::sync::atomic::AtomicBool,
+    gc_new: Mutex<HashSet<Hash>>,
 }
 
 /// An opened object: either its own file or a slice of a pack file.
@@ -170,6 +174,8 @@ impl Store {
             tmp_counter: AtomicU64::new(0),
             inner: RwLock::new(Inner::default()),
             writer: Mutex::new(Writer::default()),
+            gc_active: std::sync::atomic::AtomicBool::new(false),
+            gc_new: Mutex::new(HashSet::new()),
         };
         st.refresh()?;
         Ok(st)
@@ -190,6 +196,33 @@ impl Store {
     pub fn loose_path(&self, h: &Hash) -> PathBuf {
         let x = hex(h);
         self.root.join("objects").join(&x[..2]).join(&x[2..])
+    }
+
+    /// Record that `h` is (re)referenced now. Must be called *before* checking whether the object
+    /// exists (`has*`) on every path that creates a reference to an object: if a gc epoch is open,
+    /// the sweep then either sees the hash here and keeps the object, or has already deleted it,
+    /// in which case the existence check that follows fails and the caller stores it again.
+    pub fn touch(&self, h: &Hash) {
+        if self.gc_active.load(Ordering::SeqCst) {
+            self.gc_new.lock().insert(*h);
+        }
+    }
+
+    /// Open a gc epoch: from now until `end_gc_epoch`, `touch`ed objects are never swept.
+    /// The caller must make sure no reference-creating operation is half done (the daemon holds
+    /// its gc lock exclusively around this call).
+    pub fn begin_gc_epoch(&self) {
+        self.gc_new.lock().clear();
+        self.gc_active.store(true, Ordering::SeqCst);
+    }
+
+    /// Close the gc epoch; returns how many objects were touched during it.
+    pub fn end_gc_epoch(&self) -> usize {
+        let mut g = self.gc_new.lock();
+        self.gc_active.store(false, Ordering::SeqCst);
+        let n = g.len();
+        g.clear();
+        n
     }
 
     /// Load pack indexes that appeared (or grew) since the last call, e.g. written by `aivs import`.
@@ -313,9 +346,22 @@ impl Store {
     pub fn hash_file_keep(path: &Path) -> io::Result<(Hash, u64, Option<Vec<u8>>)> {
         let len = fs::metadata(path)?.len();
         if len >= PARALLEL_HASH_MIN {
+            // read(), not mmap: the daemon hashes upper files that a writer may truncate at any
+            // moment (reopen with O_TRUNC); a mapping would then fault with SIGBUS and kill the
+            // daemon. A short read just yields a hash the commit rejects (length check).
+            let mut f = File::open(path)?;
             let mut hasher = blake3::Hasher::new();
-            hasher.update_mmap_rayon(path)?;
-            return Ok((*hasher.finalize().as_bytes(), len, None));
+            let mut buf = vec![0u8; 8 << 20];
+            let mut total = 0u64;
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update_rayon(&buf[..n]);
+                total += n as u64;
+            }
+            return Ok((*hasher.finalize().as_bytes(), total, None));
         }
         let mut buf = Vec::with_capacity(len as usize);
         File::open(path)?.read_to_end(&mut buf)?;
@@ -369,6 +415,7 @@ impl Store {
     /// Store a byte string (tree objects, small files). Returns (hash, newly stored).
     pub fn put(&self, data: &[u8]) -> io::Result<(Hash, bool)> {
         let h = hash_bytes(data);
+        self.touch(&h);
         if self.has_sized(&h, data.len() as u64) {
             return Ok((h, false));
         }
@@ -405,6 +452,7 @@ impl Store {
     /// Returns true if a new object was created, false if the content was already present
     /// (the temp file is removed either way).
     pub fn adopt(&self, tmp: &Path, h: &Hash, len: u64, data: Option<&[u8]>) -> io::Result<bool> {
+        self.touch(h);
         if len < PACK_THRESHOLD {
             if self.has_sized(h, len) {
                 let _ = fs::remove_file(tmp);
@@ -437,6 +485,7 @@ impl Store {
     /// left behind. Returns (hash, len, newly stored).
     pub fn insert_file(&self, src: &Path, consume: bool) -> io::Result<(Hash, u64, bool)> {
         let (h, len, data) = Self::hash_file_keep(src)?;
+        self.touch(&h);
         if self.has_sized(&h, len) {
             if consume {
                 fs::remove_file(src)?;
@@ -501,6 +550,10 @@ impl Store {
     /// fraction is at least `min_dead_ratio` (or that hold >= 32 MB of dead bytes) are compacted.
     /// Loose object files whose (dev, ino) is in `pinned_files` are kept even if unreferenced:
     /// an open handle still reads that inode (an upper file that was renamed into the store).
+    /// Objects `touch`ed during the current gc epoch are kept too (decided per object under the
+    /// epoch lock, so a concurrent dedup hit either keeps the object or re-stores it).
+    /// No lock is held for longer than one object: writers (`put`, `adopt`) are never blocked
+    /// by a compaction, which copies live records into a pack of its own.
     /// Returns (objects removed, bytes freed on disk).
     pub fn sweep(&self, live: &HashSet<Hash>, min_dead_ratio: f64, pinned_files: &HashSet<(u64, u64)>) -> io::Result<(u64, u64)> {
         let mut n = 0u64;
@@ -508,23 +561,34 @@ impl Store {
         for o in self.list_objects()? {
             if let Place::Loose(p) = &o.place {
                 if !live.contains(&o.hash) && !pinned_files.contains(&o.file_id) {
-                    fs::remove_file(p)?;
-                    n += 1;
-                    bytes += o.alloc;
+                    let g = self.gc_new.lock();
+                    if g.contains(&o.hash) {
+                        continue;
+                    }
+                    match fs::remove_file(p) {
+                        Ok(()) => {
+                            n += 1;
+                            bytes += o.alloc;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                    drop(g);
                 }
             }
         }
         // Packs: live bytes per pack from the index; everything else in the file is dead.
-        let mut w = self.writer.lock();
-        let (cands, sizes): (Vec<u32>, HashMap<u32, u64>) = {
+        let cands: Vec<u32> = {
+            let mut w = self.writer.lock();
             let inner = self.inner.read();
+            let new = self.gc_new.lock();
             let mut live_b: HashMap<u32, u64> = HashMap::new();
             for (h, l) in &inner.index {
-                if live.contains(h) {
+                if live.contains(h) || new.contains(h) {
                     *live_b.entry(l.pack).or_default() += l.len as u64;
                 }
             }
-            let mut sizes = HashMap::new();
+            drop(new);
             let mut c = vec![];
             for p in inner.packs.values() {
                 if !p.own && !self.packs_dir().join(format!("{}.idx", p.name)).exists() {
@@ -535,64 +599,83 @@ impl Store {
                     _ => p.dat.metadata().map(|m| m.len()).unwrap_or(0),
                 };
                 let dead = size.saturating_sub(live_b.get(&p.id).copied().unwrap_or(0));
-                sizes.insert(p.id, size);
                 if dead > 0 && (dead as f64 >= min_dead_ratio * size as f64 || dead >= 32 << 20) {
                     c.push(p.id);
                 }
             }
-            (c, sizes)
+            drop(inner);
+            // Never append into a pack that is being compacted: writers start a new one.
+            if let Some(a) = &w.active {
+                if c.contains(&a.pack.id) {
+                    w.active = None;
+                }
+            }
+            c
         };
         if cands.is_empty() {
             return Ok((n, bytes));
         }
-        // Never append into a pack that is being compacted.
-        if let Some(a) = &w.active {
-            if cands.contains(&a.pack.id) {
-                w.active = None;
-            }
-        }
+        // The compaction's own output pack (never shared with writers).
+        let mut out: Option<Active> = None;
         for id in cands {
+            // Records of this pack, read after writers stopped appending to it.
             let (pack, entries): (Arc<PackFile>, Vec<(Hash, Loc)>) = {
                 let inner = self.inner.read();
-                let p = inner.packs[&id].clone();
+                let Some(p) = inner.packs.get(&id).cloned() else { continue };
                 (p, inner.index.iter().filter(|(_, l)| l.pack == id).map(|(h, l)| (*h, *l)).collect())
             };
             let mut moved_bytes = 0u64;
             for (h, l) in entries {
-                if live.contains(&h) {
-                    let mut buf = vec![0u8; l.len as usize];
-                    pack.dat.read_exact_at(&mut buf, l.off)?;
-                    if w.active.as_ref().map(|a| a.end + buf.len() as u64 > PACK_ROLL && a.end > 0).unwrap_or(true) {
-                        w.active = Some(self.new_pack()?);
+                let keep = live.contains(&h) || {
+                    // Dead at the mark: drop it unless touched since, atomically with the touch check.
+                    let g = self.gc_new.lock();
+                    if g.contains(&h) {
+                        true
+                    } else {
+                        let mut inner = self.inner.write();
+                        if inner.index.get(&h) == Some(&l) {
+                            inner.index.remove(&h);
+                            n += 1;
+                        }
+                        false
                     }
-                    let a = w.active.as_mut().unwrap();
-                    let off = a.end;
-                    a.pack.dat.write_all_at(&buf, off)?;
-                    let mut rec = [0u8; IDX_REC];
-                    rec[..32].copy_from_slice(&h);
-                    rec[32..40].copy_from_slice(&off.to_le_bytes());
-                    rec[40..44].copy_from_slice(&l.len.to_le_bytes());
-                    rec[44..48].copy_from_slice(&now_secs().to_le_bytes());
-                    a.idx.write_all(&rec)?;
-                    a.end += buf.len() as u64;
-                    moved_bytes += buf.len() as u64;
-                    self.inner.write().index.insert(h, Loc { pack: a.pack.id, off, len: l.len });
-                } else {
-                    self.inner.write().index.remove(&h);
-                    n += 1;
+                };
+                if !keep {
+                    continue;
+                }
+                let mut buf = vec![0u8; l.len as usize];
+                pack.dat.read_exact_at(&mut buf, l.off)?;
+                if out.as_ref().map(|a| a.end + buf.len() as u64 > PACK_ROLL && a.end > 0).unwrap_or(true) {
+                    out = Some(self.new_pack()?);
+                }
+                let a = out.as_mut().unwrap();
+                let off = a.end;
+                a.pack.dat.write_all_at(&buf, off)?;
+                let mut rec = [0u8; IDX_REC];
+                rec[..32].copy_from_slice(&h);
+                rec[32..40].copy_from_slice(&off.to_le_bytes());
+                rec[40..44].copy_from_slice(&l.len.to_le_bytes());
+                rec[44..48].copy_from_slice(&now_secs().to_le_bytes());
+                a.idx.write_all(&rec)?;
+                a.end += buf.len() as u64;
+                moved_bytes += buf.len() as u64;
+                let mut inner = self.inner.write();
+                if inner.index.get(&h) == Some(&l) {
+                    inner.index.insert(h, Loc { pack: a.pack.id, off, len: l.len });
                 }
             }
+            let size = pack.dat.metadata().map(|m| m.len()).unwrap_or(0);
+            let alloc = pack.dat.metadata().map(|m| m.blocks() * 512).unwrap_or(size);
             {
                 let mut inner = self.inner.write();
                 inner.packs.remove(&id);
                 inner.by_name.remove(&pack.name);
             }
-            let alloc = pack.dat.metadata().map(|m| m.blocks() * 512).unwrap_or(sizes[&id]);
             let _ = fs::remove_file(self.packs_dir().join(format!("{}.idx", pack.name)));
             let _ = fs::remove_file(self.packs_dir().join(format!("{}.dat", pack.name)));
             bytes += alloc.saturating_sub(moved_bytes);
         }
-        if let Some(a) = &mut w.active {
+        if let Some(a) = &mut out {
             let _ = a.idx.flush();
         }
         Ok((n, bytes))
@@ -638,6 +721,35 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(st.list_objects().unwrap().len(), 0);
         assert!(st.pack_stats().is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn objects_touched_during_a_gc_epoch_survive_its_sweep() {
+        let d = tmpdir("epoch");
+        let st = Store::open(&d).unwrap();
+        let small = b"small object".to_vec();
+        let big = vec![7u8; 100_000];
+        let (hs, _) = st.put(&small).unwrap();
+        let (hb, _) = st.put(&big).unwrap();
+        // Unreferenced at the mark, but re-stored (dedup hit) after the epoch began: kept.
+        st.begin_gc_epoch();
+        assert!(!st.put(&small).unwrap().1, "dedup hit");
+        assert!(!st.put(&big).unwrap().1, "dedup hit");
+        let (n, _) = st.sweep(&HashSet::new(), 0.0, &HashSet::new()).unwrap();
+        assert_eq!(st.end_gc_epoch(), 2);
+        assert_eq!(n, 0);
+        assert_eq!(st.read(&hs).unwrap(), small);
+        assert_eq!(st.read(&hb).unwrap(), big);
+        // Next epoch, not touched: swept.
+        st.begin_gc_epoch();
+        let (n, _) = st.sweep(&HashSet::new(), 0.0, &HashSet::new()).unwrap();
+        st.end_gc_epoch();
+        assert_eq!(n, 2);
+        assert!(!st.has(&hs) && !st.has(&hb));
+        // A put after the sweep deleted it stores it again.
+        assert!(st.put(&small).unwrap().1);
+        assert_eq!(st.read(&hs).unwrap(), small);
         fs::remove_dir_all(&d).unwrap();
     }
 

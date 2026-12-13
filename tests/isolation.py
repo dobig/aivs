@@ -121,7 +121,20 @@ def flush():
 
 
 def gc_full():
-    os.setxattr(M, "user.aivs.gc", b"0")
+    """Synchronous gc --full through the daemon's control socket."""
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.path.join(HOME, "ctl.sock"))
+    s.sendall(b"gc 0\n")
+    out = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        out += c
+    s.close()
+    if not out.startswith(b"ok "):
+        raise OSError(5, out.decode())
 
 
 def path(kind, ws, rel):
@@ -599,7 +612,7 @@ def t8_ns():
     check("8: --mode pid still works", j["mode"] == "pid" and bytes.fromhex(j["data"]) == b"w2 ns data", err)
     r = subprocess.run([AIVS_NS, "aivs", "run", "w2", "--mnt", M, "--mode", "ns", "--", "sh", "-c", f"ls {M}/ws/ >/dev/null && {AIVS_NS} aivs gc --mnt {M} --full >/dev/null && echo ok"],
                        env=ENV, capture_output=True, text=True)
-    check("8: daemon control (aivs gc via setxattr) works from inside the namespace", r.stdout.strip() == "ok", r.stderr)
+    check("8: daemon control (aivs gc) works from inside the namespace", r.stdout.strip() == "ok", r.stderr)
     write("perws", "w1", "p.txt", ORIG_P); write("perws", "w2", "p.txt", ORIG_P)
     verify_ok("8")
 
