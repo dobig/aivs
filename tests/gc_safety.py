@@ -246,7 +246,9 @@ def main():
                     if r.returncode != 0:
                         git_errs.append(f"git {c[0]}: {r.stderr.strip()}")
                 git_runs[0] += 1
-                time.sleep(0.05)
+                # > AIVS_TEST_COMMIT_DELAY_MS between writes: gc first waits for pending commits to
+                # drain (pending must reach 0), and every commit takes 1.5 s here.
+                stop.wait(2.0)
 
         if COLOC:
             gt = threading.Thread(target=git_loop)
@@ -267,7 +269,7 @@ def main():
         check(f"gc --full loop never failed ({runs[0]} runs)", not errs, str(errs[:3]))
         if COLOC:
             gt.join()
-            check(f"git status/add/commit loop in g2 never failed during gc ({git_runs[0]} rounds)", not git_errs and git_runs[0] > 10, str(git_errs[:3]))
+            check(f"git status/add/commit loop in g2 never failed during gc ({git_runs[0]} rounds)", not git_errs and git_runs[0] > 5, str(git_errs[:3]))
             h = open(os.path.join(HOME, "bases/gcb.git-index")).read().split()[0]
             obj = os.path.join(STORE, "objects", h[:2], h[2:])
             check("colocated: gc kept the base's git index object", os.path.exists(obj))

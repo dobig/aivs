@@ -22,6 +22,7 @@ jj aivs init                        # import this checkout as base `main`, enabl
 jj workspace add agent1             # O(1) CoW workspace at .jj/aivs/mnt/agent1 (daemon auto-starts)
 jj workspace add agent2 -r main
 jj workspace run agent1 -- cargo test       # run at the stable path <mnt>/ws (private namespace)
+jj workspace run agent1 -- git status       # colocated repo: each workspace is a git worktree
 jj workspace shell agent2
 jj st / jj diff / jj commit / jj rebase …   # plain jj, in any workspace
 jj workspace list --aivs            # daemon, bases, workspaces
@@ -30,8 +31,14 @@ jj aivs snapshot agent2 built && jj workspace add agent3 --base built   # fork a
 jj aivs gc | verify | du | status   # store maintenance
 ```
 
+In a git-colocated repo (jj's default `jj git clone`, or `jj git init --colocate` in a git checkout) every aivs
+workspace is also a real **git worktree**: `git status/diff/commit/switch/stash`, git hooks and `gh` work in it
+(at `<mnt>/<ws>` and at the stable path), `git worktree list` shows it, and it is still created in O(1): the git
+index is generated once per base and hard-linked into each worktree (docs/jj-dist.md §9).
+`--no-colocate` skips the worktree.
+
 `jj workspace add --plain <path>` makes a regular jj workspace; repos without `aivs.enabled` are untouched.
 
-Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, limitations);
+Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, limitations);
 history: [phase 0](docs/phase0-findings.md), [phase 1](docs/phase1-results.md),
 [phase 1-ns](docs/phase1-ns-results.md).

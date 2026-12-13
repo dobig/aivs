@@ -1,5 +1,5 @@
 #!/bin/bash
-# jj commands in aivs workspaces (see tests/git_coloc.py).  tests/jj-aivs.sh [workdir]
+# git, git hooks and gh in colocated aivs workspaces (see tests/git_coloc.py).  tests/git-coloc.sh [workdir]
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 W=${1:-$(mktemp -d /tmp/aivs-git.XXXXXX)}

@@ -1,0 +1,106 @@
+   clone: rc=0 7928 ms  units=0
+   init: rc=0 2187 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B2-ns/): 779546624
+   store: 332013568 (objects 174661632, packs 157343744, tmp 4096)  bases: 2494464  ws hdr:   base dir (.jj only): 444997632
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 178 ms  units=0
+   ws1-jjst: rc=0 49 ms  units=0
+   ws1-gitst: rc=0 122 ms  units=0
+   ws1 git status right after add: 0 lines (0 = clean)
+   ws1-install: rc=0 14549 ms  units=0
+   ws1-typecheck: rc=0 11979 ms  units=0
+   ws1-build: rc=0 6663 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B2-ns/): 3542458368
+   store: 3094429696 (objects 2414309376, packs 680112128, tmp 4096)  bases: 2498560  ws hdr: 12288  base dir (.jj only): 449400832
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201620       233.1 MB        13.9 MB        22662
+   du: workspace-exclusive bytes (sum): 302.4 MB
+   ws2-create: rc=0 107 ms  units=0
+   ws2-jjst: rc=0 77 ms  units=0
+   ws2-gitst: rc=0 112 ms  units=0
+   ws2 git status right after add: 0 lines (0 = clean)
+   ws2-install: rc=0 5020 ms  units=0
+   ws2-typecheck: rc=0 12154 ms  units=0
+   ws2-build: rc=0 6633 ms  units=0
+   ws3-create: rc=0 112 ms  units=0
+   ws3-jjst: rc=0 79 ms  units=0
+   ws3-gitst: rc=0 90 ms  units=0
+   ws3 git status right after add: 0 lines (0 = clean)
+   ws3-install: rc=0 5148 ms  units=0
+   ws3-typecheck: rc=0 11792 ms  units=0
+   ws3-build: rc=0 6643 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B2-ns/): 3635961856
+   store: 3187015680 (objects 2481180672, packs 705409024, tmp 421888)  bases: 2498560  ws hdr: 20480  base dir (.jj only): 450310144
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201620        41.5 MB        13.9 MB        20200
+   du: ws2                            201624        42.0 MB        13.9 MB        20205
+   du: ws3                            201622        41.5 MB        13.9 MB        20202
+   du: workspace-exclusive bytes (sum): 194.3 MB
+   [P2] git admin ws1: own 176 B in 4 files (20480 B on disk excl. index); index 3941184 B, 4 links
+   [P2] git admin ws2: own 176 B in 4 files (20480 B on disk excl. index); index 3941184 B, 4 links
+   [P2] git admin ws3: own 176 B in 4 files (20480 B on disk excl. index); index 3941184 B, 4 links
+   git status us [P2]: 312696 85262 83862 84766 91158 121254 95203  (0 status lines) 
+   outputs (apps/server/dist apps/web/dist, excl. incremental/): 4205 files; differing ws1 vs ws2: 6, ws1 vs ws3: 4
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-retypecheck: rc=0 12158 ms  units=0
+   ws1-rebuild: rc=0 6667 ms  units=0
+   ws1-noop: rc=0 6551 ms  units=0
+   ws2-retypecheck: rc=0 4850 ms  units=0
+   ws2-rebuild: rc=0 6672 ms  units=0
+   ws2-noop: rc=0 6837 ms  units=0
+   ws3-retypecheck: rc=0 12089 ms  units=0
+   ws3-rebuild: rc=0 6736 ms  units=0
+   ws3-noop: rc=0 6664 ms  units=0
+   ws1-noop-counted: rc=0 6544 ms  units=0
+   opstat lookup        51783 calls     367.6 ms
+   opstat getattr       34443 calls      54.0 ms
+   opstat open          30253 calls      84.5 ms
+   opstat read              3 calls       0.0 ms
+   opstat readdir        6922 calls       6.3 ms
+   ws1-noop-before-jjst: rc=0 6714 ms  units=0
+   jj st [dirty set, 1st after build]: 20 (dirty set: 5649 paths) 
+   jj st [dirty set, steady]: 15 (dirty set: 0 paths) 14 (dirty set: 0 paths) 14 (dirty set: 0 paths) 14 (dirty set: 0 paths) 14 (dirty set: 0 paths) 
+   jj st [full scan]: 73 45 43 44 45 
+   jj st [dirty set, 1 new file]: 78 (dirty set: 1 paths) 
+   jj st [dirty set, file removed]: 67 (dirty set: 1 paths) 
+   jj st [full scan, 1 new file]: 94 
+   jj st [full scan, file removed]: 99 
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B2-ns/): 3927937024
+   store: 3465515008 (objects 2744922112, packs 720166912, tmp 421888)  bases: 2498560  ws hdr: 20480  base dir (.jj only): 459841536
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201620       159.8 MB        13.9 MB        20795
+   du: ws2                            201624       160.5 MB        13.9 MB        20799
+   du: ws3                            201622       159.8 MB        13.9 MB        20797
+   du: workspace-exclusive bytes (sum): 549.3 MB
+   [P3] git admin ws1: own 3941360 B in 5 files (20480 B on disk excl. index); index 3941184 B, 1 links
+   [P3] git admin ws2: own 3941360 B in 5 files (20480 B on disk excl. index); index 3941184 B, 1 links
+   [P3] git admin ws3: own 3941360 B in 5 files (20480 B on disk excl. index); index 3941184 B, 1 links
+   git status us [P3]: 124758 94687 96066 116668 83127 81501 103933  (1 status lines) 
+   gc: rc=0 641 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B2-ns/): 3857686528
+   store: 3395264512 (objects 2702499840, packs 692338688, tmp 421888)  bases: 2498560  ws hdr: 20480  base dir (.jj only): 459841536
+   du: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   du: ws1                            201620       159.8 MB        13.9 MB        20795
+   du: ws2                            201624       160.5 MB        13.9 MB        20799
+   du: ws3                            201622       159.8 MB        13.9 MB        20797
+   du: workspace-exclusive bytes (sum): 549.3 MB
+   verify: rc=0 902 ms  units=0
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    2.5 MB
+   verify: bases:                 1 (logical 333.5 MB)
+   verify: workspaces:            4 (logical sum 12.77 GB)
+   verify: TOTAL logical 13.11 GB vs physical 3.38 GB  => 3.9x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: pnpm-store                     148025        69.3 MB        26.4 MB          422
+   verify: ws1                            201620       159.8 MB        13.9 MB        20795
+   verify: ws2                            201624       160.5 MB        13.9 MB        20799
+   verify: ws3                            201622       159.8 MB        13.9 MB        20797
+   verify: workspace-exclusive bytes (sum): 549.3 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: ns (ns)
+   native git worktree add: 1025 ms, 423714816 B
+   git status us [native worktree]: 767213 26859 24329 23216 22755 26901 26568 
+   git worktree list: 4 entries
+done

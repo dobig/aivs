@@ -838,7 +838,11 @@ fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) ->
             }
             None => String::new(),
         };
-        writeln!(out, "  {:<24} base {:<20} {jj}", w.name, w.base.unwrap_or_else(|| "-".into()))?;
+        let git = match gitwt::admin_of(&loc.mnt.join(&w.name)) {
+            Some(a) => format!(", git worktree {}", a.file_name().unwrap_or_default().to_string_lossy()),
+            None => String::new(),
+        };
+        writeln!(out, "  {:<24} base {:<20} {jj}{git}", w.name, w.base.unwrap_or_else(|| "-".into()))?;
     }
     Ok(())
 }

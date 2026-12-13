@@ -1,0 +1,95 @@
+   clone: rc=0 211 ms  units=0
+   init: rc=0 31 ms  units=0
+   prep-create: rc=0 90 ms  units=0
+   prep-build: rc=0 6889 ms  units=147
+   prep-snapshot: rc=0 11 ms  units=0
+   prep-forget: rc=0 82 ms  units=0
+[P0-base-ready] physical(du -x -s -B1 B-ns/): 1252777984
+   store: 1251635200 (objects 1236791296, packs 14835712, tmp 4096)  bases: 24576  ws hdr: 4096  base dir (.jj only): 1064960
+   du: workspace-exclusive bytes (sum): 0.0 KB
+   ws1-create: rc=0 83 ms  units=0
+   ws1-jjst: rc=0 14 ms  units=0
+   ws1-gitst: rc=0 8 ms  units=0
+   ws1 git status right after add: 0 lines (0 = clean)
+   ws1-build: rc=0 63 ms  units=0
+[P1-ws1-ready] physical(du -x -s -B1 B-ns/): 1252921344
+   store: 1251684352 (objects 1236803584, packs 14872576, tmp 4096)  bases: 28672  ws hdr: 8192  base dir (.jj only): 1163264
+   du: ws1                              1814        42.1 KB        37.7 KB           14
+   du: workspace-exclusive bytes (sum): 42.1 KB
+   ws2-create: rc=0 87 ms  units=0
+   ws2-jjst: rc=0 14 ms  units=0
+   ws2-gitst: rc=0 8 ms  units=0
+   ws2 git status right after add: 0 lines (0 = clean)
+   ws2-build: rc=0 62 ms  units=0
+   ws3-create: rc=0 94 ms  units=0
+   ws3-jjst: rc=0 15 ms  units=0
+   ws3-gitst: rc=0 8 ms  units=0
+   ws3 git status right after add: 0 lines (0 = clean)
+   ws3-build: rc=0 70 ms  units=0
+[P2-3ws-ready] physical(du -x -s -B1 B-ns/): 1253105664
+   store: 1251688448 (objects 1236803584, packs 14876672, tmp 4096)  bases: 28672  ws hdr: 16384  base dir (.jj only): 1335296
+   du: ws1                              1814         2.7 KB         2.4 KB            8
+   du: ws2                              1814         2.7 KB         2.4 KB            8
+   du: ws3                              1814         2.7 KB         2.4 KB            8
+   du: workspace-exclusive bytes (sum): 8.1 KB
+   [P2] git admin ws1: own 173 B in 4 files (20480 B on disk excl. index); index 8592 B, 4 links
+   [P2] git admin ws2: own 173 B in 4 files (20480 B on disk excl. index); index 8592 B, 4 links
+   [P2] git admin ws3: own 173 B in 4 files (20480 B on disk excl. index); index 8592 B, 4 links
+   git status us [P2]: 3020 3390 3146 3026 2981 2937 3232  (0 status lines) 
+   outputs (target/debug, excl. incremental/): 1288 files; differing ws1 vs ws2: 0, ws1 vs ws3: 0
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+1 file changed, 1 insertion(+), 1 deletion(-)
+   ws1-rebuild: rc=0 522 ms  units=2
+   ws1-noop: rc=0 57 ms  units=0
+   ws2-rebuild: rc=0 351 ms  units=1
+   ws2-noop: rc=0 60 ms  units=0
+   ws3-rebuild: rc=0 506 ms  units=2
+   ws3-noop: rc=0 57 ms  units=0
+   ws1-noop-counted: rc=0 58 ms  units=0
+   opstat lookup          324 calls       0.2 ms
+   opstat getattr         452 calls       0.2 ms
+   opstat open            477 calls       0.7 ms
+   ws1-noop-before-jjst: rc=0 57 ms  units=0
+   jj st [dirty set, 1st after build]: 11 (dirty set: 1709 paths) 
+   jj st [dirty set, steady]: 8 (dirty set: 0 paths) 8 (dirty set: 0 paths) 8 (dirty set: 0 paths) 8 (dirty set: 0 paths) 8 (dirty set: 0 paths) 
+   jj st [full scan]: 9 10 9 9 8 
+   jj st [dirty set, 1 new file]: 50 (dirty set: 1 paths) 
+   jj st [dirty set, file removed]: 39 (dirty set: 1 paths) 
+   jj st [full scan, 1 new file]: 46 
+   jj st [full scan, file removed]: 45 
+[P3-3ws-edited-rebuilt] physical(du -x -s -B1 B-ns/): 1658306560
+   store: 1656467456 (objects 1640996864, packs 15462400, tmp 4096)  bases: 28672  ws hdr: 16384  base dir (.jj only): 1744896
+   du: ws1                              1822       141.9 MB       122.7 KB           33
+   du: ws2                              1818       119.5 MB        94.8 KB           24
+   du: ws3                              1822       141.3 MB       122.7 KB           32
+   du: workspace-exclusive bytes (sum): 402.8 MB
+   [P3] git admin ws1: own 8765 B in 5 files (20480 B on disk excl. index); index 8592 B, 1 links
+   [P3] git admin ws2: own 8765 B in 5 files (20480 B on disk excl. index); index 8592 B, 1 links
+   [P3] git admin ws3: own 8765 B in 5 files (20480 B on disk excl. index); index 8592 B, 1 links
+   git status us [P3]: 3465 3171 3130 3016 3350 3129 2794  (1 status lines) 
+   gc: rc=0 31 ms  units=0
+[P4-after-gc] physical(du -x -s -B1 B-ns/): 1295314944
+   store: 1293471744 (objects 1280667648, packs 12795904, tmp 4096)  bases: 28672  ws hdr: 16384  base dir (.jj only): 1744896
+   du: ws1                              1822       141.9 MB       122.7 KB           33
+   du: ws2                              1818       119.5 MB        94.8 KB           24
+   du: ws3                              1822       141.3 MB       122.7 KB           32
+   du: workspace-exclusive bytes (sum): 402.8 MB
+   verify: rc=0 75 ms  units=0
+   verify: unreferenced (garbage) 0 objects, 0.0 KB
+   verify: uncommitted upper files 0 (0.0 KB)
+   verify: headers (ws+bases):    9.2 KB
+   verify: bases:                 2 (logical 1.10 GB)
+   verify: workspaces:            3 (logical sum 3.52 GB)
+   verify: TOTAL logical 4.62 GB vs physical 1.29 GB  => 3.6x
+   verify: workspace                     objects      exclusive    of it trees    excl objs
+   verify: ws1                              1822       141.9 MB       122.7 KB           33
+   verify: ws2                              1818       119.5 MB        94.8 KB           24
+   verify: ws3                              1822       141.3 MB       122.7 KB           32
+   verify: workspace-exclusive bytes (sum): 402.8 MB
+   verify: INVARIANT OK: every object is unique content, every reference resolves
+   mode: ns (ns)
+   native git worktree add: 8 ms, 1781760 B
+   git status us [native worktree]: 4508 4353 4262 4170 4219 4123 4093 
+   git worktree list: 4 entries
+done
