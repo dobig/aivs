@@ -59,6 +59,25 @@ macro_rules! trace {
     ($($a:tt)*) => { if *TRACE { eprintln!($($a)*); } };
 }
 
+/// How the kernel may cache directory listings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirCache {
+    /// Every opendir/readdir goes to the daemon.
+    Off,
+    /// Listings of directories opened through a per-workspace path (`<mnt>/<ws>/...`, which is
+    /// also what ns mode's bind mount shows) are cached (FOPEN_CACHE_DIR + FOPEN_KEEP_CACHE);
+    /// one OPENDIR round trip per opendir remains. Never for the pid-mode stable path, whose
+    /// directory inodes are shared by all workspaces. Changes made through the stable path or
+    /// by the daemon invalidate the per-workspace directory inode.
+    PerWs,
+    /// OPENDIR is answered with ENOSYS: the kernel then neither sends OPENDIR/RELEASEDIR nor
+    /// asks for listings it has cached (it drops them itself on changes it makes, and the daemon
+    /// invalidates the rest). Directory listing costs what it costs on a local filesystem. The
+    /// pid-mode stable path cannot be correct then (its directory inodes would carry one
+    /// workspace's cached listing to another), so pid mode is refused; ns mode is unaffected.
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct Opts {
     pub ttl: Duration,
@@ -75,6 +94,11 @@ pub struct Opts {
     /// creating a file where another workspace has a directory). > 0 is faster but can return
     /// EISDIR/ENOENT in such type-divergent cases until the entry expires.
     pub stable_dir_ttl: Duration,
+    /// Kernel caching of directory listings, see `DirCache`.
+    pub dir_cache: DirCache,
+    /// Entry TTL of negative lookups (ENOENT) under a per-workspace path (0 = not cached; 60 s by
+    /// default). Names created through the stable path or by the daemon are invalidated.
+    pub neg_ttl: Duration,
 }
 
 pub struct Ws {
@@ -137,6 +161,17 @@ pub struct Stats {
     pub heals: AtomicU64,
 }
 
+type Listing = Arc<Vec<(u64, FileType, String)>>;
+
+/// An open directory handle.
+enum DirH {
+    /// Listing taken at opendir (mount root, stable-path directories: resolved per caller).
+    Ready(Listing),
+    /// Per-workspace directory: listed at the first readdir (with a cached listing the kernel
+    /// usually never asks), re-listed on a rewind.
+    Lazy { ws: Arc<Ws>, idx: u64, ino: u64, snap: Mutex<Option<Listing>> },
+}
+
 /// Stable-path directory ids: (parent vid, name) <-> vid, shared by all workspaces.
 struct VidTable {
     by_key: HashMap<(u64, String), u64>,
@@ -156,7 +191,9 @@ pub struct Shared {
     bases: Mutex<HashMap<String, Arc<Base>>>,
     table: RwLock<Table>,
     handles: Mutex<HashMap<u64, Arc<Handle>>>,
-    dir_snaps: Mutex<HashMap<u64, Arc<Vec<(u64, FileType, String)>>>>,
+    dir_snaps: Mutex<HashMap<u64, Arc<DirH>>>,
+    /// DirCache::Full: listing being read in chunks, per directory inode.
+    dir_memo: Mutex<HashMap<u64, Listing>>,
     backing: Mutex<HashMap<(usize, u64), (PathBuf, Weak<BackingId>)>>,
     next_fh: AtomicU64,
     /// Held shared by every operation that creates a reference to a store object (commit, save,
@@ -181,7 +218,7 @@ pub struct Shared {
     sessions: Mutex<HashMap<u32, (u64, String)>>,
     notifier: OnceLock<Notifier>,
     /// Per-workspace-path dentries to invalidate after a name changed via the stable path.
-    inval_tx: Sender<(u64, String, Option<Sender<()>>)>,
+    inval_tx: Sender<(u64, Option<String>, Option<Sender<()>>)>,
     /// Bumped by every change that can create garbage (commit, save, delete).
     changes: AtomicU64,
     /// Random id of this daemon run: dirty-set sequence numbers are only meaningful within it.
@@ -251,7 +288,7 @@ impl Shared {
         fs::create_dir_all(home.join("ws"))?;
         fs::create_dir_all(home.join("bases"))?;
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
-        let (itx, irx) = crossbeam_channel::unbounded::<(u64, String, Option<Sender<()>>)>();
+        let (itx, irx) = crossbeam_channel::unbounded::<(u64, Option<String>, Option<Sender<()>>)>();
         let sh = Arc::new(Shared {
             home: home.to_path_buf(),
             store,
@@ -259,6 +296,7 @@ impl Shared {
             table: RwLock::new(Table::default()),
             handles: Mutex::new(HashMap::new()),
             dir_snaps: Mutex::new(HashMap::new()),
+            dir_memo: Mutex::new(HashMap::new()),
             backing: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             gc_lock: RwLock::new(()),
@@ -302,13 +340,22 @@ impl Shared {
             // The same workspace is visible at <mnt>/<ws>/... and (for its processes) at <mnt>/ws/...
             // The kernel caches entries per path. Stable-path entries are never cached for files
             // (TTL 0); per-workspace entries are, so a name removed or replaced through the stable
-            // path must be invalidated under the per-workspace path too.
+            // path must be invalidated under the per-workspace path too. Per-workspace directory
+            // listings are cached too (FOPEN_CACHE_DIR): (ino, None) drops an inode's cached
+            // listing and attributes.
             let w = Arc::downgrade(&sh);
             std::thread::spawn(move || {
                 while let Ok((parent, name, done)) = irx.recv() {
                     let Some(sh) = w.upgrade() else { break };
                     if let Some(n) = sh.notifier.get() {
-                        let _ = n.inval_entry(INodeNo(parent), OsStr::new(&name));
+                        match &name {
+                            Some(name) => {
+                                let _ = n.inval_entry(INodeNo(parent), OsStr::new(name));
+                            }
+                            None => {
+                                let _ = n.inval_inode(INodeNo(parent), 0, 0);
+                            }
+                        }
                     }
                     if let Some(d) = done {
                         let _ = d.send(());
@@ -772,14 +819,35 @@ impl Shared {
         });
     }
 
-    /// After a name was removed/replaced in directory `dir` of workspace `slot` via the stable
-    /// path, drop the kernel's cached per-workspace-path entry for it.
-    /// Waits (bounded) until the kernel has processed it, so the caller's next operation through
-    /// the per-workspace path already sees the change. Must be called before replying.
+    /// After the entry `name` of directory `dir` of workspace `slot` was created, removed or
+    /// replaced via the stable path (pid mode: a different kernel inode than the per-workspace
+    /// directory), drop what the kernel caches under the per-workspace path: the entry, and the
+    /// directory's cached listing and attributes (its mtime changed).
+    /// Waits (bounded) until the kernel has processed both, so the caller's next operation
+    /// through the per-workspace path already sees the change. Must be called before replying
+    /// and without holding the workspace lock.
     fn inval_perws(&self, slot: usize, dir: u64, name: &str) {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        let ino = ino_of(slot, dir);
+        let _ = self.inval_tx.send((ino, Some(name.to_string()), Some(tx.clone())));
+        let _ = self.inval_tx.send((ino, None, Some(tx)));
+        for _ in 0..2 {
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// The daemon itself changed directory `dir` of workspace `slot` (not through a kernel
+    /// operation on that inode): drop its cached listing and attributes (waits, bounded), and
+    /// cached entries for `names` (asynchronously: the caller may be a request that holds the
+    /// directory's lock, which an entry invalidation needs).
+    fn inval_dir(&self, slot: usize, dir: u64, names: &[String]) {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let _ = self.inval_tx.send((ino_of(slot, dir), name.to_string(), Some(tx)));
+        let ino = ino_of(slot, dir);
+        let _ = self.inval_tx.send((ino, None, Some(tx)));
         let _ = rx.recv_timeout(Duration::from_millis(50));
+        for n in names {
+            let _ = self.inval_tx.send((ino, Some(n.clone()), None));
+        }
     }
 
     fn register_session(&self, pid: u32, ws: &str) -> io::Result<()> {
@@ -866,9 +934,26 @@ impl Shared {
     }
 
     fn reply_entry(&self, slot: usize, st: &mut WsState, stable: Option<u64>, name: &str, c: u64, reply: ReplyEntry) {
+        let (attr, attr_ttl, entry_ttl) = self.entry_of(slot, st, stable, name, c);
+        reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0));
+    }
+
+    fn entry_of(&self, slot: usize, st: &mut WsState, stable: Option<u64>, name: &str, c: u64) -> (FileAttr, Duration, Duration) {
         let (ino, attr_ttl, entry_ttl) = self.child_ino(slot, st, stable, name, c);
         let r = st.get(c).unwrap();
-        reply.entry_with_ttls(&attr_ttl, &entry_ttl, &self.attr_of(ino, &r), Generation(0));
+        (self.attr_of(ino, &r), attr_ttl, entry_ttl)
+    }
+
+    /// Reply to a create-like request (mknod, mkdir, symlink, link) for new entry `name` -> `c`
+    /// in `dir`. Through the stable path, the per-workspace view is invalidated first (and the
+    /// workspace lock released for that).
+    fn reply_created(&self, slot: usize, mut st: parking_lot::MutexGuard<'_, WsState>, stable: Option<u64>, dir: u64, name: &str, c: u64, reply: ReplyEntry) {
+        let (attr, attr_ttl, entry_ttl) = self.entry_of(slot, &mut st, stable, name, c);
+        drop(st);
+        if stable.is_some() {
+            self.inval_perws(slot, dir, name);
+        }
+        reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0));
     }
 
     // ---------- tree mutations ----------
@@ -1136,6 +1221,9 @@ impl AivsFs {
     /// Workspace and node selector for an inode (vids resolve to the caller's workspace).
     fn sel(&self, req: &Request, ino: u64) -> Result<(Arc<Ws>, Sel), Errno> {
         if ino & VID_BIT != 0 {
+            if self.0.opts.dir_cache == DirCache::Full {
+                return Err(Errno::EOPNOTSUPP); // pid mode is unavailable (see DirCache::Full)
+            }
             let ws = self.0.caller_ws(req).ok_or(Errno::ENOENT)?;
             return Ok((ws, Sel::Vid(ino & !VID_BIT)));
         }
@@ -1148,6 +1236,35 @@ impl AivsFs {
             Sel::Idx(i) => Ok((i, None)),
             Sel::Vid(v) => Ok((self.0.resolve_vid(st, v)?, Some(v))),
         }
+    }
+
+    /// Listing of a directory by inode (DirCache::Full: no handle). Stable-path directories are
+    /// refused (pid mode is unavailable in that mode).
+    fn list_by_ino(&self, ino: u64) -> Result<Listing, Errno> {
+        let sh = &self.0;
+        let mut entries: Vec<(u64, FileType, String)> =
+            vec![(ino, FileType::Directory, ".".into()), (ino, FileType::Directory, "..".into())];
+        if ino == MOUNT_ROOT {
+            if !sh.opts.stable_name.is_empty() {
+                entries.push((VID_BIT, FileType::Directory, sh.opts.stable_name.clone()));
+            }
+            let t = sh.table.read();
+            for (n, &s) in &t.by_name {
+                entries.push((ino_of(s, ROOT_IDX), FileType::Directory, n.clone()));
+            }
+            return Ok(Arc::new(entries));
+        }
+        let (slot, idx) = split(ino).ok_or(Errno::EOPNOTSUPP)?;
+        let ws = sh.ws(slot).ok_or(Errno::ENOENT)?;
+        let st = ws.st.lock();
+        if st.get(idx).map(|r| r.kind()) != Some(KIND_DIR) {
+            return Err(Errno::ENOTDIR);
+        }
+        for (n, c) in st.children(idx) {
+            let k = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
+            entries.push((ino_of(ws.slot, c), ftype(k), n));
+        }
+        Ok(Arc::new(entries))
     }
 
     fn stable_root_attr(&self, req: &Request) -> FileAttr {
@@ -1190,6 +1307,13 @@ impl Filesystem for AivsFs {
         let _ = config.set_max_readahead(1 << 20);
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         let _ = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS);
+        if self.0.opts.dir_cache != DirCache::Off {
+            // With a cached directory listing, the kernel re-checks the directory's mtime at
+            // each opendir (refreshing its attributes if they were invalidated) and drops the
+            // listing if it changed. This closes the window where a listing being cached races
+            // with an invalidation from the daemon.
+            let _ = config.add_capabilities(InitFlags::FUSE_AUTO_INVAL_DATA);
+        }
         let _ = config.set_max_background(256);
         let _ = config.set_congestion_threshold(192);
         if self.0.opts.writeback && config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE).is_err() {
@@ -1230,7 +1354,16 @@ impl Filesystem for AivsFs {
         let (ws, s) = tryr!(reply, self.sel(req, parent.0));
         let mut st = ws.st.lock();
         let (dir, stable) = tryr!(reply, self.res(&mut st, s));
-        let Some(c) = st.lookup_child(dir, &name) else { return reply.error(Errno::ENOENT) };
+        let Some(c) = st.lookup_child(dir, &name) else {
+            if stable.is_none() && !sh.opts.neg_ttl.is_zero() {
+                // Negative entry (node id 0) cached for neg_ttl. Creation through this inode
+                // replaces it in the kernel; through the stable path, inval_perws drops it.
+                let mut a = sh.mk_attr(0, KIND_FILE, 0, 0, 0, 0);
+                a.ino = INodeNo(0);
+                return reply.entry_with_ttls(&ZERO, &sh.opts.neg_ttl, &a, Generation(0));
+            }
+            return reply.error(Errno::ENOENT);
+        };
         sh.reply_entry(ws.slot, &mut st, stable, &name, c, reply);
     }
 
@@ -1396,7 +1529,7 @@ impl Filesystem for AivsFs {
         st.mark_name(dir, &name);
         ws.dirty.store(true, Ordering::Relaxed);
         sh.enqueue(Job { ws: ws.clone(), idx, generation: 1, path: p, ticket: 0 });
-        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
+        sh.reply_created(ws.slot, st, stable, dir, &name, idx, reply);
     }
 
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, _owner: Owner, reply: ReplyEntry) {
@@ -1427,7 +1560,7 @@ impl Filesystem for AivsFs {
         });
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         ws.dirty.store(true, Ordering::Relaxed);
-        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
+        sh.reply_created(ws.slot, st, stable, dir, &name, idx, reply);
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -1513,7 +1646,7 @@ impl Filesystem for AivsFs {
         tryr!(reply, Shared::dir_insert(&mut st, dir, &name, idx));
         st.mark_name(dir, &name);
         ws.dirty.store(true, Ordering::Relaxed);
-        sh.reply_entry(ws.slot, &mut st, stable, &name, idx, reply);
+        sh.reply_created(ws.slot, st, stable, dir, &name, idx, reply);
     }
 
     fn rename(
@@ -1621,7 +1754,7 @@ impl Filesystem for AivsFs {
             st.mark_name(ndir, &newname);
             ws2.dirty.store(true, Ordering::Relaxed);
             sh.stats.cross_links.fetch_add(1, Ordering::Relaxed);
-            return sh.reply_entry(ws2.slot, &mut st, nstable, &newname, idx, reply);
+            return sh.reply_created(ws2.slot, st, nstable, ndir, &newname, idx, reply);
         }
         let mut st = ws.st.lock();
         let (idx, _) = tryr!(reply, self.res(&mut st, s));
@@ -1638,7 +1771,7 @@ impl Filesystem for AivsFs {
         tryr!(reply, Shared::dir_insert(&mut st, ndir, &newname, idx));
         st.mark_name(ndir, &newname);
         ws.dirty.store(true, Ordering::Relaxed);
-        sh.reply_entry(ws.slot, &mut st, nstable, &newname, idx, reply);
+        sh.reply_created(ws.slot, st, nstable, ndir, &newname, idx, reply);
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
@@ -1770,7 +1903,9 @@ impl Filesystem for AivsFs {
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lo: LockOwner, reply: ReplyEmpty) {
         let _g = OpStat::new(14);
         trace!("flush ino={:#x}", _ino.0);
-        reply.ok();
+        // Nothing to do on close(): the kernel still writes back dirty pages before sending
+        // FLUSH, and ENOSYS makes it stop sending FLUSH at all (one round trip less per close).
+        reply.error(Errno::ENOSYS);
     }
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _ds: bool, reply: ReplyEmpty) {
@@ -1809,9 +1944,14 @@ impl Filesystem for AivsFs {
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let _g = OpStat::new(17);
         let sh = &self.0;
+        if sh.opts.dir_cache == DirCache::Full {
+            // The kernel stops sending OPENDIR and caches every listing (see DirCache::Full).
+            return reply.error(Errno::ENOSYS);
+        }
         let mut entries: Vec<(u64, FileType, String)> =
             vec![(ino.0, FileType::Directory, ".".into()), (ino.0, FileType::Directory, "..".into())];
-        if ino.0 == MOUNT_ROOT {
+        let mut flags = FopenFlags::empty();
+        let h = if ino.0 == MOUNT_ROOT {
             if !sh.opts.stable_name.is_empty() {
                 entries.push((VID_BIT, FileType::Directory, sh.opts.stable_name.clone()));
             }
@@ -1819,6 +1959,7 @@ impl Filesystem for AivsFs {
             for (n, &s) in &t.by_name {
                 entries.push((ino_of(s, ROOT_IDX), FileType::Directory, n.clone()));
             }
+            DirH::Ready(Arc::new(entries))
         } else {
             let (ws, s) = tryr!(reply, self.sel(req, ino.0));
             let mut st = ws.st.lock();
@@ -1826,23 +1967,92 @@ impl Filesystem for AivsFs {
             if st.get(idx).map(|r| r.kind()) != Some(KIND_DIR) {
                 return reply.error(Errno::ENOTDIR);
             }
-            for (n, c) in st.children(idx) {
-                let k = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
-                let ino = match stable {
-                    Some(pv) if k == KIND_DIR => VID_BIT | sh.intern(pv, &n),
-                    _ => ino_of(ws.slot, c),
-                };
-                entries.push((ino, ftype(k), n));
+            match stable {
+                None => {
+                    drop(st);
+                    if sh.opts.dir_cache == DirCache::PerWs {
+                        // Kept across opens; the kernel drops it itself when it changes the
+                        // directory through this inode, and the daemon invalidates it for
+                        // changes made through the stable path (inval_perws) or by itself.
+                        flags = FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE;
+                    }
+                    DirH::Lazy { ws: ws.clone(), idx, ino: ino.0, snap: Mutex::new(None) }
+                }
+                Some(pv) => {
+                    for (n, c) in st.children(idx) {
+                        let k = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
+                        let ino = if k == KIND_DIR { VID_BIT | sh.intern(pv, &n) } else { ino_of(ws.slot, c) };
+                        entries.push((ino, ftype(k), n));
+                    }
+                    DirH::Ready(Arc::new(entries))
+                }
             }
-        }
+        };
         let fh = sh.next_fh.fetch_add(1, Ordering::Relaxed);
-        sh.dir_snaps.lock().insert(fh, Arc::new(entries));
-        reply.opened(FileHandle(fh), FopenFlags::empty());
+        sh.dir_snaps.lock().insert(fh, Arc::new(h));
+        reply.opened(FileHandle(fh), flags);
     }
 
     fn readdir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let _g = OpStat::new(18);
-        let Some(snap) = self.0.dir_snaps.lock().get(&fh.0).cloned() else { return reply.error(Errno::EBADF) };
+        let sh = &self.0;
+        let h = match sh.dir_snaps.lock().get(&fh.0).cloned() {
+            Some(h) => h,
+            // No OPENDIR (DirCache::Full): list by inode; the kernel reads a listing in chunks
+            // (offset > 0), served from the listing taken at offset 0.
+            None if fh.0 == 0 => {
+                let mut memo = sh.dir_memo.lock();
+                let l = match memo.get(&_ino.0) {
+                    Some(l) if offset > 0 => l.clone(),
+                    _ => {
+                        let l = match self.list_by_ino(_ino.0) {
+                            Ok(l) => l,
+                            Err(e) => return reply.error(e),
+                        };
+                        if memo.len() > 4096 {
+                            memo.clear();
+                        }
+                        memo.insert(_ino.0, l.clone());
+                        l
+                    }
+                };
+                drop(memo);
+                let mut full = false;
+                for (i, (ino, kind, name)) in l.iter().enumerate().skip(offset as usize) {
+                    if reply.add(INodeNo(*ino), (i + 1) as u64, *kind, name) {
+                        full = true;
+                        break;
+                    }
+                }
+                if !full {
+                    sh.dir_memo.lock().remove(&_ino.0);
+                }
+                return reply.ok();
+            }
+            None => return reply.error(Errno::EBADF),
+        };
+        let snap = match &*h {
+            DirH::Ready(l) => l.clone(),
+            DirH::Lazy { ws, idx, ino, snap } => {
+                let mut g = snap.lock();
+                match &*g {
+                    Some(l) if offset > 0 => l.clone(),
+                    _ => {
+                        let mut entries: Vec<(u64, FileType, String)> =
+                            vec![(*ino, FileType::Directory, ".".into()), (*ino, FileType::Directory, "..".into())];
+                        let st = ws.st.lock();
+                        for (n, c) in st.children(*idx) {
+                            let k = st.get(c).map(|r| r.kind()).unwrap_or(KIND_FILE);
+                            entries.push((ino_of(ws.slot, c), ftype(k), n));
+                        }
+                        drop(st);
+                        let l = Arc::new(entries);
+                        *g = Some(l.clone());
+                        l
+                    }
+                }
+            }
+        };
         for (i, (ino, kind, name)) in snap.iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(*ino), (i + 1) as u64, *kind, name) {
                 break;
@@ -1904,8 +2114,13 @@ impl Filesystem for AivsFs {
                     tryr!(reply, sh.delete_ws(val.trim()).map_err(errno));
                     // Drop the kernel's cached entry for <mnt>/<ws> (asynchronously: the kernel
                     // holds the mount root's lock until this request is answered).
-                    let _ = sh.inval_tx.send((MOUNT_ROOT, val.trim().to_string(), None));
+                    let _ = sh.inval_tx.send((MOUNT_ROOT, Some(val.trim().to_string()), None));
+                    let _ = sh.inval_tx.send((MOUNT_ROOT, None, None));
                     return reply.ok();
+                }
+                "user.aivs.session" if sh.opts.dir_cache == DirCache::Full => {
+                    // pid mode needs listings that the kernel does not cache (DirCache::Full).
+                    return reply.error(Errno::EOPNOTSUPP);
                 }
                 "user.aivs.session" => {
                     let mut it = val.split_whitespace();
@@ -1924,7 +2139,10 @@ impl Filesystem for AivsFs {
                 let base = tryr!(reply, sh.get_base(&val).map_err(errno));
                 let mut st = ws.st.lock();
                 st.bind(base);
+                let names: Vec<String> = st.children(ROOT_IDX).into_iter().map(|(n, _)| n).collect();
                 drop(st);
+                // The root's entries changed without a kernel operation on it.
+                sh.inval_dir(ws.slot, ROOT_IDX, &names);
                 // Persist right away: the header names the base (used when releasing the workspace).
                 ws.dirty.store(true, Ordering::Relaxed);
                 tryr!(reply, sh.save_ws(&ws).map_err(errno));
@@ -1972,6 +2190,9 @@ impl Filesystem for AivsFs {
         ws.dirty.store(true, Ordering::Relaxed);
         let attr = sh.attr_of(ino_of(ws.slot, idx), &st.get(idx).unwrap());
         drop(st);
+        if stable.is_some() {
+            sh.inval_perws(ws.slot, dir, &name);
+        }
         // Under the stable path a file dentry must be revalidated on every walk (TTL 0).
         let ttl = if stable.is_some() { ZERO } else { sh.opts.ttl };
         let backing = sh.backing_for(ws.slot, idx, &p, &f, &|f| reply.open_backing(f));

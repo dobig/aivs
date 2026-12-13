@@ -67,6 +67,16 @@ pub fn mount(home: &Path, mnt: &Path, opts: fs::Opts) -> Result<()> {
     Ok(())
 }
 
+/// `--dir-cache auto` (the default): `full` if this binary can use the namespace mode (then
+/// workspaces are entered in ns mode and the pid-mode stable path is not needed), else `perws`.
+fn auto_dir_cache() -> fs::DirCache {
+    let d = std::env::temp_dir().join(format!("aivs-dircache-probe-{}", std::process::id()));
+    let (a, b) = (d.join("a"), d.join("b"));
+    let ok = std::fs::create_dir_all(&a).is_ok() && std::fs::create_dir_all(&b).is_ok() && nsrun::probe(&a, &b).is_ok();
+    let _ = std::fs::remove_dir_all(&d);
+    if ok { fs::DirCache::Full } else { fs::DirCache::PerWs }
+}
+
 /// Daemon options from `--flag value` pairs (the `aivs mount` flags).
 pub fn mount_opts(flags: &HashMap<String, String>) -> fs::Opts {
     let num = |k: &str, d: u64| flags.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -79,6 +89,13 @@ pub fn mount_opts(flags: &HashMap<String, String>) -> fs::Opts {
         gc_interval: Duration::from_secs(num("gc-interval", 30)),
         stable_name: flags.get("stable-name").cloned().unwrap_or_else(|| "ws".into()),
         stable_dir_ttl: Duration::from_secs_f64(flags.get("stable-dir-ttl").and_then(|v| v.parse().ok()).unwrap_or(0.0)),
+        dir_cache: match flags.get("dir-cache").map(|s| s.as_str()).unwrap_or("auto") {
+            "0" | "off" => fs::DirCache::Off,
+            "1" | "perws" => fs::DirCache::PerWs,
+            "full" => fs::DirCache::Full,
+            _ => auto_dir_cache(),
+        },
+        neg_ttl: Duration::from_secs_f64(flags.get("neg-ttl").and_then(|v| v.parse().ok()).unwrap_or(60.0)),
     }
 }
 
@@ -237,8 +254,18 @@ pub fn enter_exec(e: Enter) -> Result<()> {
     if mode == "pid" {
         // Register this pid (it stays the same across exec) as a session root, so that
         // descendants that drop the environment are still resolved via their ppid chain.
-        setxattr(&mnt, "user.aivs.session", &format!("{} {wsn}", std::process::id()))
-            .with_context(|| format!("register session for workspace {wsn}"))?;
+        if let Err(err) = setxattr(&mnt, "user.aivs.session", &format!("{} {wsn}", std::process::id())) {
+            if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                bail!(
+                    "pid mode is unavailable: the aivs daemon for {} lets the kernel cache every directory \
+                     listing (--dir-cache full, its default when namespace mode works), which the shared \
+                     pid-mode stable path cannot use. Use ns mode, or restart the daemon with \
+                     `--dir-cache perws` (e.g. `jj config set --repo aivs.daemon-args '[\"--dir-cache\", \"perws\"]'`)",
+                    mnt.display()
+                );
+            }
+            return Err(err).with_context(|| format!("register session for workspace {wsn}"));
+        }
     }
     let mut dir = stable.clone();
     if let Some(sub) = &e.cd {

@@ -197,6 +197,13 @@ enum AivsCmd {
         stable_name: Option<String>,
         #[arg(long)]
         stable_dir_ttl: Option<f64>,
+        /// Kernel caching of directory listings: auto (default: full if ns mode works, else
+        /// perws), full (no pid mode), perws, off
+        #[arg(long)]
+        dir_cache: Option<String>,
+        /// Seconds the kernel caches a failed lookup under a per-workspace path (default 60, 0 = off)
+        #[arg(long)]
+        neg_ttl: Option<f64>,
         #[arg(long)]
         passthrough: bool,
         #[arg(long)]
@@ -934,7 +941,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             };
             ops::import(&loc.home, &bname, &dir, consume, meta, false).map_err(ae)?;
         }
-        AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, passthrough, no_writeback, loc: la } => {
+        AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, dir_cache, neg_ttl, passthrough, no_writeback, loc: la } => {
             let mut la = la;
             if dir.is_some() {
                 la.mnt = dir;
@@ -956,6 +963,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             push("gc-interval", gc_interval.map(|x| x.to_string()));
             push("stable-name", stable_name);
             push("stable-dir-ttl", stable_dir_ttl.map(|x| x.to_string()));
+            push("dir-cache", dir_cache);
+            push("neg-ttl", neg_ttl.map(|x| x.to_string()));
             if passthrough {
                 args.push("--passthrough".into());
             }

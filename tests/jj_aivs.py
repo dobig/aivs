@@ -260,8 +260,22 @@ def t_run_ns():
     first = r.stdout.splitlines()[0]
     check("jj workspace run enters w1 at <mnt>/ws in ns mode", first == f"ns {MNT}/ws", first)
     check("jj st at the stable path is w1's", "from-w2.txt" in r.stdout or "P.txt" in r.stdout, r.stdout)
-    r2 = run("jj", "workspace", "run", "w2", "--mode", "pid", "--", "sh", "-c", 'echo "$AIVS_MODE"; jj log -r @ --no-graph -T description', cwd=REPO)
-    check("pid mode works too", r2.stdout.startswith("pid\n"), r2.stdout + r2.stderr)
+    pidrun = lambda: run("jj", "workspace", "run", "w2", "--mode", "pid", "--", "sh", "-c", 'echo "$AIVS_MODE"; jj log -r @ --no-graph -T description', cwd=REPO, ok=False)
+    mode = re.search(r"dir_cache: (\w+)", open(f"{REPO}/.jj/aivs/daemon.log").read().split("aivs: mounting")[-1])
+    mode = mode.group(1) if mode else "?"
+    if mode == "Full":
+        # The default when ns mode works: the kernel caches every listing, pid mode is refused.
+        r2 = pidrun()
+        check("dir-cache full (ns works): pid mode is refused with a hint", r2.returncode != 0 and "pid mode is unavailable" in r2.stderr and "--dir-cache" in r2.stderr, r2.stdout + r2.stderr)
+        jj("aivs", "umount")
+        time.sleep(0.3)
+        jj("aivs", "mount", "--dir-cache", "perws")
+    r2 = pidrun()
+    check(f"pid mode works too (daemon --dir-cache perws; default was {mode})", r2.stdout.startswith("pid\n"), r2.stdout + r2.stderr)
+    if mode == "Full":
+        jj("aivs", "umount")
+        time.sleep(0.3)
+        jj("aivs", "mount")
     r3 = run("jj", "workspace", "run", "w2", "--", "jj", "workspace", "list", cwd=ws("w1"))
     check("run from inside another workspace", "w2 (current)" in r3.stdout, r3.stdout)
 
