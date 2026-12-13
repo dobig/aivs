@@ -11,7 +11,7 @@
 //! `A::augment_args(app)`; `Augment` implements `clap::Args` by hand to add the extra flags
 //! and subcommands to upstream's `workspace` command tree.
 
-use crate::{base, ctl, ops, wc, ws};
+use crate::{base, ctl, gitwt, ops, wc, ws};
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 use futures::future::try_join_all;
 use jj_cli::cli_util::{BoxedAsyncCliDispatch, CliRunner, CommandHelper, RevisionArg, WorkspaceCommandHelper};
@@ -20,6 +20,7 @@ use jj_cli::description_util::{add_trailers, join_message_paragraphs};
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::Repo as _;
 use jj_lib::rewrite::merge_commit_trees;
@@ -354,8 +355,15 @@ fn aivs_name_of(repo: &jj_lib::repo::ReadonlyRepo, loc: &Loc, name: &WorkspaceNa
     None
 }
 
-/// Release an aivs workspace's space, and its base if it was created for it alone.
-fn release(ui: &Ui, loc: &Loc, aname: &str) -> Result<(), CommandError> {
+/// Release an aivs workspace's space, and its base if it was created for it alone; `git_admin`:
+/// its git worktree admin dir (read before upstream's forget removed the `.git` file).
+fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf>) -> Result<(), CommandError> {
+    if let Some(adm) = git_admin {
+        match gitwt::remove_admin(&adm) {
+            Ok(()) => writeln!(ui.status(), "Removed Git worktree metadata {}", adm.display())?,
+            Err(e) => writeln!(ui.warning_default(), "Git worktree metadata not removed: {e:#}")?,
+        }
+    }
     let base = wc::read_meta(&loc.mnt.join(aname).join(".jj/working_copy"))
         .map(|m| m.base)
         .filter(|b| !b.is_empty())
@@ -434,12 +442,24 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     if am.value_source("sparse_patterns") == Some(clap::parser::ValueSource::CommandLine) {
         return Err(user_error("--sparse-patterns is not supported for aivs workspaces (they inherit the base's)"));
     }
-    if am.try_get_one::<bool>("colocate").ok().flatten() == Some(&true) {
-        return Err(user_error("aivs workspaces cannot be colocated with git"));
-    }
     let started = ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
     let old_wc = helper.workspace_helper(ui).await?;
     let repo = old_wc.repo().clone();
+    // Git worktree, as upstream decides it: --colocate / --no-colocate, else colocated when the
+    // current workspace is and `git.colocate` is true.
+    let flag = |id: &str| am.try_get_one::<bool>(id).ok().flatten() == Some(&true);
+    let colocate = if flag("colocate") {
+        true
+    } else if flag("no_colocate") {
+        false
+    } else {
+        old_wc.working_copy_shared_with_git() && old_wc.settings().get_bool("git.colocate").unwrap_or(false)
+    };
+    let git_backend = if colocate {
+        Some(jj_lib::git::get_git_backend(repo.store()).map_err(|e| user_error(format!("Cannot create a Git worktree: {e}")))?)
+    } else {
+        None
+    };
     if repo.view().get_wc_commit_id(&name).is_some() {
         return Err(user_error(format!("Workspace named '{}' already exists", name.as_symbol())));
     }
@@ -476,7 +496,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let revisions: Vec<RevisionArg> =
         am.try_get_many::<RevisionArg>("revisions").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
     let parent_ids: Vec<CommitId> = if revisions.is_empty() {
-        vec![base_commit_id]
+        vec![base_commit_id.clone()]
     } else {
         old_wc.resolve_some_revsets(ui, &revisions).await?.into_iter().collect()
     };
@@ -487,6 +507,35 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     ops::new_ws(&loc.mnt, &aname, &base_name).map_err(ae)?;
     let t_ws = t_ws.elapsed();
     let wsdir = loc.mnt.join(&aname);
+
+    // Git worktree, part 1: the base's index (generated once per base) and, when the new `@` is
+    // not on the base commit, the worktree itself before jj's transaction, so that upstream's
+    // HEAD/index export moves it to the real parent (copying stat data from the base's index).
+    let t_git = Instant::now();
+    let mut git_index: Option<PathBuf> = None;
+    let mut git_note = String::new();
+    let fast_git = git_backend.is_some() && parent_ids == [base_commit_id.clone()];
+    if let Some(gb) = git_backend {
+        match gitwt::ensure_base_index(&loc.home, &base_name, &gb.git_repo(), &rev, &wsdir) {
+            Ok((p, st)) => {
+                if st.generated {
+                    git_note = format!(
+                        ", git index for base {base_name} generated: {} entries, {} stat'ed, {} bytes",
+                        st.entries, st.stat_ok, st.bytes
+                    );
+                }
+                git_index = Some(p);
+            }
+            Err(e) => writeln!(ui.warning_default(), "Could not prepare the base's git index ({e:#}); git will rebuild it")?,
+        }
+        if !fast_git {
+            gitwt::create(gb.git_repo_path(), &wsdir, &aname, &rev, git_index.as_deref()).map_err(|e| {
+                let _ = ops::rm_ws(&loc.mnt, &aname);
+                ae(e.context("create the git worktree"))
+            })?;
+        }
+    }
+    let t_git = t_git.elapsed();
 
     let t_jj = Instant::now();
     *wc::PENDING.lock().unwrap() = Some(wc::Pending {
@@ -503,6 +552,8 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     )
     .await;
     wc::PENDING.lock().unwrap().take();
+    let git_backend_used = git_backend.is_some();
+    let repo_for_git = repo.clone();
     let (new_workspace, repo) = match init {
         Ok(x) => x,
         Err(e) => {
@@ -514,6 +565,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let mut tx = new_cmd.start_transaction();
     tx.set_workspace_name(old_wc.workspace_name());
     let tree = merge_commit_trees(tx.repo(), &parents).await?;
+    let parent_ids_first = parent_ids[0].clone();
     let mut builder = tx.repo_mut().new_commit(parent_ids, tree).detach();
     let paragraphs: Vec<String> =
         am.try_get_many::<String>("message_paragraphs").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
@@ -525,16 +577,32 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     builder.set_description(&description);
     let new_wc_commit = builder.write(tx.repo_mut()).await?;
     tx.edit(&new_wc_commit)?;
+    if fast_git {
+        // HEAD is written below as the parent; record it so jj doesn't import it as a git change.
+        tx.repo_mut().set_git_head_target(&name, RefTarget::normal(parent_ids_first.clone()));
+    }
     tx.finish(ui, format!("create initial working-copy commit in workspace {}", name.as_symbol())).await?;
     let t_jj = t_jj.elapsed();
+    // Git worktree, part 2 (new `@` on the base commit): HEAD = base commit, index = the base's.
+    if fast_git {
+        let gb = jj_lib::git::get_git_backend(repo_for_git.store()).map_err(|e| user_error(e.to_string()))?;
+        gitwt::create(gb.git_repo_path(), &wsdir, &aname, &parent_ids_first.hex(), git_index.as_deref())
+            .map_err(|e| ae(e.context("create the git worktree")))?;
+    }
+    if git_backend_used {
+        // As upstream: keep the worktree from tracking jj's own files.
+        std::fs::write(wsdir.join(".jj/.gitignore"), "/*\n")?;
+        writeln!(ui.status(), "Created Git worktree for the new workspace.")?;
+    }
     writeln!(
         ui.status(),
-        "Created aivs workspace \"{}\" in {} from base {base_name} in {:.0?} (aivs {:.1?}, jj {:.0?}{}{})",
+        "Created aivs workspace \"{}\" in {} from base {base_name} in {:.0?} (aivs {:.1?}, jj {:.0?}{}{}{})",
         aname,
         wsdir.display(),
         t0.elapsed(),
         t_ws,
         t_jj,
+        if git_backend_used { format!(", git {:.1?}{git_note}", t_git) } else { String::new() },
         if am.get_one::<String>("aivs_from").is_some() { format!(", snapshot {:.0?}", t_base) } else { String::new() },
         if started { ", daemon started" } else { "" },
     )?;
@@ -669,14 +737,16 @@ async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, 
             .iter()
             .filter(|n| wsc.repo().view().get_wc_commit_id(n).is_some())
             .filter_map(|n| aivs_name_of(wsc.repo(), &loc, n))
-            .collect()
+            .collect::<Vec<_>>()
     };
-    old.call(ui, helper).await?;
     if !aivs.is_empty() {
+        // Before upstream's forget, which unlinks the workspaces' git worktrees (`.git` on the mount).
         ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
     }
-    for a in aivs {
-        release(ui, &loc, &a)?;
+    let aivs: Vec<(String, Option<PathBuf>)> = aivs.into_iter().map(|a| { let g = gitwt::admin_of(&loc.mnt.join(&a)); (a, g) }).collect();
+    old.call(ui, helper).await?;
+    for (a, g) in aivs {
+        release(ui, &loc, &a, g)?;
     }
     Ok(())
 }
@@ -720,7 +790,8 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
     let refs: Vec<&WorkspaceName> = targets.iter().map(|(n, _)| AsRef::<WorkspaceName>::as_ref(n)).collect();
     store.forget(&refs)?;
     for (_, a) in &targets {
-        release(ui, &loc, a)?;
+        let g = gitwt::admin_of(&loc.mnt.join(a));
+        release(ui, &loc, a, g)?;
     }
     Ok(())
 }
@@ -807,6 +878,13 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                             "Workspace {} now checks out no files (sparse patterns cleared; `jj sparse reset` restores them)",
                             wsc.workspace_name().as_symbol()
                         )?;
+                        if wsc.working_copy_shared_with_git() {
+                            writeln!(
+                                ui.warning_default(),
+                                "This checkout is colocated with git: `git status` here shows the moved files as deleted \
+                                 (git has no sparse patterns); the aivs workspaces are unaffected"
+                            )?;
+                        }
                     }
                 }
             }

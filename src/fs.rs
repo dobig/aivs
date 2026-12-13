@@ -499,6 +499,8 @@ impl Shared {
             let b = self.get_base(&name)?;
             live.extend(b.all_hashes().copied());
         }
+        // Git indexes generated for bases (worktrees hard-link them; see gitwt.rs).
+        live.extend(crate::gitwt::all_base_index_hashes(&self.home));
         let wss: Vec<Arc<Ws>> = self.table.read().slots.iter().flatten().cloned().collect();
         for ws in wss {
             let st = ws.st.lock();
@@ -738,7 +740,9 @@ impl Shared {
         match r {
             NodeRef::Base(b, i) => {
                 let n = b.node(*i);
-                self.mk_attr(ino, n.kind, n.perm, n.size, n.mtime_s, n.mtime_ns)
+                // lstat's st_size of a symlink is its target's length (git relies on it).
+                let size = if n.kind == KIND_SYMLINK { n.target.as_ref().map_or(0, |t| t.len() as u64) } else { n.size };
+                self.mk_attr(ino, n.kind, n.perm, size, n.mtime_s, n.mtime_ns)
             }
             NodeRef::Own(n) => {
                 if let Content::Upper { path, .. } = &n.content {
@@ -748,7 +752,8 @@ impl Shared {
                         return a;
                     }
                 }
-                let mut a = self.mk_attr(ino, n.kind(), n.perm, n.size, n.mtime_s, n.mtime_ns);
+                let size = if let Content::Symlink(t) = &n.content { t.len() as u64 } else { n.size };
+                let mut a = self.mk_attr(ino, n.kind(), n.perm, size, n.mtime_s, n.mtime_ns);
                 if n.kind() != KIND_DIR {
                     a.nlink = n.nlink;
                 }
@@ -1010,8 +1015,13 @@ impl Shared {
 /// Shared (import) / exclusive (gc) lock on the store, so gc never sweeps objects an offline
 /// `aivs import` has written but not yet published in a base header.
 pub fn import_lock(store: &Store, shared: bool) -> io::Result<Option<File>> {
+    import_lock_at(&store.root, shared)
+}
+
+/// `import_lock` for a store root (without opening the store).
+pub fn import_lock_at(root: &Path, shared: bool) -> io::Result<Option<File>> {
     use std::os::fd::AsRawFd;
-    let f = OpenOptions::new().create(true).truncate(false).write(true).open(store.root.join("import.lock"))?;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("import.lock"))?;
     let op = if shared { libc::LOCK_SH } else { libc::LOCK_EX | libc::LOCK_NB };
     if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
         let e = io::Error::last_os_error();

@@ -305,6 +305,7 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
     }
     std::fs::remove_file(base::base_path(home, name)).with_context(|| format!("no base {name}"))?;
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
+    let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
     Ok(())
 }
 
@@ -320,6 +321,7 @@ pub fn gc(home: &Path, mnt: Option<&Path>, full: bool) -> Result<()> {
             let bh = base::read_header(home, &b)?;
             base::reachable(&store, &store::unhex(&bh.root).unwrap(), &mut live)?;
         }
+        live.extend(crate::gitwt::all_base_index_hashes(home));
         for w in ws::list_ws_headers(home)? {
             base::reachable(&store, &store::unhex(&w.root).unwrap(), &mut live)?;
         }
@@ -517,6 +519,7 @@ pub fn verify(h: &Path, full: bool, paths_for: Option<&str>) -> Result<()> {
         base_live.extend(g.reach(&r).into_keys());
         base_logical += g.logical(&r, &mut memo);
     }
+    base_live.extend(crate::gitwt::all_base_index_hashes(h));
     let wss = ws::list_ws_headers(h)?;
     let mut ws_reach: Vec<(String, Hash, HashMap<Hash, bool>)> = vec![];
     let mut ws_logical = 0u64;

@@ -23,6 +23,7 @@ dependencies = [
  "fastcdc",
  "fuser",
  "futures 0.3.34",
+ "gix",
  "jj-cli",
  "jj-lib",
  "libc",

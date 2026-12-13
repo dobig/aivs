@@ -9,6 +9,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod base;
 mod ctl;
 mod fs;
+mod gitwt;
 mod jjext;
 mod nsrun;
 mod ops;

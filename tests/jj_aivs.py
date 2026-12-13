@@ -23,6 +23,8 @@ ENV = dict(os.environ, PATH=BIN + ":" + os.environ["PATH"], XDG_CONFIG_HOME=os.p
 for k in ("AIVS_HOME", "AIVS_MNT", "AIVS_WORKSPACE", "AIVS_MODE"):
     ENV.pop(k, None)
 REPO = os.path.join(W, "repo")
+# AIVS_TEST_COLOCATE=1: the repo is git-colocated, so every aivs workspace is also a git worktree.
+COLOC = os.environ.get("AIVS_TEST_COLOCATE") == "1"
 RESULTS, FAILS = [], []
 
 
@@ -80,7 +82,7 @@ def setup():
     log("== setup: clone-like repo with a build output, aivs init, 3 workspaces")
     if os.path.exists(REPO):
         shutil.rmtree(REPO)
-    jj("git", "init", "--no-colocate", REPO, cwd=W)
+    jj("git", "init", "--colocate" if COLOC else "--no-colocate", REPO, cwd=W)
     os.makedirs(f"{REPO}/src/sub")
     os.makedirs(f"{REPO}/target/debug")
     write(f"{REPO}/.gitignore", "target/\n")
@@ -100,6 +102,10 @@ def setup():
         check(f"workspace add {n}: aivs workspace created", "Created aivs workspace" in r.stderr, r.stderr)
     log(f"    workspace add wall times: {', '.join(f'{x*1000:.0f} ms' for x in times)} (first one starts the daemon)")
     check("workspace add is fast (< 300 ms after the daemon is up)", max(times[1:]) < 0.3, times)
+    if COLOC:
+        g = [subprocess.run(["git", "status", "--porcelain"], cwd=ws(n), env=ENV, capture_output=True, text=True) for n in ("w1", "w2", "w3")]
+        check("colocated: each workspace is a clean git worktree", all(os.path.isfile(f"{ws(n)}/.git") for n in ("w1", "w2", "w3"))
+              and all(r.returncode == 0 and r.stdout == "" for r in g), [(r.stdout, r.stderr) for r in g])
     lst = out("workspace", "list")
     check("jj workspace list shows the 3 aivs workspaces", all(f"{n}: .jj/aivs/mnt/{n}" in lst for n in ("w1", "w2", "w3")), lst)
     check("w1 has the build output (ignored file) from the base", open(f"{ws('w1')}/target/debug/app").read().startswith("BUILD OUTPUT"))

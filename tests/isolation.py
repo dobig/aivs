@@ -26,6 +26,9 @@ if not os.path.exists(os.path.join(JJBIN, "jj")):
 ENV["PATH"] = JJBIN + ":" + ENV["PATH"]
 FAILS = []
 RESULTS = []
+# AIVS_TEST_COLOCATE=1: the jj repo of case 7 is git-colocated, so its aivs workspaces are git worktrees.
+COLOC = os.environ.get("AIVS_TEST_COLOCATE") == "1"
+COLOC_FLAG = "--colocate" if COLOC else "--no-colocate"
 KINDS = ["perws", "stable"]  # + "ns" when the namespace mode is available (see main)
 
 
@@ -448,7 +451,7 @@ def t7_jj():
     log("== 7. jj: two workspaces change the same file differently")
     repo = os.path.join(W, "jjrepo")
     if not os.path.exists(repo):
-        sh("jj", "git", "init", "--no-colocate", repo)
+        sh("jj", "git", "init", COLOC_FLAG, repo)
         open(os.path.join(repo, "P.txt"), "w").write("line1\nline2\nline3\n")
         sh("jj", "describe", "-m", "base", cwd=repo)
         sh("jj", "new", cwd=repo)
@@ -475,6 +478,16 @@ def t7_jj():
     check("7: j1's jj diff shows only j1's change", "+line2 changed by j1" in d1 and "j2" not in d1 and d1.count("diff --git") == 1)
     check("7: j2's jj diff shows only j2's change", "+line2 changed by j2" in d2 and "j1" not in d2 and d2.count("diff --git") == 1)
     check("7: untouched j3 has no changes", "0 files changed" in d3 or d3.strip() == "", d3)
+    if COLOC:
+        g1 = sh("git", "diff", cwd=f"{M}/j1")
+        g2 = sh("git", "diff", env=dict(ENV, AIVS_WORKSPACE="j2"), cwd=f"{M}/ws")
+        g3 = sh("git", "status", "--porcelain", cwd=f"{M}/j3")
+        check("7/git: j1's git diff shows only j1's change", "+line2 changed by j1" in g1 and "j2" not in g1, g1)
+        check("7/git: j2's git diff (stable path) shows only j2's change", "+line2 changed by j2" in g2 and "j1" not in g2, g2)
+        check("7/git: untouched j3 is clean for git", g3.strip() == "", g3)
+        if "ns" in KINDS:
+            g2n = sh(AIVS_NS, "aivs", "run", "j2", "--mnt", M, "--mode", "ns", "--", "git", "diff")
+            check("7/git/ns: j2's git diff in the namespace mode equals the pid-mode one", g2n == g2, g2n)
     sh("jj", "describe", "-m", "j1 edit", cwd=f"{M}/j1")
     sh("jj", "describe", "-m", "j2 edit", cwd=f"{M}/j2")
     # Combine both changes in j3: a merge commit of the two working-copy commits.

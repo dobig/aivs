@@ -23,6 +23,18 @@ HOME = os.path.join(W, "home")
 M = os.path.join(W, "mnt")
 STORE = os.path.join(HOME, "store")
 ENV = dict(os.environ, AIVS_HOME=HOME)
+# AIVS_TEST_COLOCATE=1: g1/g2 are `jj workspace add` workspaces of a git-colocated jj repo (git
+# worktrees whose index is hard-linked to a store object), and a git loop commits in g2 while gc runs.
+COLOC = os.environ.get("AIVS_TEST_COLOCATE") == "1"
+JJBIN = os.path.join(W, "bin")
+REPO = os.path.join(W, "src")
+if COLOC:
+    os.makedirs(JJBIN, exist_ok=True)
+    if not os.path.exists(os.path.join(JJBIN, "jj")):
+        os.symlink(AIVS_NS, os.path.join(JJBIN, "jj"))
+    ENV.update(PATH=JJBIN + ":" + ENV["PATH"], JJ_USER="gcs", JJ_EMAIL="gcs@localhost", GIT_AUTHOR_NAME="gcs",
+               GIT_AUTHOR_EMAIL="gcs@localhost", GIT_COMMITTER_NAME="gcs", GIT_COMMITTER_EMAIL="gcs@localhost",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
 DELAY_MS = 1500
 FAILS, RESULTS = [], []
 
@@ -110,7 +122,13 @@ def setup():
     src = os.path.join(W, "src")
     os.makedirs(os.path.join(src, "gc"), exist_ok=True)
     open(os.path.join(src, "keep.txt"), "w").write("keep\n")
-    subprocess.run([AIVS, "aivs", "import", "gcb", src], env=ENV, check=True, capture_output=True)
+    if COLOC:
+        for c in (["git", "init", "--colocate", src], ["commit", "-m", "base"],
+                  ["aivs", "init", "--base", "gcb", "--home", HOME, "--mnt", M]):
+            subprocess.run(["jj", *c], env=ENV, cwd=src if c[0] != "git" else W, check=True, capture_output=True)
+        time.sleep(1.1)  # older than the git index generated at the first `workspace add` (racy git)
+    else:
+        subprocess.run([AIVS, "aivs", "import", "gcb", src], env=ENV, check=True, capture_output=True)
     os.makedirs(M, exist_ok=True)
     d = subprocess.Popen([AIVS, "aivs", "mount", M, "--foreground", "--gc-interval", "1"], env=dict(ENV, AIVS_TEST_COMMIT_DELAY_MS=str(DELAY_MS)),
                          stdout=open(os.path.join(W, "daemon.log"), "a"), stderr=subprocess.STDOUT)
@@ -119,7 +137,10 @@ def setup():
             break
         time.sleep(0.05)
     for w in ("g1", "g2"):
-        subprocess.run([AIVS, "aivs", "new", w, "--mnt", M, "--base", "gcb"], env=ENV, check=True, capture_output=True)
+        if COLOC:
+            subprocess.run(["jj", "workspace", "add", w], env=ENV, cwd=REPO, check=True, capture_output=True)
+        else:
+            subprocess.run([AIVS, "aivs", "new", w, "--mnt", M, "--base", "gcb"], env=ENV, check=True, capture_output=True)
     return d
 
 
@@ -212,6 +233,24 @@ def main():
                 check("namespace mode available", False)
         t = threading.Thread(target=gc_loop)
         t.start()
+        git_runs, git_errs = [0], []
+
+        def git_loop():
+            g2 = f"{M}/g2"
+            i = 0
+            while not stop.is_set():
+                i += 1
+                open(f"{g2}/c{i % 50}.txt", "w").write(f"{i}\n" * (i % 7 + 1) * 4000)
+                for c in (["status", "--porcelain"], ["add", "-A"], ["commit", "-qm", f"c{i}"]):
+                    r = subprocess.run(["git", *c], cwd=g2, env=ENV, capture_output=True, text=True)
+                    if r.returncode != 0:
+                        git_errs.append(f"git {c[0]}: {r.stderr.strip()}")
+                git_runs[0] += 1
+                time.sleep(0.05)
+
+        if COLOC:
+            gt = threading.Thread(target=git_loop)
+            gt.start()
         seed = 1000
         for kind in kinds:
             log(f"== access path: {kind}")
@@ -226,6 +265,22 @@ def main():
         stop.set()
         t.join()
         check(f"gc --full loop never failed ({runs[0]} runs)", not errs, str(errs[:3]))
+        if COLOC:
+            gt.join()
+            check(f"git status/add/commit loop in g2 never failed during gc ({git_runs[0]} rounds)", not git_errs and git_runs[0] > 10, str(git_errs[:3]))
+            h = open(os.path.join(HOME, "bases/gcb.git-index")).read().split()[0]
+            obj = os.path.join(STORE, "objects", h[:2], h[2:])
+            check("colocated: gc kept the base's git index object", os.path.exists(obj))
+            adm = open(f"{M}/g1/.git").read().split("gitdir:")[1].strip()
+            same = os.path.exists(obj) and os.stat(os.path.join(adm, "index")).st_ino == os.stat(obj).st_ino
+            check("colocated: g1's index is still the shared (hard-linked) base index", same)
+            r1 = subprocess.run(["git", "diff-files", "--name-only"], cwd=f"{M}/g1", env=ENV, capture_output=True, text=True)
+            r2 = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=f"{M}/g1", env=ENV, capture_output=True, text=True)
+            check("colocated: git in g1 still clean (tracked files, stat data valid)", r1.returncode == 0 and r1.stdout == "" and r2.stdout == "", r1.stdout + r1.stderr + r2.stdout)
+            r = subprocess.run(["git", "fsck", "--no-dangling"], cwd=f"{M}/g2", env=ENV, capture_output=True, text=True)
+            check("colocated: git fsck in g2 OK after the commit loop", r.returncode == 0, r.stdout[-500:] + r.stderr[-500:])
+            n = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=f"{M}/g2", env=ENV, capture_output=True, text=True).stdout.strip()
+            check("colocated: g2's commits are all there", n.isdigit() and int(n) == git_runs[0] + 1, n)
         r = subprocess.run([AIVS, "aivs", "verify", "--mnt", M], env=ENV, capture_output=True, text=True)
         check("aivs verify: invariant OK, no dangling refs", "INVARIANT OK" in r.stdout and "dangling refs:         0" in r.stdout,
               r.stdout[-500:])
