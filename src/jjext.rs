@@ -11,7 +11,7 @@
 //! `A::augment_args(app)`; `Augment` implements `clap::Args` by hand to add the extra flags
 //! and subcommands to upstream's `workspace` command tree.
 
-use crate::{base, ctl, gitwt, ops, wc, ws};
+use crate::{base, ctl, gitwt, oplog, ops, wc, ws};
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 use futures::future::try_join_all;
 use jj_cli::cli_util::{BoxedAsyncCliDispatch, CliRunner, CommandHelper, RevisionArg, WorkspaceCommandHelper};
@@ -94,6 +94,21 @@ fn augment(cmd: Command) -> Command {
                     .long("plain")
                     .action(ArgAction::SetTrue)
                     .help("[aivs] Create a regular (non-aivs) workspace, as upstream jj does"),
+            )
+            .arg(
+                Arg::new("aivs_count")
+                    .long("count")
+                    .value_name("N")
+                    .value_parser(clap::value_parser!(u32).range(1..))
+                    .help("[aivs] Create N workspaces named DESTINATION<K>..DESTINATION<K+N-1> in one operation"),
+            )
+            .arg(
+                Arg::new("aivs_start")
+                    .long("start")
+                    .value_name("K")
+                    .value_parser(clap::value_parser!(u32))
+                    .requires("aivs_count")
+                    .help("[aivs] First number for --count (default 1)"),
             )
             .after_long_help(ADD_HELP)
         })
@@ -253,6 +268,19 @@ enum AivsCmd {
         #[command(flatten)]
         loc: LocArgs,
     },
+    /// Bound the operation log now: keep the newest operations within `aivs.op-log.max-size`
+    /// bytes of views (also done automatically after commands); remaps every workspace
+    OpPrune {
+        /// Bytes of views to keep (e.g. 512M; default: `aivs.op-log.max-size`, else 512M)
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Keep at least this many operations (default: `aivs.op-log.min-ops`, else 200)
+        #[arg(long)]
+        min_ops: Option<usize>,
+        /// Only report what would be kept
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Prove the dedup invariant; report logical vs physical size
     Verify {
         #[command(flatten)]
@@ -388,6 +416,63 @@ fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf>) -> Resul
 // ---------------------------------------------------------------- dispatch
 
 async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
+    let r = dispatch(ui, helper, old).await;
+    if r.is_ok() && enabled(helper) {
+        auto_prune(ui, helper).await;
+    }
+    r
+}
+
+/// Size policy of the operation log (`aivs.op-log.*`, see oplog.rs).
+fn op_log_policy(helper: &CommandHelper) -> oplog::Policy {
+    let s = helper.settings();
+    let mut p = oplog::Policy::default();
+    if let Ok(v) = s.get_int("aivs.op-log.max-size") {
+        p.max_size = v.max(0) as u64;
+    } else if let Some(v) = s.get_string("aivs.op-log.max-size").ok().and_then(|v| oplog::parse_size(&v)) {
+        p.max_size = v;
+    }
+    if let Ok(v) = s.get_int("aivs.op-log.min-ops") {
+        p.min_ops = v.max(1) as usize;
+    }
+    if let Ok(v) = s.get_int("aivs.op-log.gc-grace") {
+        p.grace = std::time::Duration::from_secs(v.max(0) as u64);
+    }
+    p
+}
+
+/// After every successful command in an aivs repo: bound the operation log (cheap when there is
+/// nothing to do: reads the operations created since the previous command).
+async fn auto_prune(ui: &mut Ui, helper: &CommandHelper) {
+    let g = helper.global_args();
+    if g.ignore_working_copy || g.at_operation.is_some() || g.no_integrate_operation {
+        return;
+    }
+    let policy = op_log_policy(helper);
+    if policy.max_size == 0 {
+        return;
+    }
+    let Ok(ws) = helper.load_workspace() else { return };
+    match oplog::maybe_prune(ws.repo_loader(), ws.repo_path(), &policy).await {
+        Ok(Some(st)) => {
+            let _ = writeln!(
+                ui.status(),
+                "Pruned the operation log to its newest {} operations ({} KiB of views; aivs.op-log.max-size) and remapped {} workspaces ({} operations pinned for them) in {} ms",
+                st.kept,
+                st.kept_bytes >> 10,
+                st.workspaces_remapped,
+                st.pinned,
+                st.ms
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = writeln!(ui.warning_default(), "Operation log not pruned: {e:#}");
+        }
+    }
+}
+
+async fn dispatch(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
     if let Some(("workspace", m)) = helper.matches().subcommand() {
         match m.subcommand() {
             Some(("add", am)) => {
@@ -412,11 +497,18 @@ async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_
     old.call(ui, helper).await
 }
 
+/// Upstream's `builtin_log()` (jj-cli 0.48 config/revsets.toml) minus other workspaces' working-copy
+/// commits that are still empty, undescribed leaves (agents that haven't done anything yet).
+pub const BUILTIN_LOG_AIVS: &str = "(present(@) | ancestors(immutable_heads().., 2) | trunk()) ~ ((working_copies() ~ present(@)) & empty() & description(exact:\"\") & visible_heads())";
+
 // ---------------------------------------------------------------- jj workspace add
 
 async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> Result<(), CommandError> {
     if helper.global_args().ignore_working_copy || helper.global_args().no_integrate_operation {
         return Err(user_error("This command must be able to update the working copy."));
+    }
+    if let Some(&count) = am.get_one::<u32>("aivs_count") {
+        return workspace_add_batch(ui, helper, am, count).await;
     }
     let t0 = Instant::now();
     let loc = loc(helper, &LocArgs::default())?;
@@ -614,6 +706,202 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
         if started { ", daemon started" } else { "" },
     )?;
     writeln!(ui.hint_default(), "Enter it with `jj workspace run {aname} -- <cmd>` or `jj workspace shell {aname}`.")?;
+    Ok(())
+}
+
+/// `jj workspace add PREFIX --count N [--start K]`: N aivs workspaces PREFIX<K>.. in one jj
+/// operation (one view, instead of two per workspace), each on a new empty commit on the base.
+async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches, count: u32) -> Result<(), CommandError> {
+    let t0 = Instant::now();
+    let loc = loc(helper, &LocArgs::default())?;
+    let prefix: String = match am.try_get_one::<WorkspaceNameBuf>("name").ok().flatten() {
+        Some(n) => n.as_str().to_string(),
+        None => am.get_one::<String>("destination").cloned().unwrap_or_default(),
+    };
+    if prefix.contains('/') {
+        return Err(user_error("With --count, DESTINATION is a name prefix, not a path"));
+    }
+    let revs_given = am.try_get_many::<RevisionArg>("revisions").ok().flatten().is_some_and(|mut v| v.next().is_some());
+    if revs_given {
+        return Err(user_error("--count creates the workspaces on the base commit; -r is not supported with --count"));
+    }
+    if am.value_source("sparse_patterns") == Some(clap::parser::ValueSource::CommandLine) {
+        return Err(user_error("--sparse-patterns is not supported for aivs workspaces (they inherit the base's)"));
+    }
+    let start = am.get_one::<u32>("aivs_start").copied().unwrap_or(1);
+    let names: Vec<String> = (start..start.saturating_add(count)).map(|i| format!("{prefix}{i}")).collect();
+    if let Some(bad) = names.iter().find(|n| !ops::valid_ws_name(n, &loc.stable_name)) {
+        return Err(user_error(format!("Invalid aivs workspace name {bad:?}")));
+    }
+    let started = ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+    let mut old_wc = helper.workspace_helper(ui).await?;
+    let repo = old_wc.repo().clone();
+    let flag = |id: &str| am.try_get_one::<bool>(id).ok().flatten() == Some(&true);
+    let colocate = if flag("colocate") {
+        true
+    } else if flag("no_colocate") {
+        false
+    } else {
+        old_wc.working_copy_shared_with_git() && old_wc.settings().get_bool("git.colocate").unwrap_or(false)
+    };
+    let git_backend = if colocate {
+        Some(jj_lib::git::get_git_backend(repo.store()).map_err(|e| user_error(format!("Cannot create a Git worktree: {e}")))?)
+    } else {
+        None
+    };
+    for n in &names {
+        let wn: WorkspaceNameBuf = n.as_str().into();
+        if repo.view().get_wc_commit_id(&wn).is_some() {
+            return Err(user_error(format!("Workspace named '{}' already exists", wn.as_symbol())));
+        }
+        if loc.mnt.join(n).exists() {
+            return Err(user_error(format!("{} already exists", loc.mnt.join(n).display())));
+        }
+    }
+    let base_name = if let Some(from) = am.get_one::<String>("aivs_from") {
+        snapshot_jj_ws(ui, helper, &loc, from, None).await?
+    } else {
+        am.get_one::<String>("aivs_base")
+            .cloned()
+            .or_else(|| helper.settings().get_string("aivs.default-base").ok())
+            .unwrap_or_else(|| "main".into())
+    };
+    let bh = base::read_header(&loc.home, &base_name)
+        .map_err(|e| user_error(format!("No aivs base '{base_name}' in {}: {e}", loc.home.display())))?;
+    let rev = bh.jj_rev.clone().ok_or_else(|| user_error(format!("Base '{base_name}' was not imported from a jj workspace")))?;
+    let template = base::tree_state_path(&loc.home, &base_name);
+    if !template.exists() {
+        return Err(user_error(format!("Base '{base_name}' has no jj tree_state ({})", template.display())));
+    }
+    let base_commit_id = CommitId::try_from_hex(&rev).ok_or_else(|| user_error(format!("bad commit id {rev}")))?;
+    let base_commit = repo
+        .store()
+        .get_commit_async(&base_commit_id)
+        .await
+        .map_err(|e| user_error(format!("The commit of base '{base_name}' ({rev}) is not in this repository: {e}")))?;
+
+    // aivs workspaces (O(1) each); undone if anything below fails before the jj operation.
+    let t_ws = Instant::now();
+    let mut created: Vec<String> = vec![];
+    let undo = |created: &[String]| {
+        for n in created {
+            let _ = ops::rm_ws(&loc.mnt, n);
+        }
+    };
+    for n in &names {
+        if let Err(e) = ops::new_ws(&loc.mnt, n, &base_name) {
+            undo(&created);
+            return Err(ae(e));
+        }
+        created.push(n.clone());
+    }
+    let t_ws = t_ws.elapsed();
+    let t_git0 = Instant::now();
+    let mut git_index: Option<PathBuf> = None;
+    if let Some(gb) = &git_backend {
+        match gitwt::ensure_base_index(&loc.home, &base_name, &gb.git_repo(), &rev, &loc.mnt.join(&names[0])) {
+            Ok((p, _)) => git_index = Some(p),
+            Err(e) => writeln!(ui.warning_default(), "Could not prepare the base's git index ({e:#}); git will rebuild it")?,
+        }
+    }
+    let t_git0 = t_git0.elapsed();
+
+    // jj working copies, all at the current operation; checked out after the one transaction.
+    let t_jj = Instant::now();
+    let repo_dir = std::fs::canonicalize(old_wc.repo_path())?;
+    let mut workspaces: Vec<Workspace> = Vec::with_capacity(names.len());
+    let init_one = |n: &str| -> Result<Workspace, CommandError> {
+        let wsdir = loc.mnt.join(n);
+        let jj_dir = wsdir.join(".jj");
+        std::fs::create_dir(&jj_dir)?;
+        std::fs::write(jj_dir.join("repo"), repo_dir.as_os_str().as_encoded_bytes())?;
+        let state = jj_dir.join("working_copy");
+        std::fs::create_dir(&state)?;
+        *wc::PENDING.lock().unwrap() = Some(wc::Pending {
+            template_tree_state: template.clone(),
+            meta: wc::Meta { name: n.to_string(), home: loc.home.clone(), mnt: loc.mnt.clone(), base: base_name.clone() },
+        });
+        let wcopy = jj_lib::working_copy::WorkingCopyFactory::init_working_copy(
+            &wc::AivsWorkingCopyFactory,
+            repo.store().clone(),
+            wsdir.clone(),
+            state.clone(),
+            repo.op_id().clone(),
+            n.into(),
+            repo.settings(),
+        );
+        wc::PENDING.lock().unwrap().take();
+        let wcopy = wcopy.map_err(|e| internal_error_with_message("Failed to initialize the working copy", e))?;
+        std::fs::write(state.join("type"), wcopy.name())?;
+        let w = Workspace::new(&wsdir, repo_dir.clone(), wcopy, repo.loader().clone())
+            .map_err(|e| internal_error_with_message("Failed to load the new workspace", e))?;
+        repo.loader()
+            .workspace_store()
+            .add(w.workspace_name(), w.workspace_root())
+            .map_err(|e| internal_error_with_message("Failed to register the workspace", e))?;
+        Ok(w)
+    };
+    for n in &names {
+        match init_one(n) {
+            Ok(w) => workspaces.push(w),
+            Err(e) => {
+                let ns: Vec<&WorkspaceName> = workspaces.iter().map(|w| w.workspace_name()).collect();
+                let _ = repo.loader().workspace_store().forget(&ns);
+                undo(&created);
+                return Err(e);
+            }
+        }
+    }
+    let paragraphs: Vec<String> =
+        am.try_get_many::<String>("message_paragraphs").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
+    let description = join_message_paragraphs(&paragraphs);
+    let mut tx = old_wc.start_transaction();
+    let tree = base_commit.tree();
+    let mut commits = Vec::with_capacity(names.len());
+    for n in &names {
+        let wn: WorkspaceNameBuf = n.as_str().into();
+        let mut builder = tx.repo_mut().new_commit(vec![base_commit_id.clone()], tree.clone()).detach();
+        if !description.is_empty() {
+            builder.set_description(&description);
+            let d = add_trailers(ui, &tx, &builder).await?;
+            builder.set_description(d);
+        }
+        let c = builder.write(tx.repo_mut()).await?;
+        tx.repo_mut().edit(wn.clone(), &c).await?;
+        if git_backend.is_some() {
+            tx.repo_mut().set_git_head_target(&wn, RefTarget::normal(base_commit_id.clone()));
+        }
+        commits.push(c);
+    }
+    let (first, last) = (names.first().unwrap(), names.last().unwrap());
+    tx.finish(ui, format!("add {} aivs workspaces {first}..{last}", names.len())).await?;
+    let op_id = old_wc.repo().op_id().clone();
+    for (w, c) in workspaces.iter_mut().zip(&commits) {
+        w.check_out(op_id.clone(), None, c)
+            .await
+            .map_err(|e| internal_error_with_message(format!("Failed to check out {}", w.workspace_name().as_symbol()), e))?;
+    }
+    let t_jj = t_jj.elapsed();
+    let t_git = Instant::now();
+    if let Some(gb) = &git_backend {
+        for n in &names {
+            let wsdir = loc.mnt.join(n);
+            gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, git_index.as_deref()).map_err(|e| ae(e.context("create the git worktree")))?;
+            std::fs::write(wsdir.join(".jj/.gitignore"), "/*\n")?;
+        }
+    }
+    let t_git = t_git.elapsed() + t_git0;
+    writeln!(
+        ui.status(),
+        "Created {} aivs workspaces {first}..{last} in {} from base {base_name} in {:.0?} (aivs {:.1?}, jj {:.0?}{}{})",
+        names.len(),
+        loc.mnt.display(),
+        t0.elapsed(),
+        t_ws,
+        t_jj,
+        if git_backend.is_some() { format!(", git {:.1?}", t_git) } else { String::new() },
+        if started { ", daemon started" } else { "" },
+    )?;
     Ok(())
 }
 
@@ -912,6 +1200,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                 Ok(())
             };
             set("aivs.enabled", "true")?;
+            // Default `jj log`: not every agent's untouched working-copy commit (see §10).
+            set("revset-aliases.'builtin_log()'", BUILTIN_LOG_AIVS)?;
             if la.home.is_some() {
                 set("aivs.home", &loc.home.to_string_lossy())?;
             }
@@ -1017,6 +1307,32 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             let loc = loc(helper, &la)?;
             let mnt = ops::is_mounted(&loc.mnt).then_some(loc.mnt.as_path());
             ops::gc(&loc.home, mnt, full).map_err(ae)?;
+        }
+        AivsCmd::OpPrune { max_size, min_ops, dry_run } => {
+            let mut policy = op_log_policy(helper);
+            if let Some(m) = max_size {
+                policy.max_size = oplog::parse_size(&m).ok_or_else(|| user_error(format!("bad size {m:?}")))?;
+            }
+            if let Some(n) = min_ops {
+                policy.min_ops = n.max(1);
+            }
+            if policy.max_size == 0 {
+                return Err(user_error("max-size is 0 (pruning disabled)"));
+            }
+            let ws = helper.load_workspace()?;
+            let st = oplog::prune(ws.repo_loader(), ws.repo_path(), &policy, dry_run).await.map_err(ae)?;
+            writeln!(
+                ui.status(),
+                "{} the newest {} of {}+ operations ({} KiB of views), {} pinned; remapped {} workspaces, {} index links, {} ms",
+                if dry_run { "Would keep" } else { "Kept" },
+                st.kept,
+                st.ops_walked,
+                st.kept_bytes >> 10,
+                st.pinned,
+                st.workspaces_remapped,
+                st.index_links,
+                st.ms
+            )?;
         }
         AivsCmd::Verify { loc: la } => {
             let loc = loc(helper, &la)?;

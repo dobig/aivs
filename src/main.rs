@@ -12,6 +12,7 @@ mod fs;
 mod gitwt;
 mod jjext;
 mod nsrun;
+mod oplog;
 mod ops;
 mod reflink;
 mod store;
