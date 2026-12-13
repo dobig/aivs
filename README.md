@@ -37,8 +37,14 @@ workspace is also a real **git worktree**: `git status/diff/commit/switch/stash`
 index is generated once per base and hard-linked into each worktree (docs/jj-dist.md §9).
 `--no-colocate` skips the worktree.
 
+Many agents: `jj workspace add agent --count 100` creates agent1..agent100 in one jj operation. The operation log
+is bounded automatically (`aivs.op-log.max-size`, default 512M of views; `jj aivs op-prune`), every workspace
+keeps working across a prune, and the default `jj log` hides agents' untouched working-copy commits (§10).
+gc runs concurrently with writes (it never waits for them and never blocks the mount), and directory listings
+are cached by the kernel (`git status` in a big repo at native speed; `--dir-cache perws` if you need pid mode).
+
 `jj workspace add --plain <path>` makes a regular jj workspace; repos without `aivs.enabled` are untouched.
 
-Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, limitations);
+Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, hardening: gc, readdir cache, many workspaces, limitations);
 history: [phase 0](docs/phase0-findings.md), [phase 1](docs/phase1-results.md),
 [phase 1-ns](docs/phase1-ns-results.md).

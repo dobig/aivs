@@ -142,22 +142,27 @@ impl<'a> Walker<'a> {
 
 const STAMP: &str = "aivs_op_log";
 
-fn read_stamp(repo_path: &Path) -> Option<(OperationId, u64)> {
+fn read_stamp(repo_path: &Path) -> Option<(OperationId, u64, u64)> {
     let s = std::fs::read_to_string(repo_path.join(STAMP)).ok()?;
-    let (h, b) = s.trim().split_once(' ')?;
-    Some((OperationId::try_from_hex(h)?, b.parse().ok()?))
+    let mut it = s.split_whitespace();
+    let h = OperationId::try_from_hex(it.next()?)?;
+    let b = it.next()?.parse().ok()?;
+    Some((h, b, it.next().and_then(|n| n.parse().ok()).unwrap_or(0)))
 }
 
-fn write_stamp(repo_path: &Path, head: &OperationId, bytes: u64) {
+/// `head`, view bytes up to it, operations since the last prune.
+fn write_stamp(repo_path: &Path, head: &OperationId, bytes: u64, ops: u64) {
     let p = repo_path.join(STAMP);
     let tmp = repo_path.join(format!("{STAMP}.{}", std::process::id()));
-    if std::fs::write(&tmp, format!("{} {bytes}\n", head.hex())).is_ok() {
+    if std::fs::write(&tmp, format!("{} {bytes} {ops}\n", head.hex())).is_ok() {
         let _ = std::fs::rename(&tmp, &p);
     }
 }
 
 /// After a command: account for the operations created since the last check and prune if the
-/// views kept exceed 1.5 × max-size. Returns the prune stats if it pruned.
+/// views exceed 1.5 × max-size and at least min-ops/2 operations were added since the last prune
+/// (min-ops can keep more than max-size: without the second condition every command would prune).
+/// Returns the prune stats if it pruned.
 pub async fn maybe_prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy) -> Result<Option<Stats>> {
     if policy.max_size == 0 {
         return Ok(None);
@@ -165,25 +170,32 @@ pub async fn maybe_prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy)
     let heads = loader.op_heads_store().get_op_heads().await?;
     let [head] = &heads[..] else { return Ok(None) };
     let stamp = read_stamp(repo_path);
-    if stamp.as_ref().map(|s| &s.0) == Some(head) {
-        if stamp.as_ref().unwrap().1 <= policy.max_size + policy.max_size / 2 {
+    let due = |bytes: u64, ops: u64| bytes > policy.max_size + policy.max_size / 2 && ops >= (policy.min_ops as u64 / 2).max(1);
+    if let Some((h, b, o)) = &stamp
+        && h == head
+    {
+        if !due(*b, *o) {
             return Ok(None);
         }
     } else {
         let store = loader.op_store().as_ref();
         let mut w = Walker::new(store, repo_path, head).await?;
         let stop = stamp.as_ref().map(|s| s.0.clone());
-        let (mut bytes, mut found) = (0u64, false);
+        let (mut bytes, mut ops, mut found) = (0u64, 0u64, false);
         while let Some(n) = w.next(|id| Some(id) != stop.as_ref()).await? {
             if Some(&n.id) == stop.as_ref() {
                 found = true;
                 continue;
             }
             bytes += n.bytes;
+            ops += 1;
         }
-        let total = if found { stamp.unwrap().1 + bytes } else { bytes };
-        write_stamp(repo_path, head, total);
-        if total <= policy.max_size + policy.max_size / 2 {
+        let (total, ops) = match (&stamp, found) {
+            (Some((_, b, o)), true) => (b + bytes, o + ops),
+            _ => (bytes, ops),
+        };
+        write_stamp(repo_path, head, total, ops);
+        if !due(total, ops) {
             return Ok(None);
         }
     }
@@ -224,7 +236,12 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
     st.kept = keep.len();
     if !cut || keep.is_empty() {
         st.new_head = Some(head.clone());
-        write_stamp(repo_path, head, st.kept_bytes);
+        if !dry_run {
+            // Nothing to cut; still delete what earlier prunes left for the grace period.
+            let keep_newer = SystemTime::now().checked_sub(policy.grace).unwrap_or(SystemTime::UNIX_EPOCH);
+            store.gc(std::slice::from_ref(head), keep_newer).await?;
+            write_stamp(repo_path, head, st.kept_bytes, 0);
+        }
         st.ms = t0.elapsed().as_millis();
         return Ok(st);
     }
@@ -240,6 +257,7 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
         .unwrap_or(keep.len() - 1);
     let head_ms = end_ms(&keep[idx[head]].op);
 
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 2. Workspaces who"); }
     // 2. Workspaces whose working copy was last updated at a cut-off operation X. Standing in for
     //    X, an operation must show the same working-copy commit for that workspace (jj's
     //    staleness check and `update-stale` read it from there): the oldest kept operation if
@@ -247,8 +265,17 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
     let head_view = store.read_view(&keep[idx[head]].op.view_id).await?;
     let bottom_view = store.read_view(&keep[bottom].op.view_id).await?;
     let mut wss: Vec<(WorkspaceNameBuf, PathBuf)> = vec![];
+    // The workspace store, read once (its API reads the whole file per lookup: O(N²) here).
+    let paths = read_workspace_paths(repo_path);
     for name in head_view.wc_commit_ids.keys() {
-        let Ok(Some(path)) = loader.workspace_store().get_workspace_path(name) else { continue };
+        let path = match paths.as_ref().map(|m| m.get(name.as_str())) {
+            Some(Some(p)) => p.clone(),
+            Some(None) => continue,
+            None => {
+                let Ok(Some(p)) = loader.workspace_store().get_workspace_path(name) else { continue };
+                p
+            }
+        };
         let wc = path.join(".jj").join("working_copy");
         if wc.join("checkout").is_file() {
             wss.push((name.clone(), wc));
@@ -303,6 +330,7 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
     drop(wc_of);
     drop(op_cache);
 
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 3. Rewrite: the p"); }
     // 3. Rewrite: the pinned operations as a chain on the root operation (oldest first), then the
     //    kept ones on top of it, parents first (Kahn's order).
     let mut map: HashMap<OperationId, OperationId> = HashMap::new();
@@ -352,6 +380,7 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
     }
     let new_head = map[head].clone();
     let new_bottom = map[&keep[bottom].id].clone();
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 4. Index:"); }
     // 4. Index: the rewritten operations index exactly the same commits.
     let links = repo_path.join("index").join("op_links");
     if links.is_dir() {
@@ -368,27 +397,121 @@ pub async fn prune(loader: &RepoLoader, repo_path: &Path, policy: &Policy, dry_r
         map.insert(x, new_bottom.clone());
     }
 
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 5. The new head."); }
     // 5. The new head.
     ohs.update_op_heads(std::slice::from_ref(head), &new_head).await?;
 
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 6. Every workspac"); }
     // 6. Every workspace's working copy: its operation id, remapped (under its lock; one that
     //    moved meanwhile to an operation we don't know is left alone).
-    for (name, wc) in &wss {
-        match remap_checkout(wc, &map) {
-            Ok(true) => st.workspaces_remapped += 1,
-            Ok(false) => {}
-            Err(e) => eprintln!("Warning: workspace {}: operation id not remapped: {e:#}", name.as_symbol()),
-        }
+    {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let remapped = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..8.min(wss.len().max(1)) {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, wc)) = wss.get(i) else { break };
+                        match remap_checkout(wc, &map) {
+                            Ok(true) => {
+                                remapped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(false) => {}
+                            Err(e) => eprintln!("Warning: workspace {}: operation id not remapped: {e:#}", name.as_symbol()),
+                        }
+                    }
+                });
+            }
+        });
+        st.workspaces_remapped = remapped.into_inner();
     }
 
+
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} before {}", t0.elapsed(), "// 7. Delete what is"); }
     // 7. Delete what is unreachable now (older than the grace period).
     let keep_newer = SystemTime::now().checked_sub(policy.grace).unwrap_or(SystemTime::UNIX_EPOCH);
     store.gc(std::slice::from_ref(&new_head), keep_newer).await?;
-    write_stamp(repo_path, &new_head, st.kept_bytes);
+    if std::env::var_os("AIVS_OPLOG_DEBUG").is_some() { eprintln!("oplog: {:?} after gc", t0.elapsed()); }
+    write_stamp(repo_path, &new_head, st.kept_bytes, 0);
     st.new_head = Some(new_head);
     st.pruned = true;
     st.ms = t0.elapsed().as_millis();
     Ok(st)
+}
+
+/// `.jj/repo/workspace_store/index` of jj's simple workspace store (protobuf `Workspaces {
+/// repeated Workspace { string name = 1; bytes path = 2 } }`, paths relative to the repo dir):
+/// name -> path. None if it isn't that store or can't be parsed (then the store API is used).
+fn read_workspace_paths(repo_path: &Path) -> Option<HashMap<String, PathBuf>> {
+    let dir = repo_path.join("workspace_store");
+    if std::fs::read_to_string(dir.join("type")).ok()?.trim() != "simple_workspace_store" {
+        return None;
+    }
+    let buf = std::fs::read(dir.join("index")).ok()?;
+    let mut out = HashMap::new();
+    for (f, w) in parse_proto(&buf)? {
+        if f != 1 {
+            return None;
+        }
+        let fields = parse_proto(w)?;
+        let name = std::str::from_utf8(fields.iter().find(|x| x.0 == 1)?.1).ok()?;
+        let rel = std::str::from_utf8(fields.iter().find(|x| x.0 == 2)?.1).ok()?;
+        // Resolve `..` lexically, as jj does.
+        let mut p = PathBuf::new();
+        for c in repo_path.join(rel).components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    p.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => p.push(c),
+            }
+        }
+        out.insert(name.to_string(), p);
+    }
+    Some(out)
+}
+
+/// Register many workspaces in jj's simple workspace store with one locked read-modify-write
+/// (`WorkspaceStore::add` rewrites the whole file per workspace). Same format and locking as
+/// upstream; returns false if the store isn't the simple one (then use `add`).
+pub fn add_workspaces(repo_path: &Path, entries: &[(String, PathBuf)]) -> Result<bool> {
+    let dir = repo_path.join("workspace_store");
+    if std::fs::read_to_string(dir.join("type")).map(|t| t.trim() != "simple_workspace_store").unwrap_or(true) {
+        return Ok(false);
+    }
+    let index = dir.join("index");
+    let _lock = FileLock::lock(index.with_extension("lock")).map_err(|e| anyhow!("{e}"))?;
+    let buf = std::fs::read(&index)?;
+    let old = parse_proto(&buf).ok_or_else(|| anyhow!("cannot parse {}", index.display()))?;
+    let names: HashSet<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+    let mut out = Vec::with_capacity(buf.len() + entries.len() * 64);
+    let field = |out: &mut Vec<u8>, n: u64, b: &[u8]| {
+        put_varint(out, n << 3 | 2);
+        put_varint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    };
+    for (f, w) in old {
+        let name = parse_proto(w).and_then(|fs| fs.iter().find(|x| x.0 == 1).map(|x| x.1.to_vec()));
+        if f == 1 && name.as_deref().is_some_and(|n| names.contains(std::str::from_utf8(n).unwrap_or(""))) {
+            continue; // replaced, as `add` does
+        }
+        field(&mut out, f, w);
+    }
+    let repo_abs = std::fs::canonicalize(repo_path)?;
+    for (name, path) in entries {
+        let rel = jj_lib::file_util::relative_path(&repo_abs, path);
+        let rel = if rel.is_relative() { jj_lib::file_util::slash_path(&rel).into_owned() } else { rel };
+        let mut w = vec![];
+        field(&mut w, 1, name.as_bytes());
+        field(&mut w, 2, rel.as_os_str().as_encoded_bytes());
+        field(&mut out, 1, &w);
+    }
+    let tmp = dir.join(format!("index.aivs-{}", std::process::id()));
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &index)?;
+    Ok(true)
 }
 
 fn read_checkout_op(wc: &Path) -> Result<Option<OperationId>> {
@@ -432,7 +555,7 @@ fn get_varint(b: &[u8], i: &mut usize) -> Option<u64> {
     None
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -441,7 +564,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 }
 
 /// Length-delimited fields only (all the checkout message has).
-fn parse_proto(b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+pub fn parse_proto(b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut i = 0;
     let mut out = vec![];
     while i < b.len() {

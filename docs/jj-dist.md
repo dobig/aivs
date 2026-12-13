@@ -277,8 +277,9 @@ The `wsN-jjst` step right after `workspace add` is a full scan by design (no tok
 
 ## 8. Limitations / out of scope
 
-* **Out of scope (unchanged):** jj's view grows with the number of workspaces (each op stores every
-  workspace's `@`; many workspaces make every op O(N) and history O(N²)). Git colocation: see §9.
+* jj's view lists every workspace's `@`, so every operation costs O(N) with N workspaces (format of
+  upstream jj, unchanged). Creation in batches, a bounded operation log and a quieter default `jj log`
+  are in §10. Git colocation: see §9.
 * `jj undo` of a `workspace forget` restores the jj workspace entry but not the deleted aivs files
   (the workspace is gone from the mount; re-create it).
 * `jj workspace rename` renames the jj workspace only; the directory stays `<mnt>/<old-name>` (and
@@ -452,7 +453,7 @@ deduplicated by content, marked in the dirty set (jj sees it).
 * Commands that check out many files (`git checkout` of a distant commit, `git stash` of big changes,
   `git reset --hard`) write each file through FUSE (hashing in the daemon). The contents dedup (measured above);
   the time is that of writing the files, not O(1) like `jj workspace add`.
-* git status in big repos pays FUSE readdir for the untracked-file walk (above).
+* ~~git status in big repos pays FUSE readdir for the untracked-file walk~~: fixed in §10 (kernel readdir cache).
 * `git worktree remove` on an aivs workspace is refused (locked); with `--force --force` it would delete the files
   through the mount but not the jj workspace. Use `jj workspace forget`.
 * The `.git/worktrees/<ws>` name is the aivs workspace name (or `<name>1`, `<name>2`, … if taken, as git does);
@@ -460,8 +461,210 @@ deduplicated by content, marked in the dirty set (jj sees it).
 * `st_dev` of the mount changes on every remount: a git built with `USE_STDEV` would re-hash once after a remount.
 * The first `jj workspace add` from a base whose files were modified less than 1 s earlier waits (< 1 s, racy git).
 * `jj aivs init --move` in a colocated checkout: `git status` there shows the moved files as deleted.
-* Pre-existing, not colocation-specific, found while writing the colocated gc-safety test: gc (and `flush`)
-  first waits until the daemon's pending-commit count reaches 0. Under writes that never pause (here: a git loop
-  with the 1.5 s test commit delay), that wait never ends, and a gc started by `setxattr` on the mount root
-  holds the root inode's lock meanwhile, so `ls <mnt>` blocks too. Real workloads pause; the test now writes
-  every 2 s.
+* ~~gc waits until no commit is pending (starves under nonstop writes) and blocks `ls <mnt>`~~: fixed in §10;
+  the colocated gc-safety git loop is back to its original speed.
+
+## 10. Hardening (branch `hardening`): gc under load, readdir cache, many workspaces
+
+Three commits on top of `colocate`: `867fa56` (gc), `f92d62b` (directory-listing cache), `48bac9a` +
+follow-up (many workspaces). Install unchanged (§2). New suites: `tests/gc-stress.sh`, `tests/dircache.sh`,
+`tests/oplog.sh`; benchmarks in `bench/hardening/`.
+
+### 10.1 gc never starves and never blocks the mount
+
+Before: gc (and `flush`) first waited until the daemon had no pending commit; under writes that never pause
+the wait never ended, and a gc started through the mount root's xattr held the root inode meanwhile (`ls <mnt>`
+hung). Now gc is **epoch-based mark & sweep**:
+
+* `begin_gc_epoch` (under the gc write lock, microseconds): from then on every object that is written,
+  adopted, hard-linked into a workspace, or only *referenced* again (the store's `touch` runs before its
+  existence check, so a dedup hit counts too) is recorded in the epoch's `gc_new` set;
+* mark: the bases' trees, the git index objects, each workspace's own blobs (copied under that workspace's
+  lock, then walked without locks), open handles and pinned files;
+* sweep: only objects unreachable at the epoch **and** not touched during it (checked per object under the
+  `gc_new` mutex, so a concurrent write either is seen or happens after the delete and re-creates the object).
+  Pack compaction copies the live records into its own new pack (no writer lock), and moves an index entry only
+  if it still points where it did;
+* `flush` waits only for commits queued **before** it was called (tickets), not for the queue to be empty;
+* `jj aivs gc` uses the daemon's control socket (`gc` / `flush` requests); the root xattr only starts a
+  background gc and returns at once, so no FUSE request on the root waits for a gc.
+
+Also fixed (pre-existing): the daemon died with SIGBUS when a file it was hashing with mmap was truncated
+concurrently; large files are now hashed with `read()`.
+
+| | before (`colocate`) | after |
+|---|---|---|
+| gc under nonstop writes (`tests/gc-stress.sh`, 4 workspaces, writes/renames/unlinks with open handles) | never completes (killed after 120 s; 179,833 pending commits) | 30 s: **58,274 gcs**, median 0 ms, p95 1 ms, **max 4 ms**; 27,310 file ops/s; 429,177 objects freed, 96,921 kept by the epoch; **verify OK**, remount + verify OK, model comparison: 0 lost or corrupt files |
+| `ls <mnt>` / `stat` during gc | blocks for the whole gc | median 0.13 / 0.01 ms, **max 1.49 / 0.14 ms** |
+| real store, t3code (2.9 GB, 3 workspaces × 2 writers copying real source files, 25,500 ops/s) | — | 30 full gcs: **median 79 ms, max 463 ms**; `ls <mnt>` median 0.10, max 16 ms; verify OK |
+| real store, Rust (1.2 GB, same load, 24,200 ops/s) | — | 30 full gcs: **median 12 ms, max 113 ms**; `ls <mnt>` median 0.09 ms; verify OK |
+| `tests/gc-safety.sh` | 129/129; colocated 135/135 **with the git loop slowed to one write per 2 s** | **129/129** (7,201 concurrent gcs); colocated **135/135 with the original fast git loop** (7,098 gcs, 2,586 git status/add/commit rounds) |
+
+(`bench/hardening/gc-load.py <home> <mnt> <ws>...`.)
+
+### 10.2 Directory listings cached by the kernel
+
+`--dir-cache` (daemon option, `jj aivs mount --dir-cache …`, or `aivs.daemon-args`):
+
+* **`full`** (default when user namespaces work, i.e. ns mode is available): `opendir` answers `ENOSYS`, so the
+  kernel caches every directory listing and sends no OPENDIR/RELEASEDIR at all. Every create, unlink, rename,
+  mkdir, rmdir, symlink and link invalidates the directory's cached listing and attributes (`notify_inval_inode`)
+  and the name (`notify_inval_entry`) before the reply. The ns-mode stable path is a bind mount of
+  `<mnt>/<ws>` (same inodes), so it is covered. pid mode's `<mnt>/ws` (one set of "vid" inodes whose contents
+  depend on the calling process) can't be cached this way: in this mode it is refused with a hint.
+* **`perws`** (default when ns mode is unavailable): `FOPEN_CACHE_DIR|FOPEN_KEEP_CACHE` on per-workspace
+  directories only, pid-mode directories uncached; pid mode works.
+* `off`: as before.
+
+Also: failed lookups under a workspace are cached by the kernel (negative entries, `--neg-ttl`, default 60 s;
+invalidated by the same notifications), and `FLUSH` answers `ENOSYS` (the kernel stops sending it on every
+`close`). Measured and dropped: longer attr/entry TTLs (3600 s: no change).
+
+t3code, ns mode, ws1 vs a native `jj workspace add --plain` checkout of the same commit (median of 11; vp build
+median of 3; `bench/hardening/fsbench.sh`):
+
+| ms | before: aivs ws | **after: aivs ws** | native |
+|---|---|---|---|
+| `git status` | 81.4 | **31.2** | 32.4–33.6 |
+| `git status -uno` | 14.8 | **14.5** | 14.2–14.4 |
+| `jj st` | 14.5 | **14.2** | 17.0–17.3 |
+| `vp build` | 6,519 (+11.7 %) | **6,358 (+8.3 %)** | 5,838–5,871 |
+
+One `git status` used to cost 4,090 OPENDIR + 8,180 READDIR + 4,090 RELEASEDIR + 4,246 GETATTR requests; now
+149 GETATTR + 148 OPEN. Lookups in a no-op `vp build`: 61,700 → 4,800 (negative entries). Steps tried one at a
+time: per-workspace dir cache alone 81 → 47.5 ms; + no FLUSH 48.1 (build −1 %); + negative entries 45.5
+(build −1.6 %); full cache 31.2 ms. In the 3-workspace benchmark (below) `git status` in an aivs workspace is
+31–36 ms (before: 79–125 ms; native 23–27 ms).
+
+Tests: `tests/dircache.sh` (**167 checks**; in each mode, after every mutation, from long-lived processes with
+warm caches, through `<mnt>/<ws>`, pid-mode `<mnt>/ws` and the ns bind: listings and lookups equal the model;
+same names with different types in two workspaces; negative entry then create through another path; a
+600-entry directory listed in chunks; the mount root after workspace add/remove; mutation test: with the
+invalidation removed the stable-path cases fail). `tests/jj-aivs.sh` checks that pid mode is refused under
+`full` and works after `jj aivs mount --dir-cache perws`.
+
+### 10.3 Many workspaces
+
+jj stores one view per operation, listing every workspace's working-copy commit (protobuf in
+`.jj/repo/op_store/views`, content-addressed). **The format must stay upstream's** (upstream jj must open the
+repo), so a more compact view store is not an option: a view can't reference another, and every operation
+must have its own. What aivs changes is how many operations and views there are, how long they are kept, and
+what `jj log` shows:
+
+* **Batch registration:** `jj workspace add PREFIX --count N [--start K]` creates `PREFIX<K>`..`PREFIX<K+N-1>` in
+  **one** operation (single adds cost two operations each: upstream's "add workspace" + aivs' "create initial
+  working-copy commit"). Name clashes and `-r` are refused before anything is created; the workspace store is
+  written once (upstream's `WorkspaceStore::add` rewrites the whole file per workspace).
+* **Bounded operation log** (`src/oplog.rs`), automatic after every successful command in an aivs repo, or
+  `jj aivs op-prune [--max-size] [--min-ops] [--dry-run]`: keep the newest operations whose views total
+  `aivs.op-log.max-size` (default 512M), at least `aivs.op-log.min-ops` (default 200); prune once the log
+  exceeds 1.5 × max-size and min-ops/2 operations were added since the last prune. Pruning is upstream's
+  `jj op abandon ..X` (rewrite the kept operations onto the root operation) + `jj util gc`'s
+  `OpStore::gc` (unreachable operations/views older than `aivs.op-log.gc-grace`, default 600 s), plus what
+  upstream leaves out:
+  * **every** workspace's working-copy operation id is remapped under its working-copy lock (upstream remaps
+    only the current workspace; the others fail with "operation not found");
+  * a workspace whose operation was cut off is mapped to the oldest kept operation if that operation shows the
+    same working-copy commit for it (an idle workspace: jj's staleness check is then exactly what it would have
+    been), else that operation is kept ("pinned") below the kept range; so a workspace whose `@` was rewritten
+    elsewhere is reported stale and `jj workspace update-stale` fixes it, as upstream;
+  * the index segments are linked to the rewritten ids (no reindexing).
+  The check after a command only reads the operations created since the previous check (`.jj/repo/aivs_op_log`).
+  `jj undo` works within the kept operations; `aivs.op-log.max-size = 0` disables pruning.
+* **Default `jj log`:** `jj aivs init` sets the repo's `revset-aliases.'builtin_log()'` to upstream's
+  definition minus other workspaces' working-copy commits that are empty, undescribed leaves (agents that haven't
+  done anything yet). They show again as soon as they have changes or a description; `jj log -r 'working_copies()'`
+  lists all. A user `revsets.log` still overrides it.
+
+Measured with `bench/hardening/scale.sh` (Rust repo, colocated, workspaces created for real, no builds; each
+checkpoint adds 3 more single `workspace add`s); before = `colocate` + items 1–2 with single adds:
+
+| N | | `.jj/repo` | views (files) | newest view | create N | `jj st` | `jj new` | `workspace add` | default `jj log` |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 | before | 75 KB | 37 KB (33) | 1.5 KB | 1.5 s | 9 ms | 36 ms | 74 ms | 11 ms, 37 lines |
+| | **after** | **38 KB** | 17 KB (14) | 1.5 KB | **0.6 s** | 10 | 36 | 74 | 12 ms, **11 lines** |
+| 100 | before | 1.4 MB | 1.1 MB (222) | 9.5 KB | 6.7 s | 15 | 46 | 79 | 18 ms, 229 lines |
+| | **after** | **194 KB** | 113 KB (24) | 9.5 KB | **0.6 s** | 17 | 48 | 82 | 19 ms, **17 lines** |
+| 1,000 | before | 94 MB | 91 MB (2,031) | 89 KB | 89 s | 46 | 112 | 112 | 93 ms, 2,041 lines |
+| | **after** | **1.6 MB** | 1.0 MB (34) | 89 KB | **5.2 s** | 58 | 120 | 127 | **66 ms, 23 lines** |
+| 10,000 | before | **9.0 GB** | 9.0 GB (20,040) | 899 KB | 2,939 s | 403 | 827 | 523 | **4,265 ms, 20,053 lines** |
+| | **after** | **16 MB** | 10 MB (44) | 899 KB | **54 s** | 532 | 954 | 691 | **593 ms, 29 lines** |
+
+* Repo size and creation time: O(N²) → O(N) (9.0 GB → 16 MB at 10,000; 49 min → 54 s).
+* **Per-operation latency stays O(N)** (each command reads the 899 KB view, each operation writes one): that
+  is upstream's format. The difference between the two 10,000 rows is the repo, not the code: on the *same*
+  repo the `colocate`+items 1–2 binary and the final one give `jj st` 529 vs 530 ms; with pruning disabled,
+  526 ms. The auto-prune check costs nothing measurable.
+* Churn at 10,000 workspaces (300 `jj describe` in w1, max-size 64M): one prune (kept 200 operations, remapped
+  10,013 workspaces in 2.3 s, then ~1 s with the fixes below), op latency median 952 ms, p99 993 ms (max 3.3 s =
+  the prune); once the grace period passed, op_store 280 MB → 180 MB (200 views). Without pruning it grows by
+  0.9 MB per operation forever.
+* Prune cost at 10,000 workspaces: 4.7 s → **0.93 s** after reading the workspace store once (its API re-reads
+  the whole file per lookup) and remapping in parallel.
+
+Tests: `tests/oplog.sh` (**34 checks**: batch add incl. git worktrees and `--no-colocate`, refusals with
+nothing created; the log alias; automatic pruning with every workspace working without `update-stale`, `@`
+described from another workspace, `@` rewritten from another workspace → stale exactly as upstream, then
+`update-stale`; `jj undo`; op log ends at the root; upstream jj reads the pruned repo; `op-prune`; `util gc`;
+`aivs verify`).
+
+### 10.4 Final regression
+
+| suite | result |
+|---|---|
+| jj's own CLI suite (§6 method) | **1,188 / 1,191**, the same 3 known failures (version string, help tip, md docs) |
+| `tests/git-coloc.sh` | **101 / 101** |
+| `tests/jj-aivs.sh` | **73 / 73**; colocated **74 / 74** (pid-mode check is now two checks: refused under `full`, works under `perws`) |
+| `tests/isolation.sh` | **189 / 189**; colocated **193 / 193** |
+| `tests/gc-safety.sh` | **129 / 129**; colocated **135 / 135** (fast git loop) |
+| `tests/gc-stress.sh` (new) | **12 / 12** |
+| `tests/dircache.sh` (new) | **167 / 167** |
+| `tests/oplog.sh` (new) | **34 / 34** |
+| `cargo test` | **9 / 9** |
+
+3-workspace benchmarks, colocated, ns mode (`COLOC=1 bench/jj-dist/arm.sh <p> <arm> ns`), vs §9:
+
+| Rust, ms | B2 §9 | **B2 now** | B §9 | **B now** |
+|---|---|---|---|---|
+| `jj workspace add` | 71–90 | **66–91** | 83–94 | **68–79** |
+| cold build / inherited | 6,913 / 6,845 / 6,859 | **7,023 / 6,934 / 6,880** | 63 / 62 / 70 | **66 / 67 / 63** |
+| first rebuild after edit | 511 / 337 / 500 | **504 / 338 / 491** | 522 / 351 / 506 | **544 / 339 / 491** |
+| no-op build | 59–61 | **55–61** | 57–60 | **57–59** |
+| `jj st` steady / 1 new file / removed | 8 / 39 / 35 | **8–9 / 39 / 35** | 8 / 50 / 39 | **8–9 / 45 / 35** |
+| `git status` (µs) | 2,700–3,700 | **2,200–2,700** | | **2,200–2,900** |
+| disk after gc --full (GB) | 1.213 | **1.213** | 1.295 | **1.295** |
+
+| t3code, ms | B2 §9 | **B2 now** | B §9 | **B now** |
+|---|---|---|---|---|
+| install | 14,549 / 5,020–5,148 | **13,445 / 4,841–5,073** | 416–442 | **409–427** |
+| typecheck | 11,792–12,154 | **11,680–11,828** | 3,230–3,240 | **3,030–3,137** |
+| build | 6,633–6,663 | **6,452–6,482** | 6,508–6,595 | **6,378–6,501** |
+| rebuild after edit | 6,667–6,736 | **6,403–6,444** | 6,496–6,537 | **6,333–6,393** |
+| no-op build | 6,551–6,837 | **6,313–6,639** | 6,445–6,477 | **6,318–6,354** |
+| FUSE lookups in one no-op build | 51,783 | **16,126** | 61,679 | **35,767** |
+| `jj st` steady / 1 new file / removed | 14–15 / 78 / 67 | **14–15 / 60 / 59** | 14–16 / 74 / 61 | **14–16 / 68 / 60** |
+| `git status` P3 (native 23–27) | 79–125 | **32–36** | | **31–37** |
+| disk P0 / P3 / after gc (GB) | 0.780 / 3.928 / 3.858 | **0.780 / 3.910 / 3.857** | 3.548 / 3.980 / 3.915 | **3.554 / 3.990 / 3.911** |
+
+No regression: t3code is 1–4 % faster everywhere and `git status` is near native; Rust is within run-to-run
+noise (the largest difference, B2's first cold build +1.6 %, is below the spread between §7 and §9 runs of the
+same code); disk within the ±0.02 GB run-to-run variation of §7.
+
+### 10.5 Limitations
+
+* `--dir-cache full` (the default with ns mode) refuses pid mode; restart the daemon with `--dir-cache perws`
+  (`jj config set --repo aivs.daemon-args '["--dir-cache","perws"]'`) to use it (directory listings of
+  per-workspace paths are still cached then).
+* Changes made underneath the mount (directly in the store) are not seen by the kernel caches; nothing
+  legitimate does that (same as the dirty set, §8).
+* t3code's `vp build` is still +8 % vs native (remaining FUSE getattr/open of the build's ~34,000 output files).
+* Every jj operation is O(N) in the number of workspaces (upstream's view format); at 10,000 workspaces
+  `jj st` takes ~0.5 s and `jj new` ~1 s.
+* Pruning is `jj op abandon`: history older than the kept operations is gone (`jj op restore` to it fails); a
+  workspace whose `@` was rewritten elsewhere pins one old operation (its view) until it is updated. A jj command
+  that loaded the repo before a prune and commits after it creates a second op head whose ancestry is the old,
+  cut-off chain; jj merges it with the pruned head like any concurrent operation (base: the root operation;
+  identical changes merge cleanly), as with upstream `jj op abandon` run concurrently. The window is the prune
+  itself (~1 s at 10,000 workspaces, a few ms with tens).
+* Single `jj workspace add` still costs two operations (upstream's `init_workspace_with_existing_repo`); use
+  `--count` for many.

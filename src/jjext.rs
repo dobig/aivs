@@ -835,10 +835,6 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         std::fs::write(state.join("type"), wcopy.name())?;
         let w = Workspace::new(&wsdir, repo_dir.clone(), wcopy, repo.loader().clone())
             .map_err(|e| internal_error_with_message("Failed to load the new workspace", e))?;
-        repo.loader()
-            .workspace_store()
-            .add(w.workspace_name(), w.workspace_root())
-            .map_err(|e| internal_error_with_message("Failed to register the workspace", e))?;
         Ok(w)
     };
     for n in &names {
@@ -851,6 +847,26 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
                 return Err(e);
             }
         }
+    }
+    // Register them all at once (upstream's `add` rewrites the whole store per workspace).
+    let entries: Vec<(String, PathBuf)> =
+        workspaces.iter().map(|w| (w.workspace_name().as_str().to_string(), w.workspace_root().to_path_buf())).collect();
+    let registered = oplog::add_workspaces(old_wc.repo_path(), &entries).map_err(ae).and_then(|done| {
+        if !done {
+            for w in &workspaces {
+                repo.loader()
+                    .workspace_store()
+                    .add(w.workspace_name(), w.workspace_root())
+                    .map_err(|e| internal_error_with_message("Failed to register the workspace", e))?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = registered {
+        let ns: Vec<&WorkspaceName> = workspaces.iter().map(|w| w.workspace_name()).collect();
+        let _ = repo.loader().workspace_store().forget(&ns);
+        undo(&created);
+        return Err(e);
     }
     let paragraphs: Vec<String> =
         am.try_get_many::<String>("message_paragraphs").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
