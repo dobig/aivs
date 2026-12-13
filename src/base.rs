@@ -41,6 +41,9 @@ pub struct BaseHeader {
     /// Time the base was created; used as the mtime of its directories.
     #[serde(default)]
     pub created: i64,
+    /// Created implicitly (`jj workspace add --from`): removed with the last workspace using it.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 pub struct Base {

@@ -99,7 +99,29 @@ pub struct WsState {
     pub saved_root: Option<Hash>,
     /// Stable-path directory id -> node index cache (cleared when directories move or vanish).
     pub vid_memo: HashMap<u64, u64>,
+    /// Names (parent dir, entry name) of nodes whose name differs from the base's, or that are
+    /// not base nodes. Base nodes absent from this map have their base name and parent.
+    pub names: HashMap<u64, Vec<(u64, String)>>,
+    /// Paths changed since a sequence number (for the jj working copy's incremental snapshot).
+    pub dirty: DirtyLog,
 }
+
+/// Changed workspace-relative paths, each with the sequence number of its last change.
+///
+/// A client (the jj working copy) remembers the sequence number it last saw; it asks for the
+/// paths whose number is greater. `floor` is raised when entries are dropped (too many, or a
+/// change that cannot be expressed as paths): a client older than `floor` must scan everything.
+#[derive(Default)]
+pub struct DirtyLog {
+    pub seq: u64,
+    pub floor: u64,
+    pub paths: HashMap<String, u64>,
+    /// Bumped on every query: a writer that marked its file after the last query need not mark it again.
+    pub queries: u64,
+}
+
+/// Upper bound of remembered dirty paths; beyond it the log resets and clients rescan.
+pub const DIRTY_CAP: usize = 262_144;
 
 /// Borrowed view of a node, whether base-backed or overridden.
 pub enum NodeRef<'a> {
@@ -134,7 +156,114 @@ impl WsState {
             deleted: false,
             saved_root: None,
             vid_memo: HashMap::new(),
+            names: HashMap::new(),
+            dirty: DirtyLog::default(),
         }
+    }
+
+    // ---------- names and dirty paths ----------
+
+    /// Record that `child` is now also named `name` in `dir`.
+    pub fn name_added(&mut self, dir: u64, name: &str, child: u64) {
+        if !self.names.contains_key(&child) {
+            let seed = self.base_name(child).into_iter().collect();
+            self.names.insert(child, seed);
+        }
+        let v = self.names.get_mut(&child).unwrap();
+        if !v.iter().any(|(d, n)| *d == dir && n == name) {
+            v.push((dir, name.to_string()));
+        }
+    }
+
+    /// Record that the entry `name` in `dir` (referring to `child`) is gone.
+    pub fn name_removed(&mut self, dir: u64, name: &str, child: u64) {
+        if !self.names.contains_key(&child) {
+            let seed = self.base_name(child).into_iter().collect();
+            self.names.insert(child, seed);
+        }
+        self.names.get_mut(&child).unwrap().retain(|(d, n)| !(*d == dir && n == name));
+    }
+
+    fn base_name(&self, idx: u64) -> Option<(u64, String)> {
+        if idx == ROOT_IDX || idx >= OWN_START {
+            return None;
+        }
+        let b = self.base.as_ref()?;
+        if idx as usize >= b.len() {
+            return None;
+        }
+        Some((b.parent[idx as usize] as u64, b.node(idx as u32).name.clone()))
+    }
+
+    /// Current names of a node (all of its hard links).
+    pub fn names_of(&self, idx: u64) -> Vec<(u64, String)> {
+        match self.names.get(&idx) {
+            Some(v) => v.clone(),
+            None => self.base_name(idx).into_iter().collect(),
+        }
+    }
+
+    /// Workspace-relative path of a directory node ("" for the root).
+    pub fn dir_path(&self, mut idx: u64) -> Option<String> {
+        let mut comps = vec![];
+        for _ in 0..4096 {
+            if idx == ROOT_IDX {
+                comps.reverse();
+                return Some(comps.join("/"));
+            }
+            let (p, n) = match self.names.get(&idx) {
+                Some(v) => v.first().cloned()?,
+                None => self.base_name(idx)?,
+            };
+            comps.push(n);
+            idx = p;
+        }
+        None
+    }
+
+    fn dirty_insert(&mut self, path: String) {
+        if path == ".jj" || path.starts_with(".jj/") {
+            return; // jj's own state (tree_state, locks) is not part of the working copy
+        }
+        self.dirty.seq += 1;
+        let s = self.dirty.seq;
+        self.dirty.paths.insert(path, s);
+        if self.dirty.paths.len() > DIRTY_CAP {
+            self.mark_all();
+        }
+    }
+
+    /// Entry `name` of directory `dir` changed (created, removed, replaced, written).
+    pub fn mark_name(&mut self, dir: u64, name: &str) {
+        match self.dir_path(dir) {
+            Some(d) if d.is_empty() => self.dirty_insert(name.to_string()),
+            Some(d) => self.dirty_insert(format!("{d}/{name}")),
+            None => self.mark_all(),
+        }
+    }
+
+    /// A whole subtree appeared or vanished under this name (directory rename). Reported as a
+    /// changed `<dir>/.gitignore`, which makes jj rescan the directory recursively.
+    pub fn mark_tree(&mut self, dir: u64, name: &str) {
+        self.mark_name(dir, &format!("{name}/.gitignore"));
+    }
+
+    /// Content or attributes of a file node changed: mark every name it has.
+    pub fn mark_node(&mut self, idx: u64) {
+        let names = self.names_of(idx);
+        if names.is_empty() {
+            return; // unlinked but open: not visible in the working copy
+        }
+        for (d, n) in names {
+            self.mark_name(d, &n);
+        }
+    }
+
+    /// Forget all dirty paths: every client must scan everything.
+    pub fn mark_all(&mut self) {
+        self.dirty.seq += 1;
+        self.dirty.floor = self.dirty.seq;
+        self.dirty.paths.clear();
     }
 
     pub fn get(&self, idx: u64) -> Option<NodeRef<'_>> {
@@ -209,6 +338,7 @@ impl WsState {
             base.node(0).children.iter().map(|&c| (base.node(c).name.clone(), c as u64)).collect();
         self.base = Some(base);
         self.vid_memo.clear();
+        self.mark_all();
         if let Some(Node { content: Content::Dir(m), .. }) = self.nodes.get_mut(&ROOT_IDX) {
             for (n, c) in base_root {
                 m.entry(n).or_insert(c);
@@ -386,6 +516,16 @@ impl WsState {
             *mtime_s = hdr.saved;
         }
         st.saved_root = Some(root);
+        // Names of overridden/new nodes (base nodes keep their base names unless overridden).
+        let mut names: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+        for (&d, n) in &st.nodes {
+            if let Content::Dir(m) = &n.content {
+                for (name, &c) in m {
+                    names.entry(c).or_default().push((d, name.clone()));
+                }
+            }
+        }
+        st.names = names;
         Ok(st)
     }
 
@@ -529,7 +669,7 @@ mod tests {
         fs::create_dir_all(src.join("src")).unwrap();
         fs::write(src.join("src/a.txt"), "hello").unwrap();
         let (root, _) = crate::base::import(&store, &src, &[], false).unwrap();
-        let hdr = crate::base::BaseHeader { name: "b".into(), root: hex(&root), source_dir: String::new(), jj_rev: None, created: 7 };
+        let hdr = crate::base::BaseHeader { name: "b".into(), root: hex(&root), source_dir: String::new(), jj_rev: None, created: 7, auto: false };
         let base = Arc::new(Base::expand(&store, hdr).unwrap());
 
         // Two workspaces install the same "node_modules" tree independently.
