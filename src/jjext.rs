@@ -11,7 +11,7 @@
 //! `A::augment_args(app)`; `Augment` implements `clap::Args` by hand to add the extra flags
 //! and subcommands to upstream's `workspace` command tree.
 
-use crate::{base, ctl, gitwt, oplog, ops, wc, ws};
+use crate::{agent, base, ctl, gitwt, jsonout, land, oplog, ops, overlap, wc, ws};
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 use futures::future::try_join_all;
 use jj_cli::cli_util::{BoxedAsyncCliDispatch, CliRunner, CommandHelper, RevisionArg, WorkspaceCommandHelper};
@@ -31,16 +31,21 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 pub fn run() -> ExitCode {
+    let agent_layer = agent::init();
     let mut factories = WorkingCopyFactories::new();
     factories.insert(wc::NAME.to_owned(), Box::new(wc::AivsWorkingCopyFactory));
-    CliRunner::init()
+    let mut runner = CliRunner::init()
         .version(concat!("0.48.0+aivs.", env!("CARGO_PKG_VERSION")))
-        .add_working_copy_factories(factories)
+        .add_working_copy_factories(factories);
+    if let Some(l) = agent_layer {
+        runner = runner.add_extra_config(l);
+    }
+    let code = runner
         .add_global_args(|_ui: &mut Ui, _a: Augment| Ok(()))
         .add_subcommand(aivs_command)
         .add_dispatch_hook(hook)
-        .run()
-        .into()
+        .run();
+    agent::finish(code)
 }
 
 // ---------------------------------------------------------------- CLI surface
@@ -74,7 +79,17 @@ files and build outputs already present, and the aivs daemon is started if neede
 is created on top of the base's commit. Use --plain for a regular workspace.";
 
 fn augment(cmd: Command) -> Command {
-    cmd.mut_subcommand("workspace", |w| {
+    cmd.arg(
+        Arg::new("aivs_json")
+            .long("json")
+            .global(true)
+            .action(ArgAction::SetTrue)
+            .help_heading("Global Options")
+            .help("[aivs] Machine-readable output: one JSON document on stdout, errors as JSON on stderr (docs/agent.md)")
+            // Listed in help and completions only in agent mode, so human `jj --help` stays upstream's.
+            .hide(!agent::agent()),
+    )
+    .mut_subcommand("workspace", |w| {
         w.mut_subcommand("add", |a| {
             a.arg(
                 Arg::new("aivs_base")
@@ -146,7 +161,7 @@ struct RunArgs {
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
-struct LocArgs {
+pub(crate) struct LocArgs {
     /// aivs home (store, bases, workspace headers). Default: `aivs.home`, $AIVS_HOME, `<repo>/.jj/aivs`
     #[arg(long, value_name = "DIR")]
     home: Option<PathBuf>,
@@ -160,6 +175,8 @@ enum Top {
     /// aivs: copy-on-write agent workspaces (daemon, bases, store)
     #[command(subcommand)]
     Aivs(AivsCmd),
+    /// [aivs] Land a workspace: rebase its commits onto trunk, move the trunk bookmark, remove the workspace
+    Land(land::LandArgs),
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -250,6 +267,10 @@ enum AivsCmd {
         #[command(flatten)]
         loc: LocArgs,
     },
+    /// Files that two or more workspaces are changing (early conflict warning)
+    Overlap(overlap::OverlapArgs),
+    /// Same as `jj land`
+    Land(land::LandArgs),
     /// Same as `jj workspace run`
     Run(RunArgs),
     /// Same as `jj workspace shell`
@@ -336,22 +357,22 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
-struct Loc {
-    home: PathBuf,
-    mnt: PathBuf,
-    stable_name: String,
-    daemon_args: Vec<String>,
+pub(crate) struct Loc {
+    pub home: PathBuf,
+    pub mnt: PathBuf,
+    pub stable_name: String,
+    pub daemon_args: Vec<String>,
 }
 
-fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
+pub(crate) fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
     helper.workspace_loader().ok().map(|l| l.repo_path().to_path_buf())
 }
 
-fn enabled(helper: &CommandHelper) -> bool {
+pub(crate) fn enabled(helper: &CommandHelper) -> bool {
     helper.settings().get_bool("aivs.enabled").unwrap_or(false)
 }
 
-fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandError> {
+pub(crate) fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandError> {
     let s = helper.settings();
     let repo = repo_path(helper);
     let repo_default = repo.as_ref().and_then(|r| r.parent()).map(|jj_dir| jj_dir.join("aivs"));
@@ -378,7 +399,7 @@ fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandError> {
 }
 
 /// The aivs directory name of jj workspace `name`, if it is an aivs workspace of `loc`.
-fn aivs_name_of(repo: &jj_lib::repo::ReadonlyRepo, loc: &Loc, name: &WorkspaceName) -> Option<String> {
+pub(crate) fn aivs_name_of(repo: &jj_lib::repo::ReadonlyRepo, loc: &Loc, name: &WorkspaceName) -> Option<String> {
     let p = repo.loader().workspace_store().get_workspace_path(name).ok().flatten()?;
     let p = std::fs::canonicalize(&p).unwrap_or(p);
     if p.parent() == Some(loc.mnt.as_path()) {
@@ -392,7 +413,7 @@ fn aivs_name_of(repo: &jj_lib::repo::ReadonlyRepo, loc: &Loc, name: &WorkspaceNa
 
 /// Release an aivs workspace's space, and its base if it was created for it alone; `git_admin`:
 /// its git worktree admin dir (read before upstream's forget removed the `.git` file).
-fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf>) -> Result<(), CommandError> {
+pub(crate) fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf>) -> Result<(), CommandError> {
     if let Some(adm) = git_admin {
         match gitwt::remove_admin(&adm) {
             Ok(()) => writeln!(ui.status(), "Removed Git worktree metadata {}", adm.display())?,
@@ -416,11 +437,153 @@ fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf>) -> Resul
 // ---------------------------------------------------------------- dispatch
 
 async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
-    let r = dispatch(ui, helper, old).await;
+    agent::on_dispatch(ui, helper)?;
+    let mut r = Box::pin(dispatch(ui, helper, Some(old))).await;
+    if let Err(e) = &r {
+        if is_stale_error(e) && auto_update_stale(helper) {
+            match Box::pin(recover_stale(ui, helper)).await {
+                Ok(()) => r = Box::pin(dispatch(ui, helper, None)).await,
+                Err(e2) => {
+                    writeln!(ui.warning_default(), "Automatic recovery of the stale working copy failed: {}", e2.error)?;
+                }
+            }
+        }
+    }
     if r.is_ok() && enabled(helper) {
         auto_prune(ui, helper).await;
     }
-    r
+    match r {
+        Err(e) if agent::json_errors() => Err(agent::report_error(e, helper)),
+        r => r,
+    }
+}
+
+/// The dispatch that comes after ours: upstream's (or `jj aivs`/`jj land`) for the first run;
+/// `None` when a command is run again after a stale-working-copy recovery.
+pub(crate) async fn fallback(ui: &mut Ui, helper: &CommandHelper, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
+    match old {
+        Some(o) => o.call(ui, helper).await,
+        None => match Top::from_arg_matches(helper.matches()) {
+            Ok(top) => Box::pin(aivs_command(ui, helper, top)).await,
+            Err(_) => Box::pin(jj_cli::commands::run_command(ui, helper)).await,
+        },
+    }
+}
+
+pub(crate) fn is_stale_error(e: &CommandError) -> bool {
+    let t = e.error.to_string();
+    t.contains("working copy is stale") || t.contains("sibling of the working copy's operation") || t.contains("Could not read working copy's operation")
+}
+
+/// `aivs.auto-update-stale` (default: on in agent mode).
+fn auto_update_stale(helper: &CommandHelper) -> bool {
+    let g = helper.global_args();
+    if g.ignore_working_copy || g.at_operation.is_some() {
+        return false;
+    }
+    if let Some(("workspace", m)) = helper.matches().subcommand() {
+        if matches!(m.subcommand(), Some(("update-stale", _))) {
+            return false;
+        }
+    }
+    helper.settings().get_bool("aivs.auto-update-stale").unwrap_or_else(|_| agent::agent())
+}
+
+/// Bring a stale working copy up to date without losing anything: upstream's `jj workspace
+/// update-stale` (which snapshots at the stale operation first), then the changes that were not
+/// yet snapshotted are re-applied on top of the fresh working-copy commit (upstream leaves them
+/// in a divergent copy of the commit and resets the files).
+pub(crate) async fn recover_stale(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
+    use jj_lib::merge::Merge;
+    use jj_lib::merged_tree::MergedTree;
+    let t0 = Instant::now();
+    // 1. What the files look like now, and the commit they were checked out from.
+    let mut workspace = helper.load_workspace()?;
+    let ws_name = workspace.workspace_name().to_owned();
+    let stale_op_id = workspace.working_copy().operation_id().clone();
+    let loader = workspace.repo_loader().clone();
+    let old_wc: Option<jj_lib::commit::Commit> = match loader.load_operation(&stale_op_id).await {
+        Ok(op) => {
+            let old_repo = loader.load_at(&op).await?;
+            match old_repo.view().get_wc_commit_id(&ws_name) {
+                Some(id) => Some(old_repo.store().get_commit_async(id).await?),
+                None => None,
+            }
+        }
+        Err(_) => None,
+    };
+    let mut files_tree: Option<MergedTree> = None;
+    if old_wc.is_some() {
+        let wch = helper.workspace_helper_no_snapshot(ui).await?;
+        let matcher = wch.env().auto_tracking_matcher(ui)?;
+        let options = wch.snapshot_options_with_start_tracking_matcher(matcher.as_ref())?;
+        let mut locked = workspace
+            .start_working_copy_mutation()
+            .await
+            .map_err(|e| internal_error_with_message("Failed to lock the working copy", e))?;
+        let (tree, _stats) = locked
+            .locked_wc()
+            .snapshot(&options)
+            .await
+            .map_err(|e| internal_error_with_message("Failed to snapshot the stale working copy", e))?;
+        drop(locked); // not finished: the working copy's state is unchanged
+        files_tree = Some(tree);
+    }
+    drop(workspace);
+    // 2. Upstream's recovery.
+    let (mut wch, _stats) = helper.recover_stale_working_copy(ui).await?;
+    let fresh = wch.get_wc_commit().await?.ok_or_else(|| user_error("the workspace has no working-copy commit"))?;
+    let mut kept = 0usize;
+    // 3. Re-apply the unsnapshotted changes: fresh + (files - old).
+    if let (Some(old), Some(files)) = (&old_wc, &files_tree) {
+        if files.tree_ids() != old.tree().tree_ids() {
+            let merged = MergedTree::merge(Merge::from_vec(vec![
+                (fresh.tree(), "fresh working-copy commit".to_string()),
+                (old.tree(), "stale working-copy commit".to_string()),
+                (files.clone(), "working-copy files".to_string()),
+            ]))
+            .await?;
+            {
+                let mut d = old.tree().diff(files, &jj_lib::matchers::EverythingMatcher);
+                use futures::StreamExt as _;
+                while d.next().await.is_some() {
+                    kept += 1;
+                }
+            }
+            if merged.tree_ids() != fresh.tree().tree_ids() {
+                let repo = wch.repo().clone();
+                let mut tx = wch.start_transaction();
+                // The snapshot upstream took at the stale operation became a divergent copy of the
+                // old commit holding exactly these files: they move into the fresh commit.
+                if let Ok(Some(targets)) = repo.resolve_change_id(old.change_id()).await {
+                    for id in targets.visible_with_offsets().map(|(_, id)| id.clone()).collect::<Vec<_>>() {
+                        if &id == fresh.id() {
+                            continue;
+                        }
+                        let c = repo.store().get_commit_async(&id).await?;
+                        if c.tree().tree_ids() == files.tree_ids() && c.change_id() == old.change_id() {
+                            tx.repo_mut().record_abandoned_commit(&c);
+                        }
+                    }
+                }
+                tx.repo_mut().rewrite_commit(&fresh).await.set_tree(merged).write().await?;
+                tx.repo_mut().rebase_descendants().await?;
+                tx.finish(ui, "keep working-copy changes after updating a stale working copy").await?;
+            }
+        }
+    }
+    writeln!(
+        ui.status(),
+        "Note: the working copy was stale (its commit was rewritten by another workspace or agent); updated it automatically{}.",
+        if kept > 0 { format!(", keeping {kept} unsnapshotted changed path(s)") } else { String::new() }
+    )?;
+    agent::set_stale_recovered(serde_json::json!({
+        "workspace": ws_name.as_str(),
+        "stale_operation": stale_op_id.hex(),
+        "kept_unsnapshotted_paths": kept,
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+    Ok(())
 }
 
 /// Size policy of the operation log (`aivs.op-log.*`, see oplog.rs).
@@ -472,9 +635,17 @@ async fn auto_prune(ui: &mut Ui, helper: &CommandHelper) {
     }
 }
 
-async fn dispatch(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
-    if let Some(("workspace", m)) = helper.matches().subcommand() {
-        match m.subcommand() {
+async fn dispatch(ui: &mut Ui, helper: &CommandHelper, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
+    if agent::json() {
+        if let Some(r) = Box::pin(jsonout::dispatch_json(ui, helper)).await {
+            return r;
+        }
+        if !jsonout::has_own_json(helper.matches()) {
+            return Box::pin(jsonout::generic(ui, helper, old)).await;
+        }
+    }
+    match helper.matches().subcommand() {
+        Some(("workspace", m)) => match m.subcommand() {
             Some(("add", am)) => {
                 let wants = am.get_one::<String>("aivs_base").is_some() || am.get_one::<String>("aivs_from").is_some();
                 if !am.get_flag("aivs_plain") && (enabled(helper) || wants) {
@@ -492,9 +663,15 @@ async fn dispatch(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatc
             Some(("remove", rm)) if enabled(helper) => return workspace_remove(ui, helper, rm, old).await,
             Some(("list", lm)) if lm.get_flag("aivs_list") => return workspace_list_aivs(ui, helper).await,
             _ => {}
+        },
+        Some(("status", _)) if overlap::warning_enabled(helper) => {
+            fallback(ui, helper, old).await?;
+            overlap::status_warning(ui, helper).await;
+            return Ok(());
         }
+        _ => {}
     }
-    old.call(ui, helper).await
+    fallback(ui, helper, old).await
 }
 
 /// Upstream's `builtin_log()` (jj-cli 0.48 config/revsets.toml) minus other workspaces' working-copy
@@ -950,7 +1127,7 @@ async fn snapshot_jj_ws(
 
 /// Snapshot the jj working copy at `path` (any workspace of any repo); returns its working-copy
 /// commit and tree_state path (now up to date).
-async fn snapshot_workspace_at(ui: &mut Ui, helper: &CommandHelper, path: &Path, for_base: bool) -> Result<(String, PathBuf), CommandError> {
+pub(crate) async fn snapshot_workspace_at(ui: &mut Ui, helper: &CommandHelper, path: &Path, for_base: bool) -> Result<(String, PathBuf), CommandError> {
     let ws = helper.load_workspace_at(path, helper.settings())?;
     let repo = ws.repo_loader().load_at_head(Some(ws.workspace_name())).await?;
     let mut h: WorkspaceCommandHelper = helper.for_workable_repo(ui, ws, repo)?;
@@ -993,6 +1170,7 @@ async fn workspace_run(ui: &mut Ui, helper: &CommandHelper, a: RunArgs, shell: b
     }
     if ops::is_mounted(&loc.mnt) && aivs_dir.is_dir() {
         ui.finalize_pager();
+        agent::restore_env_for_exec();
         return ops::reexec_enter(ops::Enter {
             mnt: loc.mnt,
             ws: a.name,
@@ -1027,6 +1205,7 @@ async fn workspace_run(ui: &mut Ui, helper: &CommandHelper, a: RunArgs, shell: b
         c.current_dir(&dir).env("PWD", &dir);
     }
     ui.finalize_pager();
+    agent::restore_child_env(&mut c);
     Err(user_error(format!("exec {}: {}", cmdv[0], c.exec())))
 }
 
@@ -1036,7 +1215,7 @@ fn names_arg(m: &ArgMatches) -> Vec<WorkspaceNameBuf> {
     m.try_get_many::<WorkspaceNameBuf>("workspaces").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default()
 }
 
-async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
+async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
     let loc = loc(helper, &LocArgs::default())?;
     let aivs: Vec<String> = {
         let wsc = helper.workspace_helper_no_snapshot(ui).await?;
@@ -1055,14 +1234,14 @@ async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, 
         ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
     }
     let aivs: Vec<(String, Option<PathBuf>)> = aivs.into_iter().map(|a| { let g = gitwt::admin_of(&loc.mnt.join(&a)); (a, g) }).collect();
-    old.call(ui, helper).await?;
+    fallback(ui, helper, old).await?;
     for (a, g) in aivs {
         release(ui, &loc, &a, g)?;
     }
     Ok(())
 }
 
-async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, old: BoxedAsyncCliDispatch<'_>) -> Result<(), CommandError> {
+async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
     let loc = loc(helper, &LocArgs::default())?;
     let names = names_arg(rm);
     let mut wsc = helper.workspace_helper(ui).await?;
@@ -1076,7 +1255,7 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
     }
     if targets.is_empty() {
         drop(wsc);
-        return old.call(ui, helper).await;
+        return fallback(ui, helper, old).await;
     }
     if targets.len() != names.len() {
         return Err(user_error("Remove aivs workspaces and regular workspaces in separate commands"));
@@ -1161,8 +1340,13 @@ fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) ->
 // ---------------------------------------------------------------- jj aivs ...
 
 async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(), CommandError> {
-    let Top::Aivs(cmd) = cmd;
+    let cmd = match cmd {
+        Top::Aivs(c) => c,
+        Top::Land(a) => return Box::pin(land::cmd_land(ui, helper, a)).await,
+    };
     match cmd {
+        AivsCmd::Overlap(a) => return Box::pin(overlap::cmd_overlap(ui, helper, a)).await,
+        AivsCmd::Land(a) => return Box::pin(land::cmd_land(ui, helper, a)).await,
         AivsCmd::Init { base: bname, consume, no_base, loc: la } => {
             let mut wsc = helper.workspace_helper(ui).await?;
             if wsc.working_copy().name() == wc::NAME {

@@ -6,13 +6,17 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod agent;
 mod base;
 mod ctl;
 mod fs;
 mod gitwt;
 mod jjext;
+mod jsonout;
+mod land;
 mod nsrun;
 mod oplog;
+mod overlap;
 mod ops;
 mod reflink;
 mod store;
@@ -68,6 +72,8 @@ fn main() -> ExitCode {
         return ops::rustc_wrapper(&args[1..]).map_or_else(fail, |_| ExitCode::SUCCESS);
     }
     match args.get(1).map(|s| s.as_str()) {
+        // Internal: stands in for editors in agent mode (see agent.rs).
+        Some("__aivs-agent-stub") => return agent::stub(),
         // Internal: enter a workspace (exec'd by `jj workspace run`, single-threaded).
         Some("__aivs-enter") => return ops::enter_from_argv(&args[2..]).map_or_else(fail, |_| ExitCode::SUCCESS),
         // Internal: the background daemon started by `jj workspace add` / `jj aivs mount`.
