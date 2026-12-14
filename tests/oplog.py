@@ -151,7 +151,9 @@ def main():
     p = jj("undo", last)
     out = jj("log -r @ --no-graph -T description", last).stdout.strip()
     check("jj undo works", p.returncode == 0 and out == "step 49", (p.stderr, out))
-    p = jj("st", "w7")
+    # Without a terminal jj runs in agent mode, which repairs a stale working copy by itself
+    # (tests/agent_native.py); turn that off here to see the upstream error.
+    p = jj("--config aivs.auto-update-stale=false st", "w7")
     check("w7 (its @ rewritten elsewhere) is stale, as upstream", p.returncode != 0 and "stale" in p.stderr.lower(), p.stdout + p.stderr)
     p = jj("workspace update-stale", "w7")
     check("update-stale fixes w7", p.returncode == 0 and wc_ok("w7")[0] and os.path.exists(os.path.join(M, "w7/new.txt")), p.stderr)
