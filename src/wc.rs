@@ -37,6 +37,9 @@ use std::sync::{Arc, Mutex};
 pub const NAME: &str = "aivs";
 const META: &str = "aivs.json";
 const TOKEN: &str = "aivs-dirty-token";
+/// Daemon position after which changed paths are the user's own edits, not yet in the working-copy
+/// commit (written after every snapshot or checkout; read by `jj aivs overlap`).
+pub const OVERLAP_TOKEN: &str = "aivs-overlap-token";
 
 /// Which aivs workspace a jj workspace is.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -192,7 +195,7 @@ pub struct LockedAivsWorkingCopy {
     invalidate: bool,
 }
 
-fn parse_token(s: &str) -> Option<(u64, u64)> {
+pub fn parse_token(s: &str) -> Option<(u64, u64)> {
     let mut it = s.split_whitespace();
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
@@ -327,6 +330,18 @@ impl LockedWorkingCopy for LockedAivsWorkingCopy {
         let mut this = *self;
         let inner = this.inner.take().unwrap().finish(operation_id).await?;
         let tok_path = this.state_path.join(TOKEN);
+        // Overlap token: the snapshot's own token, or (after a checkout/reset) where the daemon is
+        // now, so the files the checkout wrote don't count as the workspace's edits.
+        let overlap_tok = if this.invalidate {
+            this.meta.as_ref().and_then(|m| ctl::dirty_position(&m.home, &m.name).ok()).map(|(i, q)| format!("{i} {q}\n"))
+        } else {
+            this.new_token.clone()
+        };
+        if let Some(t) = overlap_tok {
+            let p = this.state_path.join(OVERLAP_TOKEN);
+            let tmp = this.state_path.join(format!("{OVERLAP_TOKEN}.tmp"));
+            let _ = std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, &p));
+        }
         if this.invalidate {
             let _ = std::fs::remove_file(&tok_path);
         } else if let Some(t) = &this.new_token {

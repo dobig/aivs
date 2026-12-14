@@ -679,6 +679,20 @@ impl Shared {
         Ok((cur, Some(paths)))
     }
 
+    /// Like `dirty_query`, for observers (`jj aivs overlap`): does not count as a query, so it
+    /// changes nothing for the snapshotting client. `since == 0` with the current instance: every
+    /// path recorded since the daemon started (or since the log was last reset).
+    pub fn dirty_peek(&self, ws_name: &str, instance: u64, since: u64) -> io::Result<(u64, Option<Vec<String>>)> {
+        let ws = self.ws_by_name(ws_name).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?;
+        let st = ws.st.lock();
+        let cur = st.dirty.seq;
+        if instance != self.instance || since < st.dirty.floor || since > cur {
+            return Ok((cur, None));
+        }
+        let paths = st.dirty.paths.iter().filter(|(_, q)| **q > since).map(|(p, _)| p.clone()).collect();
+        Ok((cur, Some(paths)))
+    }
+
     /// Freeze a workspace's current view into a new base (zero copy: same objects).
     /// `jj_rev`: the jj commit whose tree the view matches (the caller provides its tree_state).
     fn snapshot(&self, ws_name: &str, base_name: &str, jj_rev: Option<&str>) -> io::Result<()> {

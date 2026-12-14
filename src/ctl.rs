@@ -5,6 +5,8 @@
 //!   `ping`                              -> `ok <instance> <pid>`
 //!   `dirty <instance> <since> <ws>`     -> `ok <instance> <seq> full`
 //!                                       |  `ok <instance> <seq> paths <n>` + n NUL-terminated paths
+//!   `peek <n>` + n lines `<instance> <since> <ws>` -> n answers as for `dirty` (without counting
+//!                                         as a query; for `jj aivs overlap`)
 //!   `gc <min dead ratio>`               -> `ok <json stats>` (flush, then a synchronous gc)
 //!   `flush`                             -> `ok` (pending commits queued so far, then save all)
 //!   errors                              -> `err <message>`
@@ -50,11 +52,42 @@ pub fn cleanup(home: &Path) {
 fn handle(sh: &Shared, c: UnixStream) -> io::Result<()> {
     c.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut line = String::new();
-    BufReader::new(&c).read_line(&mut line)?;
+    let mut rd = BufReader::new(&c);
+    rd.read_line(&mut line)?;
     let mut w = io::BufWriter::new(&c);
     let f: Vec<&str> = line.trim_end().splitn(4, ' ').collect();
     match f.as_slice() {
         ["ping"] => writeln!(w, "ok {} {}", sh.instance, std::process::id())?,
+        ["peek", n] => {
+            let n: usize = n.parse().unwrap_or(0);
+            // Read the whole request before answering (no deadlock on big requests and answers).
+            let mut lines = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut l = String::new();
+                if rd.read_line(&mut l)? == 0 {
+                    break;
+                }
+                lines.push(l);
+            }
+            for l in lines {
+                let g: Vec<&str> = l.trim_end().splitn(3, ' ').collect();
+                let [inst, since, ws] = g.as_slice() else {
+                    writeln!(w, "err bad request")?;
+                    continue;
+                };
+                match sh.dirty_peek(ws, inst.parse().unwrap_or(0), since.parse().unwrap_or(0)) {
+                    Ok((seq, None)) => writeln!(w, "ok {} {seq} full", sh.instance)?,
+                    Ok((seq, Some(paths))) => {
+                        writeln!(w, "ok {} {seq} paths {}", sh.instance, paths.len())?;
+                        for p in paths {
+                            w.write_all(p.as_bytes())?;
+                            w.write_all(b"\0")?;
+                        }
+                    }
+                    Err(e) => writeln!(w, "err {e}")?,
+                }
+            }
+        }
         ["dirty", inst, since, ws] => {
             let (inst, since) = (inst.parse().unwrap_or(0), since.parse().unwrap_or(0));
             match sh.dirty_query(ws, inst, since) {
@@ -168,4 +201,50 @@ pub fn flush(home: &Path) -> io::Result<()> {
     let out = request_t(home, "flush", Duration::from_secs(3600))?;
     let s = String::from_utf8_lossy(&out).trim().to_string();
     if s == "ok" { Ok(()) } else { Err(io::Error::other(format!("daemon: {s}"))) }
+}
+
+/// Dirty paths of many workspaces in one round trip, without counting as snapshot queries.
+/// `qs`: (workspace, token); answers in the same order (`Err` for a workspace the daemon doesn't
+/// know).
+pub fn peek_many(home: &Path, qs: &[(String, (u64, u64))]) -> io::Result<Vec<Result<Dirty, String>>> {
+    let mut req = format!("peek {}\n", qs.len());
+    for (ws, (i, s)) in qs {
+        req.push_str(&format!("{i} {s} {ws}\n"));
+    }
+    let req = req.trim_end_matches('\n').to_string();
+    let out = request_t(home, &req, Duration::from_secs(30))?;
+    let mut pos = 0usize;
+    let mut res = Vec::with_capacity(qs.len());
+    for _ in qs {
+        let nl = out[pos..].iter().position(|&b| b == b'\n').ok_or_else(|| io::Error::other("short answer"))?;
+        let head = String::from_utf8_lossy(&out[pos..pos + nl]).to_string();
+        pos += nl + 1;
+        let f: Vec<&str> = head.split_whitespace().collect();
+        let num = |x: &str| x.parse::<u64>().map_err(|_| io::Error::other(format!("bad answer {head:?}")));
+        match f.as_slice() {
+            ["ok", inst, seq, "full"] => res.push(Ok(Dirty { instance: num(inst)?, seq: num(seq)?, paths: None })),
+            ["ok", inst, seq, "paths", n] => {
+                let n = num(n)? as usize;
+                let mut paths = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let z = out[pos..].iter().position(|&b| b == 0).ok_or_else(|| io::Error::other("truncated answer"))?;
+                    paths.push(String::from_utf8_lossy(&out[pos..pos + z]).to_string());
+                    pos += z + 1;
+                }
+                res.push(Ok(Dirty { instance: num(inst)?, seq: num(seq)?, paths: Some(paths) }));
+            }
+            _ => res.push(Err(head)),
+        }
+    }
+    Ok(res)
+}
+
+/// The daemon's current (instance, sequence number) for a workspace, without counting as a query.
+pub fn dirty_position(home: &Path, ws: &str) -> io::Result<(u64, u64)> {
+    let r = peek_many(home, &[(ws.to_string(), (0, u64::MAX))])?;
+    match r.into_iter().next() {
+        Some(Ok(d)) => Ok((d.instance, d.seq)),
+        Some(Err(e)) => Err(io::Error::other(e)),
+        None => Err(io::Error::other("no answer")),
+    }
 }
