@@ -18,7 +18,7 @@ import os, subprocess, sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AIVS = os.environ.get("AIVS_BIN", os.path.join(HERE, "target/release/aivs"))
-UPSTREAM_JJ = os.path.expanduser("~/.local/bin/jj")
+UPSTREAM_JJ = os.environ.get("UPSTREAM_JJ", os.path.expanduser("~/.local/bin/jj.upstream"))
 W = os.path.abspath(sys.argv[1])
 HOME, M, R = os.path.join(W, "home"), os.path.join(W, "mnt"), os.path.join(W, "repo")
 BIN = os.path.join(W, "bin")

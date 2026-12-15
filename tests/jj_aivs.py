@@ -11,7 +11,7 @@ import os, re, shutil, subprocess, sys, time
 
 W = sys.argv[1]
 AIVS = os.environ.get("AIVS_NS_BIN", os.path.expanduser("~/.local/bin/aivs"))
-UPSTREAM_JJ = os.environ.get("UPSTREAM_JJ", os.path.expanduser("~/.local/bin/jj"))
+UPSTREAM_JJ = os.environ.get("UPSTREAM_JJ", os.path.expanduser("~/.local/bin/jj.upstream"))
 BIN = os.path.join(W, "bin")
 os.makedirs(BIN, exist_ok=True)
 os.makedirs(os.path.join(W, "config/jj"), exist_ok=True)
