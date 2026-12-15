@@ -62,6 +62,9 @@ pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjM
 /// Run the FUSE daemon in the foreground until unmounted.
 pub fn mount(home: &Path, mnt: &Path, opts: fs::Opts) -> Result<()> {
     std::fs::create_dir_all(home)?;
+    // One daemon per home: a second one would mount over the first.
+    let _running = flock(&home.join("daemon.lock"), false)?
+        .with_context(|| format!("another aivs daemon is already running for {}", home.display()))?;
     eprintln!("aivs: mounting {} with {opts:?}", mnt.display());
     fs::mount(home, mnt, opts)?;
     Ok(())
@@ -125,6 +128,12 @@ pub fn ensure_daemon(home: &Path, mnt: &Path, extra: &[String]) -> Result<bool> 
     }
     std::fs::create_dir_all(home)?;
     std::fs::create_dir_all(mnt)?;
+    // Many commands may find the daemon missing at the same time (agents adding workspaces in
+    // parallel): one starts it, the others wait for it.
+    let _starting = flock(&home.join("daemon-start.lock"), true)?;
+    if is_mounted(mnt) && crate::ctl::ping(home).is_some() {
+        return Ok(false);
+    }
     let log = home.join("daemon.log");
     let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
     let exe = std::env::current_exe()?;
@@ -152,6 +161,23 @@ pub fn ensure_daemon(home: &Path, mnt: &Path, extra: &[String]) -> Result<bool> 
         std::thread::sleep(Duration::from_millis(20));
     }
     bail!("the aivs daemon did not come up within 20 s (see {})", log.display())
+}
+
+/// An exclusive flock on `path` (created if needed), held while the returned file is open.
+/// `wait`: block until it is free; else `None` if another process holds it.
+fn flock(path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).with_context(|| format!("open {}", path.display()))?;
+    let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    // SAFETY: flock on an fd we own.
+    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(e).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok(Some(f))
 }
 
 pub fn umount(mnt: &Path) -> Result<()> {

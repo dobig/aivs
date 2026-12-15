@@ -623,6 +623,39 @@ def t_land_push():
     check("land --push: remote main == new main", r.returncode == 0 and d.get("pushed", {}).get("ok") and remote == commit_id("main", A), r.stdout + r.stderr)
 
 
+def daemons():
+    """aivs daemons serving this repo, and FUSE mounts on its mount point."""
+    procs = run("pgrep", "-f", f"__aivs-daemon {A}/.jj/aivs ", cwd=W, ok=False).stdout.split()
+    mounts = [l for l in read("/proc/mounts").splitlines() if l.split()[1] == MNT]
+    return procs, mounts
+
+
+def t_daemon_race():
+    log("== 5f. many agents find the daemon stopped at the same time: exactly one starts it")
+    jj("aivs", "umount", cwd=A)
+    for _ in range(100):
+        if not daemons()[0]:
+            break
+        time.sleep(0.05)
+    names = [f"r{i}" for i in range(8)]
+    res = {}
+
+    def go(n):
+        res[n] = jj("workspace", "add", n, "-r", "main", cwd=A, ok=False)
+
+    th = [threading.Thread(target=go, args=(n,)) for n in names]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    procs, mounts = daemons()
+    check("8 concurrent workspace adds with no daemon: all succeed", all(res[n].returncode == 0 for n in names),
+          {n: res[n].stderr for n in names if res[n].returncode})
+    check(f"... one daemon, one mount ({len(procs)} daemon(s), {len(mounts)} mount(s))", len(procs) == 1 and len(mounts) == 1, (procs, mounts))
+    check("... every workspace is usable", all(os.path.exists(f"{ws(n)}/README.md") for n in names))
+    jj("workspace", "forget", *names, cwd=A)
+
+
 def t_cleanup_check():
     log("== aivs bookkeeping after all lands")
     r = jj("aivs", "verify", cwd=A, ok=False)
@@ -637,7 +670,7 @@ def main():
     setup_plain()
     setup_aivs()
     tests = (t_no_prompts, t_pager_and_tty, t_errors, t_json, t_stale_plain, t_stale_aivs, t_overlap, t_overlap_no_daemon,
-             t_land, t_land_conflict, t_land_concurrent, t_land_concurrent_conflict, t_land_push, t_cleanup_check)
+             t_land, t_land_conflict, t_land_concurrent, t_land_concurrent_conflict, t_land_push, t_daemon_race, t_cleanup_check)
     only = os.environ.get("ONLY")
     for t in tests:
         if only and t.__name__ not in only.split(","):
