@@ -668,3 +668,65 @@ same code); disk within the ±0.02 GB run-to-run variation of §7.
   itself (~1 s at 10,000 workspaces, a few ms with tens).
 * Single `jj workspace add` still costs two operations (upstream's `init_workspace_with_existing_repo`); use
   `--count` for many.
+
+## 11. Agent-native jj (branch `agent-native`)
+
+Agent mode (no terminal, or `AIVS_AGENT=1`): no editors, prompts or pager; errors as one JSON object on stderr
+with a fixed exit code per category; global `--json`; automatic, lossless recovery of stale working copies;
+`jj aivs overlap`; `jj land`. Usage, schemas and error codes: [agent.md](agent.md).
+
+Also fixed: concurrent commands that all found the daemon stopped (agents adding workspaces at the same time)
+each started one, and the second mounted over the first. Starters now take `daemon-start.lock`, and a daemon
+holds `daemon.lock` for its lifetime (one daemon per aivs home).
+
+### Tests
+
+| suite | result |
+|---|---|
+| `tests/agent-native.sh` (new) | **93 / 93** (every call with stdin closed and a timeout; editors and pager configured as `sleep 120`) |
+| jj's own CLI suite (§6 method, binary run as `jj` with `AIVS_AGENT=0`) | **1,188 / 1,191**, the same 3 known failures |
+| `tests/jj-aivs.sh` | **73 / 73**; colocated **74 / 74** |
+| `tests/isolation.sh` | **189 / 189**; colocated **193 / 193** |
+| `tests/gc-safety.sh` | **129 / 129**; colocated **135 / 135** |
+| `tests/git-coloc.sh` | **101 / 101** |
+| `tests/gc-stress.sh` | **12 / 12** |
+| `tests/dircache.sh` | **167 / 167** |
+| `tests/oplog.sh` | **34 / 34** (the stale check now sets `aivs.auto-update-stale=false` to see upstream's error) |
+| `cargo test --release` | **9 / 9** |
+
+jj's CLI suite runs jj without a terminal, which would turn agent mode on. Its tests check human output
+(error text, editor behaviour), so the suite runs with `AIVS_AGENT=0`. With agent mode on, 405 of its
+tests differ, as designed: errors become JSON and editors are blocked.
+
+### End to end (`bench/agents-e2e.sh`)
+
+8 concurrent agents on a colocated JS project: no terminal, stdin closed, 60 s timeout on every jj call.
+Each agent does `workspace add`, then edits (its own feature file plus the shared registry, which
+conflicts on every land; agents 0 and 1 also edit different lines of `util.js`), then `describe -m`,
+`aivs overlap --ws --json`, and `land --json`. On `land_conflict` it rebases, regenerates the registry
+and lands again.
+
+| | result |
+|---|---|
+| hangs / human input / failed agents | **0 / 0 / 0** |
+| wall clock, 8 agents (26 land attempts, 18 conflict retries) | **1.0 s** |
+| final main | all 8 features, registry complete, both `util.js` edits merged, 8 linear commits, no conflicts or divergence, project test passes, git `main` = jj `main`, `git status` clean, no worktrees or workspaces left, one daemon |
+| per command, median (max) | `workspace add` 610 (first one starts the daemon; the others wait for it), `describe` 60 (70), `aivs overlap` 20 (30), `land` 20 (50), `rebase` 20 (40), `st` 20 (30) ms |
+| `jj aivs overlap` at 1,001 workspaces | **110 ms** cold (1,000 small tree diffs, 68 ms) and warm (all cached, 58 ms); correct: `util.js` (3 live), `new5.js` (2 committed) |
+| `jj st` at 1,001 workspaces | 60 ms; 170 ms with the overlap warning on |
+
+### Limitations
+
+* Lands are serialized per repo by the land lock: one land takes about 20–50 ms, so roughly 20–50 lands
+  per second. Waiting lands time out after `--lock-timeout` (default 300 s).
+* A land retries at most 5 times when non-land commands keep moving trunk while it runs. A bookmark made
+  conflicted by something outside the lock is reported (`land_race`), not fixed.
+* Automatic stale recovery is on by default only in agent mode. Humans opt in with
+  `aivs.auto-update-stale=true`, so upstream behaviour and upstream's tests stay unchanged.
+* `--json` on a command without its own JSON form returns that command's text output wrapped in a
+  document (`stdout`, `messages`), not structured fields.
+* Live overlap needs aivs workspaces with the daemon running. Plain workspaces, or no daemon: only
+  committed (snapshotted) changes count. A workspace whose last snapshot was under an earlier daemon run
+  reports everything written since the daemon started (`since-daemon-start`).
+* `overlap` still walks every workspace once, with an index query and a cache lookup each: about
+  0.06 ms per workspace.
