@@ -45,6 +45,22 @@ are cached by the kernel (`git status` in a big repo at native speed; `--dir-cac
 
 `jj workspace add --plain <path>` makes a regular jj workspace; repos without `aivs.enabled` are untouched.
 
-Docs: [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, hardening: gc, readdir cache, many workspaces, limitations);
+## For agents
+
+jj from an agent, script or CI job (no terminal, or `AIVS_AGENT=1`) never waits for a human:
+
+```sh
+jj describe                      # fails at once: exit 4, {"error":{"code":"interaction_required",
+                                 #   "suggested_command":"jj describe -m \"<message>\"",...}} on stderr
+jj st --json                     # one JSON document; also log, diff, op log, workspace/bookmark list, resolve --list
+jj aivs overlap --ws agent1      # files agent1 changes that other workspaces change too (live + committed)
+jj land agent1 --json            # rebase onto main, move main, remove the workspace; exit 5 + paths on conflict
+```
+
+Editors, diff/merge editors and the pager are off, errors are JSON with a fixed exit code per category,
+and a workspace made stale by another agent is updated automatically without losing edits. `jj land` is
+safe when many agents land at once. Details, schemas and error codes: [docs/agent.md](docs/agent.md).
+
+Docs: [docs/agent.md](docs/agent.md) (agent mode, JSON, overlap, land); [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, hardening: gc, readdir cache, many workspaces, limitations);
 history: [phase 0](docs/phase0-findings.md), [phase 1](docs/phase1-results.md),
 [phase 1-ns](docs/phase1-ns-results.md).
