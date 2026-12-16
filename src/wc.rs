@@ -11,6 +11,10 @@
 //!   base's files already present and initializes the working copy from the base's `tree_state`
 //!   (see `PENDING`), so nothing is written or hashed.
 //!
+//! Reflink workspaces (`backend: "reflink"` in `aivs.json`) have no daemon: snapshots are jj's own
+//! (a full scan, or Watchman if `fsmonitor.backend` is configured); creation still adopts the base's
+//! `tree_state` (the clone has the base's files with their mtimes and sizes).
+//!
 //! State files in `.jj/working_copy/`: `type` = `aivs`, `checkout` and `tree_state` (as `local`),
 //! `aivs.json` (which aivs workspace this is) and `aivs-dirty-token` (daemon run + sequence number
 //! the tree_state is known to be up to date with).
@@ -50,6 +54,16 @@ pub struct Meta {
     pub mnt: PathBuf,
     #[serde(default)]
     pub base: String,
+    /// `"reflink"`, or empty for the FUSE backend (all workspaces made before backends existed).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
+}
+
+impl Meta {
+    /// Served by the FUSE daemon (which keeps a dirty set), not a reflink clone.
+    pub fn on_fuse(&self) -> bool {
+        self.backend.is_empty() || self.backend == "fuse"
+    }
 }
 
 pub fn read_meta(state_path: &Path) -> Option<Meta> {
@@ -224,7 +238,7 @@ impl LockedAivsWorkingCopy {
     /// Ask the daemon; returns the fsmonitor setting to use and the token to save afterwards.
     fn plan(&self) -> (FsmonitorSettings, Option<String>) {
         let Some(meta) = &self.meta else { return (FsmonitorSettings::None, None) };
-        if !self.use_dirty {
+        if !self.use_dirty || !meta.on_fuse() {
             return (FsmonitorSettings::None, None);
         }
         let t = std::time::Instant::now();
@@ -283,7 +297,7 @@ impl LockedWorkingCopy for LockedAivsWorkingCopy {
 
     async fn snapshot(&mut self, options: &SnapshotOptions) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
         let (fsmon, token) = self.plan();
-        if self.meta.is_some() {
+        if self.meta.as_ref().is_some_and(|m| m.on_fuse()) {
             self.local().replace_fsmonitor_settings(fsmon);
         }
         let (tree, stats) = self.inner_mut().snapshot(options).await?;
@@ -333,7 +347,7 @@ impl LockedWorkingCopy for LockedAivsWorkingCopy {
         // Overlap token: the snapshot's own token, or (after a checkout/reset) where the daemon is
         // now, so the files the checkout wrote don't count as the workspace's edits.
         let overlap_tok = if this.invalidate {
-            this.meta.as_ref().and_then(|m| ctl::dirty_position(&m.home, &m.name).ok()).map(|(i, q)| format!("{i} {q}\n"))
+            this.meta.as_ref().filter(|m| m.on_fuse()).and_then(|m| ctl::dirty_position(&m.home, &m.name).ok()).map(|(i, q)| format!("{i} {q}\n"))
         } else {
             this.new_token.clone()
         };

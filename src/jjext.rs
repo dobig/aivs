@@ -192,6 +192,11 @@ enum AivsCmd {
         /// Only enable aivs; import no base
         #[arg(long)]
         no_base: bool,
+        /// How workspaces are made: `fuse` (daemon + store; O(1) creation, dirty set, stable path) or
+        /// `reflink` (CoW clones of the base: APFS clonefile, btrfs/XFS FICLONE; no daemon).
+        /// `auto`: macOS → reflink if the filesystem supports it, else fuse; Linux → fuse.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "fuse", "reflink"])]
+        backend: String,
         #[command(flatten)]
         loc: LocArgs,
     },
@@ -359,9 +364,101 @@ fn expand(p: &str) -> PathBuf {
 
 pub(crate) struct Loc {
     pub home: PathBuf,
+    /// Where workspace `X` lives (`<mnt>/X`): the FUSE mount, or a plain directory (reflink).
     pub mnt: PathBuf,
     pub stable_name: String,
     pub daemon_args: Vec<String>,
+    pub backend: ops::Backend,
+}
+
+impl Loc {
+    /// FUSE: make sure the daemon serves the mount (true if started now). Reflink: nothing to do.
+    pub fn ensure_ready(&self) -> anyhow::Result<bool> {
+        match self.backend {
+            ops::Backend::Fuse => ops::ensure_daemon(&self.home, &self.mnt, &self.daemon_args),
+            ops::Backend::Reflink => Ok(false),
+        }
+    }
+
+    pub fn new_ws(&self, wsn: &str, base: &str) -> anyhow::Result<std::time::Duration> {
+        match self.backend {
+            ops::Backend::Fuse => ops::new_ws(&self.mnt, wsn, base),
+            ops::Backend::Reflink => ops::reflink_new_ws(&self.home, &self.mnt, wsn, base),
+        }
+    }
+
+    pub fn rm_ws(&self, wsn: &str) -> anyhow::Result<()> {
+        match self.backend {
+            ops::Backend::Fuse => ops::rm_ws(&self.mnt, wsn),
+            ops::Backend::Reflink => ops::reflink_rm_ws(&self.home, &self.mnt, wsn),
+        }
+    }
+
+    pub fn snapshot(&self, wsn: &str, bname: &str, jj: Option<ops::JjMeta>) -> anyhow::Result<std::time::Duration> {
+        match self.backend {
+            ops::Backend::Fuse => ops::snapshot(&self.home, &self.mnt, wsn, bname, jj),
+            ops::Backend::Reflink => ops::reflink_snapshot(&self.home, &self.mnt, wsn, bname, jj),
+        }
+    }
+
+    pub fn import(&self, bname: &str, dir: &Path, consume: bool, jj: Option<ops::JjMeta>) -> anyhow::Result<()> {
+        match self.backend {
+            ops::Backend::Fuse => ops::import(&self.home, bname, dir, consume, jj, false),
+            ops::Backend::Reflink if consume => {
+                anyhow::bail!("--move is for the FUSE store; the reflink backend clones the checkout (no second copy on disk)")
+            }
+            ops::Backend::Reflink => ops::reflink_import(&self.home, bname, dir, jj, false),
+        }
+    }
+
+    /// `aivs.json` of a new workspace `name` from base `base`.
+    pub fn meta(&self, name: &str, base: &str) -> wc::Meta {
+        wc::Meta {
+            name: name.to_string(),
+            home: self.home.clone(),
+            mnt: self.mnt.clone(),
+            base: base.to_string(),
+            backend: match self.backend {
+                ops::Backend::Fuse => String::new(),
+                b => b.name().to_string(),
+            },
+        }
+    }
+
+    /// Git index for a new worktree at `wsdir` (`wsn`). FUSE: the base's shared index (the mount
+    /// reports the same stat data in every workspace). Reflink: one built from this clone's own
+    /// files (each clone has its own inodes and ctimes), in a temporary file that `gitwt::create`
+    /// hard-links; remove it afterwards with `drop_worktree_index`.
+    pub fn worktree_index(&self, base: &str, git_repo: &gix::Repository, rev: &str, wsn: &str) -> anyhow::Result<(PathBuf, gitwt::IndexStats)> {
+        let wsdir = self.mnt.join(wsn);
+        match self.backend {
+            ops::Backend::Fuse => gitwt::ensure_base_index(&self.home, base, git_repo, rev, &wsdir),
+            ops::Backend::Reflink => {
+                let (bytes, mut st) = gitwt::build_index(git_repo, rev, &wsdir)?;
+                let dir = self.home.join("tmp");
+                std::fs::create_dir_all(&dir)?;
+                let p = dir.join(format!("git-index-{}-{wsn}", std::process::id()));
+                std::fs::write(&p, &bytes)?;
+                st.bytes = bytes.len();
+                st.generated = true;
+                Ok((p, st))
+            }
+        }
+    }
+
+    pub fn drop_worktree_index(&self, p: Option<&Path>) {
+        if let (ops::Backend::Reflink, Some(p)) = (self.backend, p) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Error for a FUSE-only command run on a reflink repo.
+    fn fuse_only(&self, what: &str) -> Result<(), CommandError> {
+        if self.backend == ops::Backend::Reflink {
+            return Err(user_error(format!("`{what}` does not apply to the reflink backend (no daemon, no store)")));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
@@ -373,6 +470,18 @@ pub(crate) fn enabled(helper: &CommandHelper) -> bool {
 }
 
 pub(crate) fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandError> {
+    let backend = match helper.settings().get_string("aivs.backend") {
+        Ok(b) => ops::Backend::parse(&b).ok_or_else(|| user_error(format!("aivs.backend = {b:?}: expected \"fuse\" or \"reflink\"")))?,
+        Err(_) => ops::Backend::default_for_build(),
+    };
+    loc_for(helper, a, backend)
+}
+
+pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend) -> Result<Loc, CommandError> {
+    if backend == ops::Backend::Fuse && !ops::fuse_built() {
+        return Err(user_error("This repository uses the aivs FUSE backend, but this aivs binary was built without FUSE")
+            .hinted("macOS: install macFUSE and rebuild with `cargo build --release --features macfuse`."));
+    }
     let s = helper.settings();
     let repo = repo_path(helper);
     let repo_default = repo.as_ref().and_then(|r| r.parent()).map(|jj_dir| jj_dir.join("aivs"));
@@ -388,13 +497,17 @@ pub(crate) fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandErr
         .clone()
         .or_else(|| s.get_string("aivs.mnt").ok().map(|p| expand(&p)))
         .or_else(|| std::env::var_os("AIVS_MNT").map(PathBuf::from))
-        .unwrap_or_else(|| home.join("mnt"));
+        .unwrap_or_else(|| home.join(match backend {
+            ops::Backend::Fuse => "mnt",
+            ops::Backend::Reflink => "workspaces",
+        }));
     let mnt = std::fs::canonicalize(&mnt).unwrap_or(mnt);
     Ok(Loc {
         home,
         mnt,
         stable_name: s.get_string("aivs.stable-name").unwrap_or_else(|_| "ws".into()),
         daemon_args: s.get::<Vec<String>>("aivs.daemon-args").unwrap_or_default(),
+        backend,
     })
 }
 
@@ -424,7 +537,7 @@ pub(crate) fn release(ui: &Ui, loc: &Loc, aname: &str, git_admin: Option<PathBuf
         .map(|m| m.base)
         .filter(|b| !b.is_empty())
         .or_else(|| ws::read_ws_header(&ws::ws_header_path(&loc.home, aname)).ok().and_then(|h| h.base));
-    ops::rm_ws(&loc.mnt, aname).map_err(ae)?;
+    loc.rm_ws(aname).map_err(ae)?;
     writeln!(ui.status(), "Released aivs workspace {aname} ({})", loc.mnt.join(aname).display())?;
     if let Some(b) = base {
         if base::read_header(&loc.home, &b).map(|h| h.auto).unwrap_or(false) && ops::remove_base(&loc.home, &b).is_ok() {
@@ -718,7 +831,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     if am.value_source("sparse_patterns") == Some(clap::parser::ValueSource::CommandLine) {
         return Err(user_error("--sparse-patterns is not supported for aivs workspaces (they inherit the base's)"));
     }
-    let started = ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+    let started = loc.ensure_ready().map_err(ae)?;
     let old_wc = helper.workspace_helper(ui).await?;
     let repo = old_wc.repo().clone();
     // Git worktree, as upstream decides it: --colocate / --no-colocate, else colocated when the
@@ -780,7 +893,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
 
     // The aivs workspace: O(1), the base's files are visible immediately
     let t_ws = Instant::now();
-    ops::new_ws(&loc.mnt, &aname, &base_name).map_err(ae)?;
+    loc.new_ws(&aname, &base_name).map_err(ae)?;
     let t_ws = t_ws.elapsed();
     let wsdir = loc.mnt.join(&aname);
 
@@ -792,9 +905,9 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let mut git_note = String::new();
     let fast_git = git_backend.is_some() && parent_ids == [base_commit_id.clone()];
     if let Some(gb) = git_backend {
-        match gitwt::ensure_base_index(&loc.home, &base_name, &gb.git_repo(), &rev, &wsdir) {
+        match loc.worktree_index(&base_name, &gb.git_repo(), &rev, &aname) {
             Ok((p, st)) => {
-                if st.generated {
+                if st.generated && loc.backend == ops::Backend::Fuse {
                     git_note = format!(
                         ", git index for base {base_name} generated: {} entries, {} stat'ed, {} bytes",
                         st.entries, st.stat_ok, st.bytes
@@ -806,7 +919,8 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
         }
         if !fast_git {
             gitwt::create(gb.git_repo_path(), &wsdir, &aname, &rev, git_index.as_deref()).map_err(|e| {
-                let _ = ops::rm_ws(&loc.mnt, &aname);
+                loc.drop_worktree_index(git_index.as_deref());
+                let _ = loc.rm_ws(&aname);
                 ae(e.context("create the git worktree"))
             })?;
         }
@@ -816,7 +930,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let t_jj = Instant::now();
     *wc::PENDING.lock().unwrap() = Some(wc::Pending {
         template_tree_state: template,
-        meta: wc::Meta { name: aname.clone(), home: loc.home.clone(), mnt: loc.mnt.clone(), base: base_name.clone() },
+        meta: loc.meta(&aname, &base_name),
     });
     let init = Workspace::init_workspace_with_existing_repo(
         &wsdir,
@@ -833,7 +947,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let (new_workspace, repo) = match init {
         Ok(x) => x,
         Err(e) => {
-            let _ = ops::rm_ws(&loc.mnt, &aname);
+            let _ = loc.rm_ws(&aname);
             return Err(e.into());
         }
     };
@@ -862,9 +976,11 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     // Git worktree, part 2 (new `@` on the base commit): HEAD = base commit, index = the base's.
     if fast_git {
         let gb = jj_lib::git::get_git_backend(repo_for_git.store()).map_err(|e| user_error(e.to_string()))?;
-        gitwt::create(gb.git_repo_path(), &wsdir, &aname, &parent_ids_first.hex(), git_index.as_deref())
-            .map_err(|e| ae(e.context("create the git worktree")))?;
+        let r = gitwt::create(gb.git_repo_path(), &wsdir, &aname, &parent_ids_first.hex(), git_index.as_deref());
+        loc.drop_worktree_index(git_index.as_deref());
+        r.map_err(|e| ae(e.context("create the git worktree")))?;
     }
+    loc.drop_worktree_index(git_index.as_deref());
     if git_backend_used {
         // As upstream: keep the worktree from tracking jj's own files.
         std::fs::write(wsdir.join(".jj/.gitignore"), "/*\n")?;
@@ -910,7 +1026,7 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
     if let Some(bad) = names.iter().find(|n| !ops::valid_ws_name(n, &loc.stable_name)) {
         return Err(user_error(format!("Invalid aivs workspace name {bad:?}")));
     }
-    let started = ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+    let started = loc.ensure_ready().map_err(ae)?;
     let mut old_wc = helper.workspace_helper(ui).await?;
     let repo = old_wc.repo().clone();
     let flag = |id: &str| am.try_get_one::<bool>(id).ok().flatten() == Some(&true);
@@ -962,11 +1078,11 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
     let mut created: Vec<String> = vec![];
     let undo = |created: &[String]| {
         for n in created {
-            let _ = ops::rm_ws(&loc.mnt, n);
+            let _ = loc.rm_ws(n);
         }
     };
     for n in &names {
-        if let Err(e) = ops::new_ws(&loc.mnt, n, &base_name) {
+        if let Err(e) = loc.new_ws(n, &base_name) {
             undo(&created);
             return Err(ae(e));
         }
@@ -975,8 +1091,8 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
     let t_ws = t_ws.elapsed();
     let t_git0 = Instant::now();
     let mut git_index: Option<PathBuf> = None;
-    if let Some(gb) = &git_backend {
-        match gitwt::ensure_base_index(&loc.home, &base_name, &gb.git_repo(), &rev, &loc.mnt.join(&names[0])) {
+    if let Some(gb) = git_backend.as_ref().filter(|_| loc.backend == ops::Backend::Fuse) {
+        match loc.worktree_index(&base_name, &gb.git_repo(), &rev, &names[0]) {
             Ok((p, _)) => git_index = Some(p),
             Err(e) => writeln!(ui.warning_default(), "Could not prepare the base's git index ({e:#}); git will rebuild it")?,
         }
@@ -996,7 +1112,7 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         std::fs::create_dir(&state)?;
         *wc::PENDING.lock().unwrap() = Some(wc::Pending {
             template_tree_state: template.clone(),
-            meta: wc::Meta { name: n.to_string(), home: loc.home.clone(), mnt: loc.mnt.clone(), base: base_name.clone() },
+            meta: loc.meta(n, &base_name),
         });
         let wcopy = jj_lib::working_copy::WorkingCopyFactory::init_working_copy(
             &wc::AivsWorkingCopyFactory,
@@ -1079,7 +1195,21 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
     if let Some(gb) = &git_backend {
         for n in &names {
             let wsdir = loc.mnt.join(n);
-            gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, git_index.as_deref()).map_err(|e| ae(e.context("create the git worktree")))?;
+            if loc.backend == ops::Backend::Reflink {
+                // Per clone (own inodes and ctimes), see Loc::worktree_index.
+                let own = match loc.worktree_index(&base_name, &gb.git_repo(), &rev, n) {
+                    Ok((p, _)) => Some(p),
+                    Err(e) => {
+                        writeln!(ui.warning_default(), "Could not prepare the git index of {n} ({e:#}); git will rebuild it")?;
+                        None
+                    }
+                };
+                let r = gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, own.as_deref());
+                loc.drop_worktree_index(own.as_deref());
+                r.map_err(|e| ae(e.context("create the git worktree")))?;
+            } else {
+                gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, git_index.as_deref()).map_err(|e| ae(e.context("create the git worktree")))?;
+            }
             std::fs::write(wsdir.join(".jj/.gitignore"), "/*\n")?;
         }
     }
@@ -1118,7 +1248,7 @@ async fn snapshot_jj_ws(
     if base::base_path(&loc.home, &bname).exists() {
         return Err(user_error(format!("Base {bname} already exists")));
     }
-    ops::snapshot(&loc.home, &loc.mnt, from, &bname, Some(ops::JjMeta { rev, tree_state })).map_err(ae)?;
+    loc.snapshot(from, &bname, Some(ops::JjMeta { rev, tree_state })).map_err(ae)?;
     if base_name.is_none() {
         ops::set_base_auto(&loc.home, &bname).map_err(ae)?;
     }
@@ -1165,10 +1295,11 @@ async fn workspace_run(ui: &mut Ui, helper: &CommandHelper, a: RunArgs, shell: b
     let loc = loc(helper, &a.loc)?;
     let mode = a.mode.clone().or_else(|| std::env::var("AIVS_RUN_MODE").ok()).unwrap_or_else(|| "auto".into());
     let aivs_dir = loc.mnt.join(&a.name);
-    if !ops::is_mounted(&loc.mnt) && enabled(helper) {
-        ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+    let fuse = loc.backend == ops::Backend::Fuse;
+    if fuse && !ops::is_mounted(&loc.mnt) && enabled(helper) {
+        loc.ensure_ready().map_err(ae)?;
     }
-    if ops::is_mounted(&loc.mnt) && aivs_dir.is_dir() {
+    if fuse && ops::is_mounted(&loc.mnt) && aivs_dir.is_dir() {
         ui.finalize_pager();
         agent::restore_env_for_exec();
         return ops::reexec_enter(ops::Enter {
@@ -1231,7 +1362,7 @@ async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, 
     };
     if !aivs.is_empty() {
         // Before upstream's forget, which unlinks the workspaces' git worktrees (`.git` on the mount).
-        ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+        loc.ensure_ready().map_err(ae)?;
     }
     let aivs: Vec<(String, Option<PathBuf>)> = aivs.into_iter().map(|a| { let g = gitwt::admin_of(&loc.mnt.join(&a)); (a, g) }).collect();
     fallback(ui, helper, old).await?;
@@ -1263,7 +1394,7 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
     if targets.iter().any(|(n, _)| AsRef::<WorkspaceName>::as_ref(n) == wsc.workspace_name()) {
         return Err(user_error("Cannot remove the current workspace; run this from another workspace"));
     }
-    ops::ensure_daemon(&loc.home, &loc.mnt, &loc.daemon_args).map_err(ae)?;
+    loc.ensure_ready().map_err(ae)?;
     // Snapshot each workspace first, so tracked changes survive as a commit (as upstream does).
     for (_, a) in &targets {
         snapshot_workspace_at(ui, helper, &loc.mnt.join(a), false).await?;
@@ -1293,10 +1424,16 @@ async fn workspace_list_aivs(ui: &mut Ui, helper: &CommandHelper) -> Result<(), 
 }
 
 fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) -> Result<(), CommandError> {
-    let mounted = ops::is_mounted(&loc.mnt);
-    let daemon = ctl::ping(&loc.home);
     let mut out = ui.stdout();
     writeln!(out, "home:   {}", loc.home.display())?;
+    if loc.backend == ops::Backend::Reflink {
+        writeln!(out, "backend: reflink (no daemon); workspaces in {}", loc.mnt.display())?;
+    }
+    let (mounted, daemon) = match loc.backend {
+        ops::Backend::Fuse => (ops::is_mounted(&loc.mnt), ctl::ping(&loc.home)),
+        ops::Backend::Reflink => (false, None),
+    };
+    if loc.backend == ops::Backend::Fuse {
     writeln!(
         out,
         "mount:  {} ({})",
@@ -1307,6 +1444,7 @@ fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) ->
             (false, _) => "not mounted".into(),
         }
     )?;
+    }
     writeln!(out, "bases:")?;
     for b in base::list_bases(&loc.home).unwrap_or_default() {
         let h = base::read_header(&loc.home, &b).ok();
@@ -1337,6 +1475,37 @@ fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) ->
     Ok(())
 }
 
+/// `jj aivs verify` for the reflink backend: every base has its files and tree_state, every
+/// workspace header its directory and base.
+fn reflink_verify(ui: &mut Ui, loc: &Loc) -> Result<(), CommandError> {
+    let mut bad = vec![];
+    let bases = base::list_bases(&loc.home).unwrap_or_default();
+    for b in &bases {
+        if !ops::base_tree_dir(&loc.home, b).is_dir() {
+            bad.push(format!("base {b}: no files at {}", ops::base_tree_dir(&loc.home, b).display()));
+        }
+        if !base::tree_state_path(&loc.home, b).is_file() {
+            bad.push(format!("base {b}: no jj tree_state"));
+        }
+    }
+    let wss = ws::list_ws_headers(&loc.home).unwrap_or_default();
+    for w in &wss {
+        if !loc.mnt.join(&w.name).is_dir() {
+            bad.push(format!("workspace {}: no directory {}", w.name, loc.mnt.join(&w.name).display()));
+        }
+        if let Some(b) = &w.base {
+            if !bases.contains(b) {
+                bad.push(format!("workspace {}: base {b} is missing", w.name));
+            }
+        }
+    }
+    for l in &bad {
+        writeln!(ui.warning_default(), "{l}")?;
+    }
+    writeln!(ui.stdout(), "reflink: {} bases, {} workspaces, {} problems", bases.len(), wss.len(), bad.len())?;
+    if bad.is_empty() { Ok(()) } else { Err(user_error("verify found problems")) }
+}
+
 // ---------------------------------------------------------------- jj aivs ...
 
 async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(), CommandError> {
@@ -1347,12 +1516,38 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
     match cmd {
         AivsCmd::Overlap(a) => return Box::pin(overlap::cmd_overlap(ui, helper, a)).await,
         AivsCmd::Land(a) => return Box::pin(land::cmd_land(ui, helper, a)).await,
-        AivsCmd::Init { base: bname, consume, no_base, loc: la } => {
+        AivsCmd::Init { base: bname, consume, no_base, backend, loc: la } => {
             let mut wsc = helper.workspace_helper(ui).await?;
             if wsc.working_copy().name() == wc::NAME {
                 return Err(user_error("Run `jj aivs init` in a regular workspace (e.g. the main one)"));
             }
-            let loc = loc(helper, &la)?;
+            let configured = helper.settings().get_string("aivs.backend").ok().and_then(|b| ops::Backend::parse(&b));
+            let home = loc_for(helper, &la, ops::Backend::Reflink)?.home;
+            std::fs::create_dir_all(&home)?;
+            let backend = match (backend.as_str(), configured) {
+                ("auto", Some(b)) => b,
+                ("auto", None) => {
+                    let reflink_ok = cfg!(target_os = "macos") && crate::reflink::probe(&home).is_ok();
+                    if reflink_ok || !ops::fuse_built() { ops::Backend::Reflink } else { ops::Backend::Fuse }
+                }
+                (b, configured) => {
+                    let b = ops::Backend::parse(b).unwrap();
+                    if configured.is_some_and(|c| c != b) {
+                        return Err(user_error(format!(
+                            "aivs is already set up with the {} backend for this repo",
+                            configured.unwrap().name()
+                        )));
+                    }
+                    b
+                }
+            };
+            if backend == ops::Backend::Reflink {
+                crate::reflink::probe(&home).map_err(|e| {
+                    user_error(format!("The filesystem of {} does not support reflinks ({e})", home.display()))
+                        .hinted("Use `--backend fuse` (Linux, or macOS with macFUSE and a `--features macfuse` build).")
+                })?;
+            }
+            let loc = loc_for(helper, &la, backend)?;
             std::fs::create_dir_all(&loc.home)?;
             if !no_base {
                 if base::base_path(&loc.home, &bname).exists() {
@@ -1362,7 +1557,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     let rev = base_commit_for(ui, wsc.repo(), &id).await?;
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
-                    ops::import(&loc.home, &bname, &root, consume, Some(meta), false).map_err(ae)?;
+                    loc.import(&bname, &root, consume, Some(meta)).map_err(ae)?;
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
@@ -1400,6 +1595,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                 Ok(())
             };
             set("aivs.enabled", "true")?;
+            set("aivs.backend", backend.name())?;
             // Default `jj log`: not every agent's untouched working-copy commit (see §10).
             set("revset-aliases.'builtin_log()'", BUILTIN_LOG_AIVS)?;
             if la.home.is_some() {
@@ -1411,7 +1607,15 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             if bname != "main" {
                 set("aivs.default-base", &bname)?;
             }
-            writeln!(ui.status(), "aivs enabled: home {}, mount {}", loc.home.display(), loc.mnt.display())?;
+            match backend {
+                ops::Backend::Fuse => writeln!(ui.status(), "aivs enabled (fuse): home {}, mount {}", loc.home.display(), loc.mnt.display())?,
+                ops::Backend::Reflink => writeln!(
+                    ui.status(),
+                    "aivs enabled (reflink): home {}, workspaces in {}",
+                    loc.home.display(),
+                    loc.mnt.display()
+                )?,
+            }
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
         AivsCmd::Import { base: bname, dir, consume, no_jj, jj: _, loc: la } => {
@@ -1429,7 +1633,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             } else {
                 None
             };
-            ops::import(&loc.home, &bname, &dir, consume, meta, false).map_err(ae)?;
+            loc.import(&bname, &dir, consume, meta).map_err(ae)?;
         }
         AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, dir_cache, neg_ttl, passthrough, no_writeback, loc: la } => {
             let mut la = la;
@@ -1440,6 +1644,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                 std::fs::create_dir_all(m)?;
             }
             let loc = loc(helper, &la)?;
+            loc.fuse_only("jj aivs mount")?;
             let mut args: Vec<String> = loc.daemon_args.clone();
             let mut push = |k: &str, v: Option<String>| {
                 if let Some(v) = v {
@@ -1473,6 +1678,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         }
         AivsCmd::Umount { loc: la } => {
             let loc = loc(helper, &la)?;
+            loc.fuse_only("jj aivs umount")?;
             ops::umount(&loc.mnt).map_err(ae)?;
             writeln!(ui.status(), "Unmounted {}", loc.mnt.display())?;
         }
@@ -1483,12 +1689,12 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         }
         AivsCmd::New { ws: w, base: b, loc: la } => {
             let loc = loc(helper, &la)?;
-            let t = ops::new_ws(&loc.mnt, &w, &b).map_err(ae)?;
+            let t = loc.new_ws(&w, &b).map_err(ae)?;
             writeln!(ui.status(), "created {w} in {t:.1?}")?;
         }
         AivsCmd::Rm { ws: w, loc: la } => {
             let loc = loc(helper, &la)?;
-            ops::rm_ws(&loc.mnt, &w).map_err(ae)?;
+            loc.rm_ws(&w).map_err(ae)?;
             writeln!(ui.status(), "removed {w}")?;
         }
         AivsCmd::Run(a) => return workspace_run(ui, helper, a, false).await,
@@ -1499,12 +1705,20 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             if loc.mnt.join(&w).join(".jj/working_copy").is_dir() {
                 snapshot_jj_ws(ui, helper, &loc, &w, Some(&b)).await?;
             } else {
-                ops::snapshot(&loc.home, &loc.mnt, &w, &b, None).map_err(ae)?;
+                loc.snapshot(&w, &b, None).map_err(ae)?;
             }
             writeln!(ui.stdout(), "snapshot {w} -> base {b} in {:.1?}", t.elapsed())?;
         }
         AivsCmd::Gc { full, loc: la } => {
             let loc = loc(helper, &la)?;
+            if loc.backend == ops::Backend::Reflink {
+                writeln!(
+                    ui.status(),
+                    "Nothing to collect (reflink backend): removed workspaces and bases are deleted at once, \
+                     and the filesystem frees blocks no other clone shares"
+                )?;
+                return Ok(());
+            }
             let mnt = ops::is_mounted(&loc.mnt).then_some(loc.mnt.as_path());
             ops::gc(&loc.home, mnt, full).map_err(ae)?;
         }
@@ -1536,6 +1750,9 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         }
         AivsCmd::Verify { loc: la } => {
             let loc = loc(helper, &la)?;
+            if loc.backend == ops::Backend::Reflink {
+                return reflink_verify(ui, &loc);
+            }
             if ops::is_mounted(&loc.mnt) {
                 ops::flush(&loc.home, &loc.mnt).map_err(ae)?;
             }
@@ -1543,6 +1760,15 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         }
         AivsCmd::Du { paths, loc: la } => {
             let loc = loc(helper, &la)?;
+            if loc.backend == ops::Backend::Reflink {
+                writeln!(
+                    ui.status(),
+                    "Not available for the reflink backend: clones share blocks invisibly to du; \
+                     compare `df` before and after creating workspaces"
+                )?;
+                let _ = paths;
+                return Ok(());
+            }
             if ops::is_mounted(&loc.mnt) {
                 ops::flush(&loc.home, &loc.mnt).map_err(ae)?;
             }
