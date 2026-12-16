@@ -2172,27 +2172,73 @@ pub fn mount(home: &Path, mnt: &Path, opts: Opts) -> io::Result<()> {
     // macFUSE: no subtype; no AppleDouble `._*` files or `.DS_Store` writes from Finder, not
     // shown in Finder's sidebar. fuser serves a macFUSE session from one thread only.
     #[cfg(target_os = "macos")]
-    {
-        cfg.mount_options = vec![
-            MountOption::FSName("aivs".into()),
-            MountOption::NoAtime,
-            MountOption::CUSTOM("volname=aivs".into()),
-            MountOption::CUSTOM("noappledouble".into()),
-            MountOption::CUSTOM("nobrowse".into()),
-        ];
-        // Extra macFUSE options, comma-separated (e.g. `backend=fskit`).
-        if let Ok(extra) = std::env::var("AIVS_MACFUSE_OPTS") {
-            cfg.mount_options.extend(extra.split(',').filter(|o| !o.is_empty()).map(|o| MountOption::CUSTOM(o.to_string())));
-        }
+    let session = {
         let _ = opts.threads; // --threads has no effect here
         cfg.n_threads = Some(1);
-    }
+        let mut o = vec!["fsname=aivs", "noatime", "volname=aivs", "noappledouble", "nobrowse"].into_iter().map(String::from).collect::<Vec<_>>();
+        // Extra macFUSE mount options, comma-separated.
+        if let Ok(extra) = std::env::var("AIVS_MACFUSE_OPTS") {
+            o.extend(extra.split(',').filter(|x| !x.is_empty()).map(String::from));
+        }
+        let fd = macfuse::mount(mnt, &o)?;
+        Session::from_fd(AivsFs(sh.clone()), fd, SessionACL::Owner, cfg)?
+    };
+    #[cfg(not(target_os = "macos"))]
     let session = Session::new(AivsFs(sh.clone()), mnt, &cfg)?;
     let _ = sh.notifier.set(session.notifier());
     crate::ctl::serve(&sh)?;
     let r = session.run();
     crate::ctl::cleanup(&sh.home);
     r
+}
+
+/// macFUSE 5's libfuse has `fuse_mount_compat25` (what fuser's own mount calls) only as a stub
+/// that returns -1. Mount with `fuse_mount` instead and give fuser the device fd. Only the
+/// kernel-extension backend has one (`/dev/macfuseN`); FSKit mounts have no fd (-1).
+/// Untested: the kernel extension was not loaded on the machine this was written on.
+#[cfg(target_os = "macos")]
+mod macfuse {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct FuseArgs {
+        argc: c_int,
+        argv: *mut *mut c_char,
+        allocated: c_int,
+    }
+
+    unsafe extern "C" {
+        fn fuse_mount(mountpoint: *const c_char, args: *mut FuseArgs) -> *mut c_void;
+        fn fuse_chan_fd(ch: *mut c_void) -> c_int;
+    }
+
+    pub fn mount(mnt: &Path, opts: &[String]) -> io::Result<OwnedFd> {
+        let mp = CString::new(mnt.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let mut owned: Vec<CString> = vec![CString::new("aivs").unwrap()];
+        for o in opts {
+            owned.push(CString::new("-o").unwrap());
+            owned.push(CString::new(o.as_str()).map_err(io::Error::other)?);
+        }
+        let mut argv: Vec<*mut c_char> = owned.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+        let mut args = FuseArgs { argc: argv.len() as c_int, argv: argv.as_mut_ptr(), allocated: 0 };
+        // SAFETY: valid C strings that outlive the call; libfuse copies what it keeps. The channel
+        // is never freed: its fd is handed to fuser for the life of the process.
+        let ch = unsafe { fuse_mount(mp.as_ptr(), &mut args) };
+        let fd = if ch.is_null() { -1 } else { unsafe { fuse_chan_fd(ch) } };
+        if fd < 0 {
+            return Err(io::Error::other(
+                "macFUSE could not mount (no FUSE device). aivs needs macFUSE's kernel extension (its FSKit \
+                 backend has no device fd): allow it in System Settings > Privacy & Security (Apple Silicon: \
+                 first enable Reduced Security in Recovery) and reboot, or use the reflink backend",
+            ));
+        }
+        // SAFETY: an fd owned by the leaked channel, now owned by the session.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 /// Used by tests: whether `ino` encodes a workspace-local own node.
