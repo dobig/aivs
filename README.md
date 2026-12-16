@@ -45,6 +45,29 @@ are cached by the kernel (`git status` in a big repo at native speed; `--dir-cac
 
 `jj workspace add --plain <path>` makes a regular jj workspace; repos without `aivs.enabled` are untouched.
 
+## macOS
+
+`cargo build --release` works on a Mac with nothing extra installed (Apple Silicon and Intel). There,
+`jj aivs init` picks the **reflink backend**: the base is an APFS clone (`clonefile`) of the checkout
+and every workspace is a clone of the base, a plain directory at `.jj/aivs/workspaces/<name>`. No daemon
+and no macFUSE are involved. The flow above is the same (`init`, `workspace add/run/shell/forget/remove`,
+`st`/`commit`, `list --aivs`, `aivs snapshot`, `--from`, `--count`, `land`, `overlap`, colocated git
+worktrees). The differences:
+
+* `workspace run` runs in the workspace's own directory. There is no stable `<mnt>/ws` path, and
+  pid and ns modes don't exist.
+* Creating a workspace is O(files) in the kernel, but fast: about 160 ms for a built Rust project with
+  1.8 GB and 6.9k files in `target/`. Five such workspaces cost about 13 MB of real disk. A fresh
+  workspace's `cargo build` is a no-op, because clones keep mtimes.
+* `jj st` uses jj's normal scan (or Watchman, if `fsmonitor.backend` is set). There is no dirty set.
+* `aivs gc` and `du` have nothing to do (measure space with `df`); `mount` and `umount` don't apply.
+* `--backend fuse` needs a build with `--features macfuse` (macFUSE installed, `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`)
+  and macFUSE's **kernel extension**, which must be allowed by the user. That path is not tested yet.
+  See [docs/jj-dist.md §12](docs/jj-dist.md#12-macos-reflink-backend-optional-macfuse).
+
+Linux is unchanged: `auto` means FUSE there, and `--backend reflink` also works on btrfs, XFS
+(reflink=1) and bcachefs.
+
 ## For agents
 
 jj from an agent, script or CI job (no terminal, or `AIVS_AGENT=1`) never waits for a human:
@@ -61,6 +84,6 @@ Editors, diff/merge editors and the pager are off, errors are JSON with a fixed 
 and a workspace made stale by another agent is updated automatically without losing edits. `jj land` is
 safe when many agents land at once. Details, schemas and error codes: [docs/agent.md](docs/agent.md).
 
-Docs: [docs/agent.md](docs/agent.md) (agent mode, JSON, overlap, land); [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, hardening: gc, readdir cache, many workspaces, limitations);
+Docs: [docs/agent.md](docs/agent.md) (agent mode, JSON, overlap, land); [docs/jj-dist.md](docs/jj-dist.md) (design, upstream vs custom, tests, benchmarks, git colocation, hardening: gc, readdir cache, many workspaces, limitations, macOS);
 history: [phase 0](docs/phase0-findings.md), [phase 1](docs/phase1-results.md),
 [phase 1-ns](docs/phase1-ns-results.md).

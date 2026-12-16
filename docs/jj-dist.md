@@ -730,3 +730,115 @@ and lands again.
   reports everything written since the daemon started (`since-daemon-start`).
 * `overlap` still walks every workspace once, with an index query and a cache lookup each: about
   0.06 ms per workspace.
+
+## 12. macOS: reflink backend, optional macFUSE
+
+On macOS aivs builds without FUSE by default and makes workspaces with APFS clones. FUSE is opt-in
+(`--features macfuse`). Linux keeps FUSE always built and `auto` means FUSE, so nothing changes there.
+
+### Build
+
+| build | FUSE daemon | needs |
+|---|---|---|
+| `cargo build --release` (Linux) | yes (pure-Rust mount, fusermount3) | as before |
+| `cargo build --release` (macOS) | no | nothing |
+| `cargo build --release --features macfuse` (macOS) | yes | macFUSE (libfuse via pkg-config: `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`) |
+
+`build.rs` sets `cfg(aivs_fuse)` (Linux, or the `macfuse` feature). `src/sys.rs` holds the OS calls that
+differ:
+
+| Linux | macOS |
+|---|---|
+| `pipe2(O_CLOEXEC)` | `pipe` + `FD_CLOEXEC` |
+| `syncfs` | `fsync` |
+| `/proc/<pid>/stat` (ppid, start time) | `proc_pidinfo(PROC_PIDTBSDINFO)` |
+| `/proc/<pid>/environ` | `sysctl(KERN_PROCARGS2)` |
+| `/proc/self/mountinfo` | `getfsstat(MNT_NOWAIT)` |
+| `fusermount3 -u` | `umount` |
+
+ns mode (user and mount namespaces) is Linux-only. Elsewhere the probe fails at once, so `auto` is pid
+mode and `--mode ns` is refused.
+
+### Backends
+
+`jj aivs init --backend auto|fuse|reflink` writes `aivs.backend` to the repo config. `auto` means reflink on
+macOS when the filesystem can clone, otherwise fuse; on Linux it means fuse. A repo without the key
+(made before this setting existed) uses fuse wherever FUSE is built.
+
+| | **reflink** (macOS default) | **fuse** |
+|---|---|---|
+| base | `<home>/bases/<name>.tree`: a CoW clone of the checkout (no `.jj`/`.git`); `--move` not needed | content-addressed store |
+| workspace | `<home>/workspaces/<name>`: a plain directory, one `clonefile(2)` of the base directory (Linux: per-file FICLONE) | `<home>/mnt/<name>` on the FUSE mount |
+| creation | O(files), in the kernel | O(1) |
+| space | shared copy-on-write by APFS; a written file's blocks diverge | shared through the store |
+| daemon | none | yes (auto-started) |
+| `jj st` | jj's full scan (or Watchman with `fsmonitor.backend`); `tree_state` adopted from the base as in §1 | dirty set from the daemon |
+| `workspace run/shell` | in `<home>/workspaces/<name>`; **no stable path** | at `<mnt>/ws` (ns or pid mode) |
+| git worktree | yes; its index is built per clone (clones have their own inodes and ctimes) | yes; one index per base, hard-linked |
+| `aivs snapshot`, `--from` | clone of the workspace becomes a base | store snapshot |
+| `aivs gc` / `du` | nothing to do / use `df` | store gc / usage |
+| `aivs verify` | bases have files and a tree_state; workspaces have a directory and an existing base | store integrity |
+| `aivs mount/umount` | refused | daemon |
+| `aivs overlap` | committed changes only (no live dirty set) | live + committed |
+
+Adopting the base's `tree_state` also works for clones: `clonefile` keeps each file's mtime and size, so
+after `jj workspace add` the first `jj st` reports a clean working copy without rewriting anything
+(`tests/reflink-backend.sh` checks this). `git status` is clean too.
+
+### Measurements (Apple Silicon, macOS 26, APFS)
+
+The project was this repository (Rust, built on jj-cli 0.48), cloned to `/tmp` with
+`target/release` built in place: 6,894 files, 1.8 GB.
+
+| step | result |
+|---|---|
+| `jj aivs init` (clone checkout → base, file by file) | 1.03 s, +2.5 MB on disk (`df`) |
+| `jj workspace add wsN`, N = 1..5 | 156–177 ms each: directory `clonefile` 69–85 ms, jj 73–82 ms, git index 1–2 ms |
+| disk for 5 workspaces (`df` before/after) | **+13.2 MB** (`du` reports 9.1 GB) |
+| first `jj st` in a new workspace | 30 ms, clean; then 10–20 ms |
+| `git status` in a new workspace | 10 ms, clean |
+| `cargo build --release` in a new workspace | **no-op** (0.55 s, nothing compiled, +0 MB) |
+| edit one file, `cargo build --release` | 50.5 s (only the `aivs` crate; 54 s in the base checkout), +62 MB |
+
+Cargo's fingerprints survive the path change because they use the mtimes, which the clone keeps.
+Dep-info paths are relative for files in the package. A copy of the same checkout with *new* mtimes
+(`git clone`) recompiles the local crate once. Outputs that embed absolute paths (`OUT_DIR`, debug info,
+`tsbuildinfo`) still name the base's path. Cargo rebuilds a crate whose tracked env (`env!`) changed;
+other tools may not.
+
+Test: `tests/reflink-backend.sh` (32 checks: init, add, mtimes, clean `st`/`git status`, run, edits,
+isolation between workspaces and from the base, commit, list, snapshot, `--base`, `--from`, `--count`, verify,
+gc, mount refused, forget, remove with snapshot, base rm refused while in use, land) passes on macOS.
+`cargo test --release`: 8/8. The Linux-only suites (`jj-aivs`, `isolation`, `gc-safety`, `git-coloc`,
+`dircache`, `oplog`, `agent-native`, `fuse-integration`) need fusermount3, `/proc` and an installed
+`~/.local/bin/aivs`; they were not run on macOS. The Linux build was type-checked
+(`cargo check --target x86_64-unknown-linux-gnu`, with and without `--tests`) but not run.
+
+### macFUSE (optional): untested
+
+* macFUSE 5's libfuse has `fuse_mount_compat25` only as a stub that returns -1. fuser's own macOS mount
+  calls exactly that, so the daemon mounts with `fuse_mount()` and passes `fuse_chan_fd()` to
+  `fuser::Session::from_fd`.
+* Only macFUSE's **kernel-extension** backend provides a device fd. FSKit mounts (`backend=fskit`) have
+  none (fd -1), and fuser can't serve them. The kernel extension has to be allowed by the user: on Apple
+  Silicon, enable Reduced Security in Recovery, then allow the macFUSE extension in System Settings >
+  Privacy & Security, then reboot. On the development Mac it is not loaded
+  (`mount_macfuse: the file system is not available`), so the FUSE path on macOS **compiles but was not
+  run**. The daemon fails with that hint.
+* Expected limits once it mounts: one FUSE thread (fuser supports only one outside Linux); mount options
+  `volname=aivs,noappledouble,nobrowse,noatime` (more with `AIVS_MACFUSE_OPTS`); pid mode only, with the
+  caller's workspace read from its environment by `sysctl(KERN_PROCARGS2)`; `--dir-cache perws`.
+
+### Limitations (macOS)
+
+* No stable path with the reflink backend. Each workspace has its own absolute path, so caches keyed on
+  absolute paths (rustc incremental for path-dependent crates, `tsbuildinfo`) are per workspace.
+* Workspace creation is O(files). In-kernel cloning costs about 10 µs per file here, so 100k files
+  take about 1 s.
+* `jj st` scans the whole tree, at the same cost as upstream jj. Set `fsmonitor.backend = "watchman"` for
+  big repos.
+* `aivs overlap` sees committed changes only.
+* The checkout, its base and its workspaces must be on one APFS volume (`.jj/aivs` by default). `init`
+  checks that `aivs.home` can clone. If `--home` is on another volume than the checkout, importing
+  the base fails with a clone error (`EXDEV`).
+
