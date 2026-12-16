@@ -1,7 +1,8 @@
 //! aivs operations (store, daemon, workspaces), independent of the jj CLI.
 
 use crate::store::{self, Hash, Place, Store};
-use crate::{base, fs, nsrun, reflink, tree, ws};
+use crate::fsopts as fs;
+use crate::{base, nsrun, reflink, tree, ws};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,11 +15,7 @@ pub fn default_home() -> PathBuf {
 }
 
 pub fn setxattr(path: &Path, name: &str, val: &str) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    let n = std::ffi::CString::new(name).unwrap();
-    let r = unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), val.as_ptr() as *const _, val.len(), 0) };
-    if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    crate::sys::setxattr(path, name, val.as_bytes())
 }
 
 /// Metadata of a jj checkout that a base is imported from.
@@ -66,7 +63,11 @@ pub fn mount(home: &Path, mnt: &Path, opts: fs::Opts) -> Result<()> {
     let _running = flock(&home.join("daemon.lock"), false)?
         .with_context(|| format!("another aivs daemon is already running for {}", home.display()))?;
     eprintln!("aivs: mounting {} with {opts:?}", mnt.display());
-    fs::mount(home, mnt, opts)?;
+    #[cfg(aivs_fuse)]
+    crate::fs::mount(home, mnt, opts)?;
+    #[cfg(not(aivs_fuse))]
+    bail!("this aivs binary was built without FUSE support (macOS: rebuild with `--features macfuse`; {opts:?})");
+    #[allow(unreachable_code)]
     Ok(())
 }
 
@@ -104,13 +105,7 @@ pub fn mount_opts(flags: &HashMap<String, String>) -> fs::Opts {
 
 /// Is `mnt` an aivs FUSE mount (in this mount namespace)?
 pub fn is_mounted(mnt: &Path) -> bool {
-    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else { return false };
-    let want = mnt.to_string_lossy().replace(' ', "\\040");
-    mi.lines().any(|l| {
-        let f: Vec<&str> = l.split(' ').collect();
-        let sep = f.iter().position(|x| *x == "-");
-        f.get(4) == Some(&want.as_str()) && sep.and_then(|i| f.get(i + 1)) == Some(&"fuse.aivs")
-    })
+    crate::sys::is_aivs_mount(mnt)
 }
 
 /// Make sure a daemon serves `home` at `mnt`, starting one in the background if needed.
@@ -181,14 +176,7 @@ fn flock(path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
 }
 
 pub fn umount(mnt: &Path) -> Result<()> {
-    for prog in ["fusermount3", "fusermount"] {
-        match std::process::Command::new(prog).arg("-u").arg(mnt).status() {
-            Ok(s) if s.success() => return Ok(()),
-            Ok(s) => bail!("{prog} -u {} failed ({s})", mnt.display()),
-            Err(_) => continue,
-        }
-    }
-    bail!("neither fusermount3 nor fusermount found")
+    crate::sys::fuse_umount(mnt)
 }
 
 /// Create a (raw) aivs workspace `<mnt>/<ws>` bound to base `base`.
@@ -256,6 +244,8 @@ pub fn enter_exec(e: Enter) -> Result<()> {
     let quiet = std::env::var_os("AIVS_QUIET").is_some();
     let mode = match want {
         "pid" => "pid",
+        // No namespaces outside Linux: pid mode is the mode there, not a fallback worth a warning.
+        "auto" if !cfg!(target_os = "linux") => "pid",
         "ns" | "auto" => match nsrun::enter(&src, &stable) {
             Ok(()) => "ns",
             Err(err) if want == "ns" => bail!("namespace mode failed: {err}. {}", nsrun::hint(&err)),

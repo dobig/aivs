@@ -2,6 +2,9 @@
 //! copy-on-write workspaces (see docs/jj-dist.md). Install it as `jj` (a symlink to the aivs
 //! binary keeps the AppArmor profile, which attaches to the binary's real path).
 
+// Without FUSE (macOS default build) parts of the daemon-side modules are unused.
+#![cfg_attr(not(aivs_fuse), allow(dead_code))]
+
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -9,7 +12,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod agent;
 mod base;
 mod ctl;
+#[cfg(aivs_fuse)]
 mod fs;
+mod fsopts;
 mod gitwt;
 mod jjext;
 mod jsonout;
@@ -20,6 +25,7 @@ mod overlap;
 mod ops;
 mod reflink;
 mod store;
+mod sys;
 mod tree;
 mod wc;
 mod ws;

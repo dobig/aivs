@@ -204,7 +204,7 @@ pub fn parse_token(s: &str) -> Option<(u64, u64)> {
 fn syncfs(dir: &Path) {
     use std::os::fd::AsRawFd;
     if let Ok(f) = std::fs::File::open(dir) {
-        unsafe { libc::syncfs(f.as_raw_fd()) };
+        crate::sys::syncfs(f.as_raw_fd());
     }
 }
 

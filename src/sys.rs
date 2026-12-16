@@ -1,0 +1,198 @@
+//! Small platform layer: the few OS calls that differ between Linux and macOS.
+//!
+//! Linux behaviour is exactly what the callers did before (pipe2, syncfs, /proc). macOS uses
+//! the BSD equivalents (pipe + FD_CLOEXEC, fsync, sysctl, getfsstat).
+
+use std::io;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+fn cpath(p: &Path) -> std::ffi::CString {
+    std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap()
+}
+
+/// `pipe2(O_CLOEXEC)`; on macOS pipe + FD_CLOEXEC on both ends (no pipe2 there).
+pub fn pipe_cloexec() -> io::Result<[RawFd; 2]> {
+    let mut fds = [0 as RawFd; 2];
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscall into an array we own.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: plain syscalls on fds we own.
+        unsafe {
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in fds {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok(fds)
+}
+
+/// Flush the file system of `fd` (Linux: syncfs). macOS has no syncfs; fsync on the directory
+/// makes macFUSE flush the dirty pages of the mount it belongs to (FUSE_FSYNC); the writeback
+/// of files is pushed by the kernel before close anyway.
+pub fn syncfs(fd: RawFd) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: syscall on a borrowed fd.
+    unsafe {
+        libc::syncfs(fd);
+    }
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: syscall on a borrowed fd.
+    unsafe {
+        libc::fsync(fd);
+    }
+}
+
+pub fn setxattr(path: &Path, name: &str, val: &[u8]) -> io::Result<()> {
+    let p = cpath(path);
+    let n = std::ffi::CString::new(name).unwrap();
+    #[cfg(target_os = "linux")]
+    // SAFETY: valid C strings and buffer.
+    let r = unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), val.as_ptr() as *const _, val.len(), 0) };
+    #[cfg(target_os = "macos")]
+    // SAFETY: valid C strings and buffer.
+    let r = unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), val.as_ptr() as *const _, val.len(), 0, 0) };
+    if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// (ppid, start time) of a process. Linux: /proc/<pid>/stat (start time in clock ticks);
+/// macOS: proc_pidinfo PROC_PIDTBSDINFO (start time in µs). Only compared for equality.
+#[cfg(target_os = "linux")]
+pub fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &s[s.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split(' ').collect();
+    // after "comm": state(0) ppid(1) ... starttime is field 22 overall => index 19 here
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+pub fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    // SAFETY: proc_bsdinfo is plain data; proc_pidinfo fills at most its size.
+    let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let r = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, &mut bi as *mut _ as *mut _, size) };
+    if r != size {
+        return None;
+    }
+    Some((bi.pbi_ppid, bi.pbi_start_tvsec * 1_000_000 + bi.pbi_start_tvusec))
+}
+
+/// The value of environment variable `key` in process `pid` (same user), if set.
+#[cfg(target_os = "linux")]
+pub fn proc_env(pid: u32, key: &str) -> Option<Vec<u8>> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    find_env(env.split(|&b| b == 0), key)
+}
+
+/// macOS: sysctl KERN_PROCARGS2 = argc, exec path, padding NULs, argv[argc], envp.
+/// This is the environment the process was exec'd with (as /proc/<pid>/environ on Linux).
+#[cfg(target_os = "macos")]
+pub fn proc_env(pid: u32, key: &str) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut len: libc::size_t = 0;
+    // SAFETY: size query, then fill a buffer of that size.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut _, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let mut rest = &buf[4..];
+    // exec path
+    let end = rest.iter().position(|&b| b == 0)?;
+    rest = &rest[end..];
+    let skip = rest.iter().position(|&b| b != 0)?;
+    rest = &rest[skip..];
+    let mut it = rest.split(|&b| b == 0);
+    for _ in 0..argc {
+        it.next()?;
+    }
+    find_env(it.take_while(|kv| !kv.is_empty()), key)
+}
+
+fn find_env<'a>(it: impl Iterator<Item = &'a [u8]>, key: &str) -> Option<Vec<u8>> {
+    let mut pre = key.as_bytes().to_vec();
+    pre.push(b'=');
+    for kv in it {
+        if let Some(v) = kv.strip_prefix(&pre[..]) {
+            return Some(v.to_vec());
+        }
+    }
+    None
+}
+
+/// Is `mnt` an aivs FUSE mount (in this mount namespace)?
+#[cfg(target_os = "linux")]
+pub fn is_aivs_mount(mnt: &Path) -> bool {
+    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else { return false };
+    let want = mnt.to_string_lossy().replace(' ', "\\040");
+    mi.lines().any(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        let sep = f.iter().position(|x| *x == "-");
+        f.get(4) == Some(&want.as_str()) && sep.and_then(|i| f.get(i + 1)) == Some(&"fuse.aivs")
+    })
+}
+
+/// macOS: getfsstat(MNT_NOWAIT) (never blocks on a hung mount): a macFUSE mount at `mnt`
+/// whose source is `aivs` (fsname).
+#[cfg(target_os = "macos")]
+pub fn is_aivs_mount(mnt: &Path) -> bool {
+    fn cs(b: &[libc::c_char]) -> &[u8] {
+        // SAFETY: c_char and u8 have the same layout.
+        let b = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) };
+        &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+    }
+    // /tmp etc. are symlinks on macOS (/private/tmp); the kernel reports the resolved path.
+    let want = std::fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf());
+    let want = want.as_os_str().as_bytes();
+    // SAFETY: size query, then fill a buffer of that many entries.
+    let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if n <= 0 {
+        return false;
+    }
+    let cap = n as usize + 8;
+    let mut v: Vec<libc::statfs> = Vec::with_capacity(cap);
+    let n = unsafe { libc::getfsstat(v.as_mut_ptr(), (cap * std::mem::size_of::<libc::statfs>()) as libc::c_int, libc::MNT_NOWAIT) };
+    if n <= 0 {
+        return false;
+    }
+    unsafe { v.set_len(n as usize) };
+    v.iter().any(|s| {
+        let ty = cs(&s.f_fstypename);
+        cs(&s.f_mntonname) == want && (ty.starts_with(b"macfuse") || ty.starts_with(b"osxfuse")) && cs(&s.f_mntfromname) == b"aivs"
+    })
+}
+
+/// Unmount a FUSE mount we own, without root.
+pub fn fuse_umount(mnt: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    let progs: &[(&str, &[&str])] = &[("fusermount3", &["-u"]), ("fusermount", &["-u"])];
+    // macFUSE mounts can be unmounted by their owner with umount(8); diskutil as a fallback.
+    #[cfg(not(target_os = "linux"))]
+    let progs: &[(&str, &[&str])] = &[("/sbin/umount", &[]), ("/usr/sbin/diskutil", &["unmount"])];
+    for (prog, args) in progs {
+        match std::process::Command::new(prog).args(*args).arg(mnt).status() {
+            Ok(s) if s.success() => return Ok(()),
+            Ok(s) => anyhow::bail!("{prog} {} {} failed ({s})", args.join(" "), mnt.display()),
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!("no unmount helper found ({})", progs.iter().map(|p| p.0).collect::<Vec<_>>().join(", "))
+}

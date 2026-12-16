@@ -107,7 +107,7 @@ pub fn ensure_base_index(
     stats.generated = true;
     let root = home.join("store");
     // Shared import lock: gc (exclusive, non-blocking) skips while the object is not yet named.
-    let _lock = crate::fs::import_lock_at(&root, true)?;
+    let _lock = crate::fsopts::import_lock_at(&root, true)?;
     let h = store::hash_bytes(&bytes);
     let dst = loose_path(home, &h);
     if !dst.is_file() {

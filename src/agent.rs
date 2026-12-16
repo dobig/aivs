@@ -161,12 +161,9 @@ static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 /// Until the command is dispatched, stderr goes to a buffer: if the CLI fails before that
 /// (bad arguments, bad config), the text becomes a JSON error.
 fn capture_stderr() {
-    let mut fds = [0 as RawFd; 2];
+    let Ok(fds) = crate::sys::pipe_cloexec() else { return };
     // SAFETY: plain fd syscalls on fds we own.
     unsafe {
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-            return;
-        }
         let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
         if saved < 0 || libc::dup2(fds[1], 2) < 0 {
             libc::close(fds[0]);
@@ -232,12 +229,9 @@ pub fn capture_fds() -> Option<FdCapture> {
     let mut bufs: Vec<Arc<Mutex<Vec<u8>>>> = vec![];
     let mut done: Vec<Arc<AtomicBool>> = vec![];
     for (i, fd) in [1, 2].into_iter().enumerate() {
-        let mut fds = [0 as RawFd; 2];
+        let fds = crate::sys::pipe_cloexec().ok()?;
         // SAFETY: plain fd syscalls on fds we own.
         unsafe {
-            if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-                return None;
-            }
             saved[i] = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
             libc::dup2(fds[1], fd);
             libc::close(fds[1]);
@@ -332,7 +326,7 @@ fn reexec_with_blocked_tools() {
     // before it, so ours must come last to survive.
     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.splice(at..at, [format!("--config=ui.diff-editor={BLOCKED_TOOL}").into(), format!("--config=ui.merge-editor={BLOCKED_TOOL}").into()]);
-    let mut c = std::process::Command::new("/proc/self/exe");
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into()));
     c.arg0(argv0).args(args).env(REEXEC_ENV, "1");
     let e = c.exec();
     eprintln!("aivs: re-exec failed ({e}); continuing");
