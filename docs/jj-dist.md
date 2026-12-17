@@ -1056,7 +1056,7 @@ What remains in a2's dependency change with reuse is the `aivs` crate itself: in
 first compile in a workspace can't use the cache from the base's path. The `df` numbers for a2 in
 the *off* run are too low (outside activity); the dedup estimate shows what was duplicated.
 
-Correctness: `tests/reflink-cargo.sh` (43 checks, passes on macOS) uses a synthetic project with a
+Correctness: `tests/reflink-cargo.sh` (44 checks, passes on macOS) uses a synthetic project with a
 `file://` git dependency whose build script writes code into `OUT_DIR` and which has an
 `option_env!`. It checks:
 * the config is written outside the workspaces; `jj st` and `git status` are clean in the main
@@ -1074,6 +1074,33 @@ Correctness: `tests/reflink-cargo.sh` (43 checks, passes on macOS) uses a synthe
 (6 new unit tests: argument and dep-info parsing, path normalization, `ar` member names, config
 install/remove). In all three benchmark runs the binaries ran and `jj st` and `git status` showed
 only the intended edits.
+
+Concurrency: `tests/reflink-cargo-concurrent.sh` builds many workspaces at once. Its project uses
+vendored crates.io dependencies (serde with derive, serde_json, itoa, memchr; made once with
+`cargo vendor --offline`) and two `file://` git crates (`dep`, with a build script, an
+`option_env!`, a feature and a v2 branch; `mid`, which depends on it). The reference is a second
+repository with `aivs.cargo.reuse=false`, one workspace for each of the 6 dependency states: base,
+a feature, another version (git branch), a `[patch]` path dependency, an `option_env!` variable,
+and a build-script variable. Each scenario runs `ITER` rounds with `NWS` workspaces (default 2 × 6,
+about 4 min; `STRESS=1`: 5 × 8):
+1. clean `cargo build` in all workspaces at once;
+2. the workspaces in different dependency states at once, rotating every round;
+3. a donor cleans and rebuilds (`cargo clean -p`, other states) while another donor is
+   `jj workspace forget`-ten during the builds;
+4. `cargo build`, `cargo test --no-run` and `cargo check` at once in one workspace;
+5. `jj aivs dedup` in a loop plus `dedup --watch` during the builds;
+6. builds interrupted with SIGINT to the process group (Ctrl-C) at random moments, then rebuilt.
+
+After each round, every workspace's binary must print the expected line for *its* state; every
+dependency rlib, rmeta and dylib must be byte-identical to the reference for that state; a rebuild
+must be a no-op; and `cargo test` must pass. At the end, every record and `dedup-index.json` must
+parse, list outputs with the recorded size and mtime, and no temporary files may be left. The
+`AIVS_RUSTC_DEBUG` logs must show reuse in every scenario, so a pass can't come from compiling
+everything. Scenario 6 found that an interrupted reuse left `.aivs-tmp.*` files behind. Now the
+wrapper removes its own leftovers from the unit's directory before running the unit (cargo's build
+lock means no other wrapper is working there). It also removes the unit's own record before
+replacing its outputs. Results: default 95/95 in 217 s; stress 203/203 in 840 s, with about 160
+units reused per round of 8 builds (load average 25–37 from other jobs on a 28-core machine).
 
 **Limits**
 
