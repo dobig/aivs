@@ -196,3 +196,90 @@ pub fn fuse_umount(mnt: &Path) -> anyhow::Result<()> {
     }
     anyhow::bail!("no unmount helper found ({})", progs.iter().map(|p| p.0).collect::<Vec<_>>().join(", "))
 }
+
+/// What the processes we can inspect have open: the (dev, inode) of every open file (vnode fds),
+/// and each process's working directory. macOS: libproc (`proc_listallpids`, `PROC_PIDLISTFDS`,
+/// `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDVNODEPATHINFO`). Processes of other users can't be
+/// inspected without root and are counted in `hidden`. Memory mappings are not included.
+#[cfg(target_os = "macos")]
+#[derive(Default, Debug)]
+pub struct ProcFiles {
+    pub open: std::collections::HashSet<(u32, u64)>,
+    pub cwds: Vec<(i32, std::path::PathBuf)>,
+    pub hidden: usize,
+}
+
+#[cfg(target_os = "macos")]
+pub fn proc_files() -> ProcFiles {
+    use std::os::unix::ffi::OsStrExt as _;
+    #[repr(C)]
+    struct ProcFileinfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+    #[repr(C)]
+    struct VnodeFdinfoWithPath {
+        pfi: ProcFileinfo,
+        pvip: libc::vnode_info_path,
+    }
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    fn path_of(p: &[[libc::c_char; 32]; 32]) -> std::path::PathBuf {
+        // SAFETY: a [[c_char; 32]; 32] is 1024 contiguous bytes.
+        let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 1024) };
+        let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b))
+    }
+    let mut out = ProcFiles::default();
+    let me = std::process::id() as i32;
+    // SAFETY: size query, then fill; the buffer has room for `n + 64` pids.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return out;
+    }
+    let mut pids = vec![0 as libc::pid_t; n as usize + 64];
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut _, (pids.len() * 4) as libc::c_int) };
+    pids.truncate(n.max(0) as usize);
+    for &pid in &pids {
+        if pid <= 0 || pid == me {
+            continue;
+        }
+        // SAFETY: plain data, filled up to its size.
+        let mut vp: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let r = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut vp as *mut _ as *mut _, sz) };
+        if r != sz {
+            out.hidden += 1;
+            continue;
+        }
+        out.cwds.push((pid, path_of(&vp.pvi_cdir.vip_path)));
+        let need = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            continue;
+        }
+        let cap = need as usize / std::mem::size_of::<libc::proc_fdinfo>() + 16;
+        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
+        let got = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr() as *mut _, (cap * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int)
+        };
+        if got <= 0 {
+            continue;
+        }
+        unsafe { fds.set_len(got as usize / std::mem::size_of::<libc::proc_fdinfo>()) };
+        for fd in &fds {
+            if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            let mut vi: VnodeFdinfoWithPath = unsafe { std::mem::zeroed() };
+            let sz = std::mem::size_of::<VnodeFdinfoWithPath>() as libc::c_int;
+            let r = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &mut vi as *mut _ as *mut _, sz) };
+            if r == sz {
+                let st = &vi.pvip.vip_vi.vi_stat;
+                out.open.insert((st.vst_dev, st.vst_ino));
+            }
+        }
+    }
+    out
+}
