@@ -647,6 +647,10 @@ impl<'a> Pass<'a> {
                     Ok(()) => {
                         self.report.replaced += 1;
                         g.replace.push(m.path.clone());
+                        // The new inode has the same content: no re-hash next time.
+                        if let Ok(st) = lstat(&m.path) {
+                            self.cache.put(&st, g.hash.clone());
+                        }
                     }
                     Err(Skip(why)) => {
                         self.report.skip(&m.path, why);
