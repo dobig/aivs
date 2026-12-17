@@ -287,10 +287,13 @@ enum AivsCmd {
         #[command(flatten)]
         loc: LocArgs,
     },
-    /// Mark & sweep now (the daemon also does it automatically)
+    /// Mark & sweep now (the daemon also does it automatically). Reflink backend: `aivs dedup`
     Gc {
         #[arg(long)]
         full: bool,
+        /// Reflink backend: don't run `jj aivs dedup`
+        #[arg(long)]
+        no_dedup: bool,
         #[command(flatten)]
         loc: LocArgs,
     },
@@ -307,6 +310,9 @@ enum AivsCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// [reflink, macOS] Make identical files in bases and workspaces share their blocks again
+    /// (replaces duplicates with APFS clones; never hard links)
+    Dedup(DedupArgs),
     /// Prove the dedup invariant; report logical vs physical size
     Verify {
         #[command(flatten)]
@@ -332,6 +338,29 @@ enum AivsCmd {
     ReflinkProbe { dir: PathBuf },
     #[command(hide = true)]
     ReflinkClone { src: PathBuf, dst: PathBuf },
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct DedupArgs {
+    /// Only report what would be replaced (groups, bytes reclaimable)
+    #[arg(long)]
+    dry_run: bool,
+    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 16K)
+    #[arg(long, value_name = "SIZE")]
+    min_size: Option<String>,
+    /// Leave files whose data or metadata changed within this many seconds alone
+    /// (default: `aivs.dedup.quiet-period`, else 30)
+    #[arg(long, value_name = "SECONDS")]
+    quiet_period: Option<f64>,
+    /// Also replace files in workspaces where some process has its working directory
+    /// (files open in any process are still skipped)
+    #[arg(long)]
+    include_busy: bool,
+    /// List every replaced group (default: the 20 largest)
+    #[arg(long)]
+    all: bool,
+    #[command(flatten)]
+    loc: LocArgs,
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -1709,7 +1738,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             }
             writeln!(ui.stdout(), "snapshot {w} -> base {b} in {:.1?}", t.elapsed())?;
         }
-        AivsCmd::Gc { full, loc: la } => {
+        AivsCmd::Gc { full, no_dedup, loc: la } => {
             let loc = loc(helper, &la)?;
             if loc.backend == ops::Backend::Reflink {
                 writeln!(
@@ -1717,6 +1746,10 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     "Nothing to collect (reflink backend): removed workspaces and bases are deleted at once, \
                      and the filesystem frees blocks no other clone shares"
                 )?;
+                if !no_dedup {
+                    let a = DedupArgs { loc: la, ..Default::default() };
+                    return dedup_cmd(ui, helper, &loc, &a, true);
+                }
                 return Ok(());
             }
             let mnt = ops::is_mounted(&loc.mnt).then_some(loc.mnt.as_path());
@@ -1747,6 +1780,10 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                 st.index_links,
                 st.ms
             )?;
+        }
+        AivsCmd::Dedup(a) => {
+            let loc = loc(helper, &a.loc)?;
+            return dedup_cmd(ui, helper, &loc, &a, false);
         }
         AivsCmd::Verify { loc: la } => {
             let loc = loc(helper, &la)?;
@@ -1790,5 +1827,107 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::ReflinkProbe { dir } => ops::reflink_probe(&dir),
         AivsCmd::ReflinkClone { src, dst } => ops::reflink_clone(&src, &dst).map_err(ae)?,
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- dedup (reflink)
+
+#[cfg(target_os = "macos")]
+fn dedup_opts(helper: &CommandHelper, a: &DedupArgs) -> Result<crate::dedup::Opts, CommandError> {
+    let s = helper.settings();
+    let mut o = crate::dedup::Opts { dry_run: a.dry_run, include_busy: a.include_busy, ..Default::default() };
+    let min = a.min_size.clone().or_else(|| s.get_string("aivs.dedup.min-size").ok()).or_else(|| s.get_int("aivs.dedup.min-size").ok().map(|v| v.to_string()));
+    if let Some(m) = min {
+        o.min_size = oplog::parse_size(&m).ok_or_else(|| user_error(format!("bad size {m:?} (e.g. 16K, 1M)")))?.max(1);
+    }
+    let quiet = a.quiet_period.or_else(|| s.get::<f64>("aivs.dedup.quiet-period").ok()).or_else(|| s.get_int("aivs.dedup.quiet-period").ok().map(|v| v as f64));
+    if let Some(q) = quiet {
+        if !(q >= 0.0 && q.is_finite()) {
+            return Err(user_error(format!("bad quiet period {q}")));
+        }
+        o.quiet = std::time::Duration::from_secs_f64(q);
+    }
+    Ok(o)
+}
+
+/// `jj aivs dedup` (and the dedup step of `jj aivs gc`) for reflink repos.
+fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from_gc: bool) -> Result<(), CommandError> {
+    if loc.backend != ops::Backend::Reflink {
+        return Err(user_error("`jj aivs dedup` is for the reflink backend; the FUSE store already deduplicates by content (`jj aivs gc`, `jj aivs verify`)"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ui, helper, a, from_gc);
+        Err(user_error("`jj aivs dedup` is implemented for APFS (macOS) only")
+            .hinted("On btrfs/XFS, a FIDEDUPERANGE tool such as duperemove does the same for <home>/bases and <home>/workspaces."))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let opts = dedup_opts(helper, a)?;
+        crate::dedup::install_signal_handlers();
+        let r = crate::dedup::run(&loc.home, &loc.mnt, &opts).map_err(ae)?;
+        if agent::json() && !from_gc {
+            let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
+            v["min_size"] = opts.min_size.into();
+            v["quiet_period"] = opts.quiet.as_secs_f64().into();
+            return agent::print_json(ui, &v);
+        }
+        print_dedup_report(ui, &r, &opts, a.all)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_dedup_report(ui: &mut Ui, r: &crate::dedup::Report, o: &crate::dedup::Opts, all: bool) -> std::io::Result<()> {
+    let h = ops::human;
+    let mut out = ui.stdout();
+    writeln!(
+        out,
+        "Scanned {} bases and {} workspaces: {} files ({}), {} of at least {}",
+        r.bases,
+        r.workspaces,
+        r.files_scanned,
+        h(r.bytes_scanned),
+        r.candidates,
+        h(o.min_size)
+    )?;
+    writeln!(out, "Duplicates (identical, not sharing blocks): {}; already sharing blocks: {}", r.duplicates, r.already_shared)?;
+    let n = if all { r.groups.len() } else { 20 };
+    let mut gs: Vec<&crate::dedup::GroupReport> = r.groups.iter().collect();
+    gs.sort_by_key(|g| std::cmp::Reverse(g.size * g.replace.len() as u64));
+    for g in gs.iter().take(n) {
+        writeln!(out, "  {} x{}  {}", h(g.size), g.replace.len(), g.source.display())?;
+        for p in &g.replace {
+            writeln!(out, "      <- {}", p.display())?;
+        }
+    }
+    if gs.len() > n {
+        writeln!(out, "  ... {} more groups (--all)", gs.len() - n)?;
+    }
+    if r.dry_run {
+        writeln!(out, "Dry run: would replace {} files, reclaiming about {}", r.groups.iter().map(|g| g.replace.len()).sum::<usize>(), h(r.bytes_reclaimed))?;
+    } else {
+        writeln!(out, "Replaced {} files, reclaimed about {} (estimated)", r.replaced, h(r.bytes_reclaimed))?;
+    }
+    if !r.skipped.is_empty() {
+        let s: Vec<String> = r.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        writeln!(out, "Skipped {}: {}", r.skipped_total(), s.join(", "))?;
+    }
+    if !r.busy_workspaces.is_empty() {
+        writeln!(
+            out,
+            "Busy (a process has its working directory there){}: {}",
+            if o.include_busy { "" } else { "; their files were used as sources only (--include-busy)" },
+            r.busy_workspaces.join(", ")
+        )?;
+    }
+    writeln!(
+        out,
+        "Hashed {} files ({}), {} from cache, in {:.1} s",
+        r.hashed_files,
+        h(r.hashed_bytes),
+        r.hash_cache_hits,
+        r.ms as f64 / 1000.0
+    )?;
     Ok(())
 }

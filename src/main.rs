@@ -12,6 +12,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod agent;
 mod base;
 mod ctl;
+#[cfg(target_os = "macos")]
+mod dedup;
 #[cfg(aivs_fuse)]
 mod fs;
 mod fsopts;

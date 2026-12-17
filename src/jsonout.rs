@@ -32,7 +32,7 @@ use std::collections::HashMap;
 pub fn has_own_json(m: &ArgMatches) -> bool {
     match m.subcommand() {
         Some(("land", _)) => true,
-        Some(("aivs", a)) => matches!(a.subcommand(), Some(("overlap" | "land" | "run" | "shell", _))),
+        Some(("aivs", a)) => matches!(a.subcommand(), Some(("overlap" | "land" | "run" | "shell" | "dedup", _))),
         Some(("workspace", w)) => matches!(w.subcommand(), Some(("run" | "shell", _))),
         _ => false,
     }
