@@ -326,6 +326,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(unit) = mode.reuse.then(|| Unit::new(&inv, rest, &ws, &mnts, &cwd, prog)).flatten() else {
         return exec(cmd);
     };
+    unit.remove_stale_tmps();
     let t0 = std::time::Instant::now();
     let r = unit.try_reuse();
     debug(&format!("{}: reuse check {:?}", unit.stem, t0.elapsed()));
@@ -512,6 +513,18 @@ impl Unit {
         })
     }
 
+    /// Temporary files left in this unit's directory by an interrupted wrapper (Ctrl-C while
+    /// cloning or recording). cargo's build-directory lock means no other wrapper works here now.
+    fn remove_stale_tmps(&self) {
+        let Ok(rd) = fs::read_dir(&self.out_dir) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(".aivs-tmp.") || (n.starts_with(SIDECAR_PREFIX) && n.contains(".tmp.")) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
     fn sidecar_in(&self, dir: &Path) -> PathBuf {
         dir.join(format!("{SIDECAR_PREFIX}{}.json", self.stem))
     }
@@ -617,6 +630,9 @@ impl Unit {
             cleanup(&tmps);
             return Ok(false);
         }
+        // Our own record no longer describes the outputs once the first one is replaced (an
+        // interrupted reuse must not leave it behind); the new one is written after the renames.
+        let _ = fs::remove_file(self.sidecar_in(&self.out_dir));
         // Like a fresh compile: newer than everything it was built from.
         for (t, dst) in &tmps {
             touch_now(t)?;

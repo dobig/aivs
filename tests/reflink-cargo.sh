@@ -111,6 +111,12 @@ check "changed donor output: dep compiled, not reused" "build a2 && ! grep -q 'd
 check "a2 binary still right" "[ \"\$(run a2)\" = 'mode=plain val=none app=1 big=22' ]"
 (cd "$WS/a1" && cargo clean -q -p dep) && build a1
 
+# Temporary files of a wrapper interrupted (Ctrl-C) while cloning or recording are removed the next
+# time the unit runs (tests/reflink-cargo-concurrent.sh scenario 6 interrupts builds for real).
+o=$(dirname "$(deprlib a2)"); touch "$o/.aivs-tmp.99999.libdep-0.rlib" "$o/.aivs-rustc-dep-0.tmp.99999"
+check "an interrupted wrapper's temporary files are removed" "build a2 DEP_VAL=t && [ -z \"\$(ls -A $o | grep -e '^\\.aivs-tmp\\.' -e '\\.tmp\\.')\" ] && [ \"\$(run a2)\" = 'mode=plain val=t app=1 big=22' ]"
+build a2
+
 # A source edit in one workspace rebuilds there only.
 sed -i.bak 's/const APP: u32 = 1;/const APP: u32 = 2;/' "$WS/a1/src/main.rs" && rm -f "$WS/a1/src/main.rs.bak"
 check "member edit rebuilds a1" "build a1 && grep -q 'Compiling app' $W/a1.log && [ \"\$(run a1)\" = 'mode=plain val=none app=2 big=22' ]"
