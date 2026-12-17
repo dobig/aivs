@@ -61,13 +61,19 @@ pub fn base_tree_dir(home: &Path, name: &str) -> PathBuf {
     home.join("bases").join(format!("{name}.tree"))
 }
 
-/// Reflink backend: import `dir` (minus .jj/.git) as base `name` by cloning it.
-pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, auto: bool) -> Result<()> {
+/// Reflink backend: import `dir` (minus .jj/.git) as base `name` by cloning it. `trusted`: `dir` is
+/// the user's own checkout (base.rs `BaseHeader::trusted`).
+pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, auto: bool, trusted: bool) -> Result<()> {
     let dir = std::fs::canonicalize(dir)?;
     std::fs::create_dir_all(home.join("bases"))?;
     let dst = base_tree_dir(home, name);
     if dst.exists() {
         bail!("{} already exists", dst.display());
+    }
+    // Warm builds of an earlier base of this name (removed without `base rm`) are not this base's.
+    let warm = crate::cargowrap::warm_dir(home, name);
+    if warm.exists() {
+        reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
     }
     let t = Instant::now();
     if let Err(e) = reflink::clone_tree(&dir, &dst, &[".jj", ".git"]) {
@@ -86,6 +92,7 @@ pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, a
             jj_rev: jj.map(|m| m.rev),
             created: ws::now_ts().0,
             auto,
+            trusted,
         },
     )?;
     println!("imported base '{name}' (reflink clone at {}) in {:.2?}", dst.display(), t.elapsed());
@@ -127,7 +134,7 @@ pub fn reflink_snapshot(home: &Path, mnt: &Path, wsn: &str, bname: &str, jj: Opt
     if !src.is_dir() {
         bail!("no workspace {wsn} at {}", src.display());
     }
-    reflink_import(home, bname, &src, jj, false)?;
+    reflink_import(home, bname, &src, jj, false, false)?; // an agent workspace: untrusted
     Ok(t.elapsed())
 }
 
@@ -140,7 +147,7 @@ pub struct JjMeta {
 }
 
 /// Import `dir` (minus .jj/.git) into the store as base `name`.
-pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjMeta>, auto: bool) -> Result<()> {
+pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjMeta>, auto: bool, trusted: bool) -> Result<()> {
     let dir = std::fs::canonicalize(dir)?;
     let store = Store::open(&home.join("store"))?;
     let _lock = fs::import_lock(&store, true)?;
@@ -159,6 +166,7 @@ pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjM
             jj_rev: jj.map(|m| m.rev),
             created: ws::now_ts().0,
             auto,
+            trusted,
         },
     )?;
     println!(
@@ -466,6 +474,10 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
     }
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
     let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
+    let warm = crate::cargowrap::warm_dir(home, name);
+    if warm.exists() {
+        reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
+    }
     Ok(())
 }
 

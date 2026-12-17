@@ -16,21 +16,30 @@
 //! * adds `--remap-path-prefix=<ws>=.`: outputs name paths relative to the workspace root, the same
 //!   in every workspace. Debuggers started in the workspace find its own sources. On Apple targets
 //!   linked outputs also get `-oso_prefix <ws>/` (relative debug-map paths) and proc-macro dylibs a
-//!   fixed install name.
-//! * reuses non-local units (registry/git dependencies) compiled in a sibling workspace: if a sibling
-//!   compiled the same unit with the same command line and environment, from inputs (sources, dep-info
-//!   files, `--extern` crates) whose BLAKE3 hashes match this workspace's files now, its outputs are
-//!   cloned (APFS clone: no space) instead of running rustc. Every compile the wrapper runs records
-//!   that information next to its outputs (`.aivs-rustc-<crate><extra>.json`).
+//!   fixed install name (not with a custom `-C linker`/`linker-flavor`).
+//! * reuses non-local units (registry/git dependencies) compiled by a *trusted donor*: if the donor
+//!   compiled the same unit with the same command line and environment, from inputs (sources,
+//!   dep-info files, `--extern` crates, linked transitive crates) whose BLAKE3 hashes match this
+//!   workspace's files now, its outputs are cloned (APFS clone: no space) instead of running rustc.
+//!   Every compile the wrapper runs records that information next to its outputs
+//!   (`.aivs-rustc-<crate><extra>.json`), unless an output contains the workspace's path.
+//!
+//! Trust: a donor's record and outputs were written by whoever ran its build. Trusted donors are
+//! the dependency builds of bases the user imported from their own checkout (`jj aivs init`,
+//! `jj aivs import` of a directory outside the workspaces), made by `jj aivs warm` into
+//! `<home>/bases/<base>.warm/`, outside every workspace. Agent workspaces, and bases snapshotted
+//! from them, are donors only with `aivs.cargo.reuse-from-workspaces = true` ("every workspace
+//! trusts every other one").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,23 +47,35 @@ use serde::{Deserialize, Serialize};
 const MARK: &str = "# Written by aivs";
 pub const SCRIPT: &str = "aivs-rustc";
 const SIDECAR_PREFIX: &str = ".aivs-rustc-";
-const KEY_VERSION: &str = "aivs-rustc-v2";
+const TMP_PREFIX: &str = ".aivs-tmp";
+const KEY_VERSION: &str = "aivs-rustc-v3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
     /// `--remap-path-prefix=<ws>=.` (and the Apple link arguments).
     pub remap: bool,
-    /// Reuse dependency units compiled in sibling workspaces. Needs `remap`.
+    /// Reuse dependency units from trusted donors (warm bases). Needs `remap`.
     pub reuse: bool,
+    /// Also reuse from agent workspaces and the bases snapshotted from them
+    /// (`aivs.cargo.reuse-from-workspaces`). Needs `reuse`.
+    pub from_workspaces: bool,
 }
 
 impl Mode {
     fn arg(&self) -> &'static str {
-        match (self.remap, self.reuse) {
-            (true, true) => "remap,reuse",
-            (true, false) => "remap",
+        match (self.remap, self.reuse, self.from_workspaces) {
+            (true, true, true) => "remap,reuse,workspaces",
+            (true, true, false) => "remap,reuse",
+            (true, false, _) => "remap",
             _ => "off",
         }
+    }
+
+    fn parse(s: &str) -> Mode {
+        let has = |w: &str| s.split(',').any(|x| x == w);
+        let remap = has("remap");
+        let reuse = remap && has("reuse");
+        Mode { remap, reuse, from_workspaces: reuse && has("workspaces") }
     }
 }
 
@@ -91,8 +112,9 @@ fn write_atomic(p: &Path, content: &str, mode: u32) -> io::Result<()> {
 }
 
 /// Write (or, with everything off, remove) `<mnt>/.cargo/{config.toml,aivs-rustc}`. A config.toml
-/// that aivs didn't write is left alone (and the wrapper is not installed).
-pub fn install(mnt: &Path, mode: Mode, exe: &Path) -> io::Result<()> {
+/// that aivs didn't write is left alone (and the wrapper is not installed). `home`: the aivs home
+/// (trusted donors live in `<home>/bases`).
+pub fn install(mnt: &Path, home: &Path, mode: Mode, exe: &Path) -> io::Result<()> {
     let dir = mnt.join(".cargo");
     let (cfg, script) = (dir.join("config.toml"), dir.join(SCRIPT));
     if !mode.remap {
@@ -115,9 +137,10 @@ pub fn install(mnt: &Path, mode: Mode, exe: &Path) -> io::Result<()> {
             "#!/bin/sh\n{MARK}: cargo rustc-wrapper for the workspaces in {mnt_s} (docs/jj-dist.md §12).\n\
              # Makes builds path-independent; runs plain rustc if aivs is not there.\n\
              aivs={}\n\
-             if [ -x \"$aivs\" ]; then exec \"$aivs\" __aivs-rustc {} {} \"$@\"; fi\n\
+             if [ -x \"$aivs\" ]; then exec \"$aivs\" __aivs-rustc --home {} {} {} \"$@\"; fi\n\
              exec \"$@\"\n",
             sh_quote(&exe_s),
+            sh_quote(&home.to_string_lossy()),
             sh_quote(&mnt_s),
             mode.arg()
         ),
@@ -136,6 +159,68 @@ pub fn install(mnt: &Path, mode: Mode, exe: &Path) -> io::Result<()> {
     )
 }
 
+/// `build.rustc-wrapper` set in a cargo config file's text (a plain scan: `[build]` +
+/// `rustc-wrapper = "x"`, or a top-level `build.rustc-wrapper = "x"`).
+fn rustc_wrapper_in(text: &str) -> Option<String> {
+    let mut section = String::new();
+    for l in text.lines() {
+        let l = l.split(" #").next().unwrap_or("").trim();
+        if l.starts_with('[') {
+            section = l.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let k = k.trim().trim_matches('"');
+        if (section == "build" && k == "rustc-wrapper") || (section.is_empty() && k == "build.rustc-wrapper") {
+            let v = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+            return (!v.is_empty()).then_some(v);
+        }
+    }
+    None
+}
+
+/// Wrappers the user configured that aivs' wrapper silently replaces, or that silently disable it,
+/// as warnings: `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` in the environment (they win over every
+/// config file), `build.rustc-wrapper` in `$CARGO_HOME/config.toml` or a config file above `<mnt>`
+/// (aivs' `<mnt>/.cargo/config.toml` is deeper, so it wins in the workspaces).
+pub fn wrapper_conflicts(mnt: &Path) -> Vec<String> {
+    let mut v = vec![];
+    for k in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        if let Some(w) = std::env::var_os(k).filter(|w| !w.is_empty()) {
+            let w = w.to_string_lossy();
+            v.push(format!(
+                "{k}={w} is set in this environment. It takes precedence over aivs' rustc wrapper, so cargo builds \
+                 started from it in aivs workspaces are path-dependent and reuse nothing. Unset {k} and set \
+                 AIVS_RUSTC_WRAPPER={w} instead: aivs then runs {w} for every compile (docs/jj-dist.md §12)."
+            ));
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let mut files: Vec<PathBuf> = mnt.parent().into_iter().flat_map(Path::ancestors).map(|d| d.join(".cargo")).collect();
+    files.extend(cargo_home);
+    let mut seen = HashSet::new();
+    for d in files {
+        for f in [d.join("config.toml"), d.join("config")] {
+            let f = fs::canonicalize(&f).unwrap_or(f);
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            if let Some(w) = fs::read_to_string(&f).ok().as_deref().and_then(rustc_wrapper_in) {
+                v.push(format!(
+                    "{} sets build.rustc-wrapper = {w:?}. In aivs workspaces, aivs' wrapper ({}) replaces it. \
+                     To keep running {w} there, set AIVS_RUSTC_WRAPPER={w} in the environment of the builds: aivs then \
+                     runs it for every compile (docs/jj-dist.md §12).",
+                    f.display(),
+                    mnt.join(".cargo/config.toml").display()
+                ));
+            }
+        }
+    }
+    v
+}
+
 // ---------------------------------------------------------------- the wrapper
 
 /// What we need to know about one rustc command line.
@@ -152,6 +237,8 @@ struct Inv {
     emit: Vec<String>,
     inputs: Vec<String>,
     externs: Vec<String>,
+    /// `-L dependency=<dir>` / `-L crate=<dir>`: where rustc finds the transitive dependencies.
+    dep_dirs: Vec<String>,
     /// Native libraries (`-l`, which an rlib bundles) or @argfiles: things whose content we
     /// don't verify, so the unit is never reused.
     opaque: bool,
@@ -159,6 +246,8 @@ struct Inv {
     /// the native search paths of every dependency, and linker settings to every unit. They matter
     /// when linking, or (search paths) when an rlib bundles a static library.
     native_search: bool,
+    /// `-C linker=` or `-C linker-flavor=`: maybe not Apple's ld, so no ld-specific arguments.
+    custom_linker: bool,
     target: Option<String>,
 }
 
@@ -211,6 +300,9 @@ fn parse(args: &[String]) -> Inv {
                 v.incremental = Some(x.to_string());
             } else if c.starts_with("link-arg") || c.starts_with("linker") || c.starts_with("link-self-contained") {
                 v.native_search = true; // only matters when linking
+                if c.starts_with("linker=") || c.starts_with("linker-flavor=") {
+                    v.custom_linker = true;
+                }
             }
         } else if a == "-L" || (a.starts_with("-L") && a.len() > 2) {
             let x = if a == "-L" {
@@ -219,7 +311,9 @@ fn parse(args: &[String]) -> Inv {
             } else {
                 a[2..].to_string()
             };
-            if !x.starts_with("dependency=") && !x.starts_with("crate=") {
+            if let Some(d) = x.strip_prefix("dependency=").or_else(|| x.strip_prefix("crate=")) {
+                v.dep_dirs.push(d.to_string());
+            } else {
                 v.native_search = true;
             }
         } else if a == "-l" || (a.starts_with("-l") && a.len() > 2) || a.starts_with("@") {
@@ -252,6 +346,12 @@ fn norm(s: &str, root: &str, with: &str) -> String {
     out
 }
 
+/// `norm` for every spelling of the workspace root (longest first, so `/private/tmp/x` is
+/// replaced before `/tmp/x` could match inside it).
+fn norm_all(s: &str, spellings: &[String], with: &str) -> String {
+    spellings.iter().fold(s.to_string(), |acc, r| norm(&acc, r, with))
+}
+
 const WS_TOKEN: &str = "\u{0}WS";
 
 /// `<mnt>/<name>` that `p` is in (or is), for each spelling of `mnt`.
@@ -267,6 +367,30 @@ fn ws_root_of(p: &str, mnts: &[String]) -> Option<String> {
     None
 }
 
+/// Every way the workspace root `ws` may be written: through each spelling of `<mnt>`, as given,
+/// canonical, and with or without macOS's `/private` (`/var` → `/private/var`, `/tmp`, `/etc`).
+/// Longest first.
+fn spellings(ws: &str, mnts: &[String]) -> Vec<String> {
+    let ws = ws.trim_end_matches('/');
+    let name = &ws[ws.rfind('/').map_or(0, |i| i + 1)..];
+    let mut v: Vec<String> = mnts.iter().map(|m| format!("{m}/{name}")).collect();
+    v.push(ws.to_string());
+    if let Ok(c) = fs::canonicalize(ws) {
+        v.push(c.to_string_lossy().into_owned());
+    }
+    for s in v.clone() {
+        if let Some(r) = s.strip_prefix("/private/") {
+            v.push(format!("/{r}"));
+        } else if ["/var/", "/tmp/", "/etc/"].iter().any(|p| s.starts_with(p)) {
+            v.push(format!("/private{s}"));
+        }
+    }
+    v.retain(|s| s.len() > 1);
+    v.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    v.dedup();
+    v
+}
+
 fn is_apple(inv: &Inv) -> bool {
     match &inv.target {
         Some(t) => t.contains("-apple-"),
@@ -280,12 +404,32 @@ fn links(inv: &Inv) -> bool {
         || inv.crate_types.iter().any(|t| matches!(t.as_str(), "bin" | "proc-macro" | "dylib" | "cdylib"))
 }
 
-/// Entry point: `aivs __aivs-rustc <mnt> <mode> <rustc> <args...>`.
+/// The arguments the wrapper adds for a compile in workspace `ws` (`mnts`: spellings of `<mnt>`).
+fn remap_args(inv: &Inv, ws: &str, mnts: &[String], crate_name: &str) -> Vec<String> {
+    // Same flags for every spelling of the workspace path (e.g. /tmp and /private/tmp).
+    let name = &ws[ws.rfind('/').unwrap() + 1..];
+    let mut v: Vec<String> = mnts.iter().map(|m| format!("--remap-path-prefix={m}/{name}=.")).collect();
+    // ld64 arguments: only for Apple's linker (a custom `-C linker`/`linker-flavor` may be another).
+    if is_apple(inv) && links(inv) && !inv.custom_linker {
+        v.push(format!("-Clink-arg=-Wl,-oso_prefix,{ws}/"));
+        if inv.crate_types.iter().any(|t| t == "proc-macro") {
+            v.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{crate_name}{}.dylib", inv.extra_filename));
+        }
+    }
+    v
+}
+
+/// Entry point: `aivs __aivs-rustc [--home <home>] <mnt> <mode> <rustc> <args...>`.
 pub fn run(args: &[String]) -> ExitCode {
+    let (home, args) = match args {
+        [f, h, rest @ ..] if f == "--home" => (Some(PathBuf::from(h)), rest),
+        _ => (None, args),
+    };
     let [mnt, mode, prog, rest @ ..] = args else {
-        eprintln!("usage: aivs __aivs-rustc <mnt> <mode> <rustc> [args...]");
+        eprintln!("usage: aivs __aivs-rustc [--home <home>] <mnt> <mode> <rustc> [args...]");
         return ExitCode::from(2);
     };
+    let home = home.unwrap_or_else(|| Path::new(mnt).parent().map(Path::to_path_buf).unwrap_or_default());
     let mut cmd = match std::env::var("AIVS_RUSTC_WRAPPER") {
         Ok(w) if !w.is_empty() => {
             let mut c = Command::new(w);
@@ -295,7 +439,7 @@ pub fn run(args: &[String]) -> ExitCode {
         _ => Command::new(prog),
     };
     cmd.args(rest);
-    let mode = Mode { remap: mode.contains("remap"), reuse: mode.contains("reuse") };
+    let mode = Mode::parse(mode);
     let mut mnts = vec![mnt.trim_end_matches('/').to_string()];
     if let Ok(c) = fs::canonicalize(mnt) {
         let c = c.to_string_lossy().into_owned();
@@ -312,22 +456,12 @@ pub fn run(args: &[String]) -> ExitCode {
     let (Some(ws), true, false, Some(crate_name)) = (ws, mode.remap, inv.print, inv.crate_name.clone()) else {
         return exec(cmd);
     };
-    // Same flags for every spelling of the workspace path (e.g. /tmp and /private/tmp).
-    for m in &mnts {
-        let w = format!("{m}/{}", &ws[ws.rfind('/').unwrap() + 1..]);
-        cmd.arg(format!("--remap-path-prefix={w}=."));
-    }
-    if is_apple(&inv) && links(&inv) {
-        cmd.arg(format!("-Clink-arg=-Wl,-oso_prefix,{ws}/"));
-        if inv.crate_types.iter().any(|t| t == "proc-macro") {
-            cmd.arg(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{crate_name}{}.dylib", inv.extra_filename));
-        }
-    }
-    let Some(unit) = mode.reuse.then(|| Unit::new(&inv, rest, &ws, &mnts, &cwd, prog)).flatten() else {
+    cmd.args(remap_args(&inv, &ws, &mnts, &crate_name));
+    let Some(unit) = mode.reuse.then(|| Unit::new(&inv, rest, &ws, &mnts, &cwd, prog, &home, mode)).flatten() else {
         return exec(cmd);
     };
     unit.remove_stale_tmps();
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let r = unit.try_reuse();
     debug(&format!("{}: reuse check {:?}", unit.stem, t0.elapsed()));
     match r {
@@ -359,21 +493,41 @@ struct Output {
     mtime_ns: i128,
 }
 
-/// What a compile in some workspace recorded next to its outputs.
+/// What a compile recorded next to its outputs.
 #[derive(Serialize, Deserialize)]
 struct Sidecar {
     key: String,
     /// Normalized path (workspace root = WS_TOKEN) → BLAKE3 hex.
     inputs: BTreeMap<String, String>,
-    /// `env!`/`option_env!` dependencies from the dep-info: name → normalized value (None: unset).
+    /// `env!`/`option_env!` dependencies from the dep-info: name → value (None: unset). Only
+    /// `OUT_DIR` is normalized (it names the unit's own directory); every other value must match
+    /// exactly.
     env_deps: BTreeMap<String, Option<String>>,
     outputs: Vec<Output>,
     /// rustc's stderr (artifact notifications, future-incompat reports), normalized.
     stderr: String,
+    /// The dep-info file, normalized: a reuser writes it with its own workspace path.
+    #[serde(default)]
+    dep_info: String,
+}
+
+/// A record's output name must be a plain file name in the unit's directory.
+fn plain_name(n: &str) -> bool {
+    !n.is_empty()
+        && n != "."
+        && n != ".."
+        && !n.contains('/')
+        && !n.contains('\0')
+        && !n.starts_with(TMP_PREFIX)
+        && !n.starts_with(SIDECAR_PREFIX)
 }
 
 struct Unit {
     ws: String,
+    /// Every spelling of `ws` (see `spellings`).
+    spellings: Vec<String>,
+    home: PathBuf,
+    from_workspaces: bool,
     /// The unit's output directory relative to the workspace root.
     out_rel: String,
     out_dir: PathBuf,
@@ -381,6 +535,9 @@ struct Unit {
     stem: String,
     key: String,
     externs: Vec<String>,
+    /// Linking units: every crate file in the `-L dependency=` directories (the transitive
+    /// dependencies the linker may pull code from).
+    link_libs: Vec<String>,
     /// The crate root source file.
     root: String,
     mnts: Vec<String>,
@@ -407,6 +564,51 @@ fn key_env() -> BTreeMap<String, String> {
                 || matches!(k.as_str(), "OUT_DIR" | "SDKROOT" | "RUSTC_BOOTSTRAP" | "RUSTUP_TOOLCHAIN" | "AIVS_RUSTC_WRAPPER")
         })
         .collect()
+}
+
+/// Crate files in a per-unit directory (`lib<name>-<hash>.{rlib,rmeta,dylib,so}`).
+fn crate_files(dir: &str) -> Option<Vec<String>> {
+    let mut v = vec![];
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("lib") && [".rlib", ".rmeta", ".dylib", ".so"].iter().any(|x| n.ends_with(x)) {
+            v.push(format!("{}/{n}", dir.trim_end_matches('/')));
+        }
+    }
+    v.sort();
+    Some(v)
+}
+
+/// Does the file at `p` contain any of `needles`?
+fn contains_any(p: &Path, needles: &[memchr::memmem::Finder]) -> io::Result<bool> {
+    let f = fs::File::open(p)?;
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    // SAFETY: a read-only private mapping of a file only this unit writes (cargo's build lock).
+    let m = unsafe { memmap2::Mmap::map(&f)? };
+    Ok(needles.iter().any(|n| n.find(&m).is_some()))
+}
+
+/// Replayed stderr of an untrusted donor: only its artifact notifications for this unit's own
+/// outputs, re-encoded (no raw control characters, no diagnostics to render).
+fn untrusted_stderr(s: &str, out_dir: &Path, outputs: &[Output]) -> String {
+    let mut o = String::new();
+    for l in s.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        if v["$message_type"] != "artifact" {
+            continue;
+        }
+        let Some(a) = v["artifact"].as_str().map(Path::new) else { continue };
+        if a.parent() != Some(out_dir) || !outputs.iter().any(|x| a.file_name() == Some(OsStr::new(&x.name))) {
+            continue;
+        }
+        if let Ok(line) = serde_json::to_string(&v) {
+            o.push_str(&line);
+            o.push('\n');
+        }
+    }
+    o
 }
 
 /// Parse a Makefile-style dep-info file: (all paths, env-deps).
@@ -460,10 +662,14 @@ impl Unit {
     /// A unit we may reuse or record: a non-local dependency (`--cap-lints`, sources outside the
     /// workspace, not incremental) in cargo's per-unit output directory
     /// (`<target>/<profile>/build/<pkg>/<hash>/out`) with nothing opaque on its command line.
-    fn new(inv: &Inv, args: &[String], ws: &str, mnts: &[String], cwd: &str, prog: &str) -> Option<Unit> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(inv: &Inv, args: &[String], ws: &str, mnts: &[String], cwd: &str, prog: &str, home: &Path, mode: Mode) -> Option<Unit> {
         let out = inv.out_dir.as_ref()?;
         let out_rel = out.strip_prefix(ws)?.strip_prefix('/')?.to_string();
         let p = Path::new(&out_rel);
+        if !p.components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
         let per_unit = p.file_name()? == "out" && p.parent()?.parent()?.parent()?.file_name()? == "build";
         let local_src = inv.inputs.iter().any(|s| s == "-" || !s.starts_with('/') || ws_root_of(s, mnts).is_some());
         let native = inv.native_search && links(inv);
@@ -473,6 +679,18 @@ impl Unit {
         if !inv.emit.iter().any(|e| e == "dep-info") {
             return None;
         }
+        // A linking unit (proc-macro, build script) links code from its transitive dependencies,
+        // which rustc finds in the per-unit `-L dependency=` directories: all of them are inputs.
+        let mut link_libs = vec![];
+        if links(inv) {
+            for d in &inv.dep_dirs {
+                if Path::new(d).file_name()? != "out" {
+                    return None; // not cargo's per-unit layout: we can't tell what is linked
+                }
+                link_libs.extend(crate_files(d)?);
+            }
+        }
+        let spellings = spellings(ws, mnts);
         let mut h = blake3::Hasher::new();
         let dump = std::env::var_os("AIVS_RUSTC_DEBUG").is_some_and(|v| v == "key");
         let mut material = String::new();
@@ -486,31 +704,44 @@ impl Unit {
         };
         add(KEY_VERSION);
         add(prog);
-        add(&norm(cwd, ws, WS_TOKEN));
+        add(&norm_all(cwd, &spellings, WS_TOKEN));
         for a in args {
             // rendering width depends on the terminal, not the code
             if !a.starts_with("--diagnostic-width") {
-                add(&norm(&a, ws, WS_TOKEN));
+                add(&norm_all(a, &spellings, WS_TOKEN));
             }
         }
         for (k, v) in key_env() {
             add(&k);
-            add(&norm(&v, ws, WS_TOKEN));
+            add(&norm_all(&v, &spellings, WS_TOKEN));
+        }
+        // A custom target's specification: its content, not only its name.
+        if let Some(t) = inv.target.as_deref().filter(|t| t.ends_with(".json")) {
+            add("target-spec");
+            add(&hash_file(&Path::new(cwd).join(t)).ok()?);
         }
         if dump {
             let _ = fs::write(format!("{out}/.aivs-rustc-key.txt"), material.replace('\0', "<WS>"));
         }
         Some(Unit {
             ws: ws.to_string(),
+            spellings,
+            home: home.to_path_buf(),
+            from_workspaces: mode.from_workspaces,
             out_dir: PathBuf::from(out),
             out_rel,
             stem: format!("{}{}", inv.crate_name.as_deref()?, inv.extra_filename),
             native_search: inv.native_search,
             key: h.finalize().to_hex().to_string(),
             externs: inv.externs.clone(),
+            link_libs,
             root: inv.inputs[0].clone(),
             mnts: mnts.to_vec(),
         })
+    }
+
+    fn n(&self, p: &str) -> String {
+        norm_all(p, &self.spellings, WS_TOKEN)
     }
 
     /// Temporary files left in this unit's directory by an interrupted wrapper (Ctrl-C while
@@ -529,10 +760,35 @@ impl Unit {
         dir.join(format!("{SIDECAR_PREFIX}{}.json", self.stem))
     }
 
-    /// Other workspaces (and bases next to `<mnt>`) that could hold this unit.
-    fn donors(&self) -> Vec<PathBuf> {
-        let mnt = Path::new(&self.mnts[0]);
+    /// Is `<home>/bases` (the trusted donors) outside every workspace? Only then can a workspace
+    /// not write it.
+    fn trusted_layout(&self) -> bool {
+        let b = self.home.join("bases");
+        let b = fs::canonicalize(&b).unwrap_or(b);
+        let b = b.to_string_lossy();
+        let inside = |root: &str| *b == *root || b.starts_with(&format!("{root}/"));
+        !self.mnts.iter().any(|m| inside(m)) && !self.spellings.iter().any(|w| inside(w))
+    }
+
+    /// Who could hold this unit: (directory standing for a workspace root, trusted). Trusted: the
+    /// warm builds of trusted bases (`jj aivs warm`). With `from_workspaces` also every other
+    /// workspace and every base tree, untrusted.
+    fn donors(&self) -> Vec<(PathBuf, bool)> {
+        let has = |p: &Path| self.sidecar_in(&p.join(&self.out_rel)).is_file();
         let mut v = vec![];
+        if self.trusted_layout() {
+            for b in crate::base::list_bases(&self.home).unwrap_or_default() {
+                let p = warm_dir(&self.home, &b);
+                if has(&p) && crate::base::read_header(&self.home, &b).is_ok_and(|h| h.trusted) {
+                    v.push((p, true));
+                }
+            }
+        } else {
+            debug(&format!("{}: {} is inside a workspace: no trusted donors", self.stem, self.home.join("bases").display()));
+        }
+        if !self.from_workspaces {
+            return v;
+        }
         let mut add = |dir: PathBuf, suffix: &str| {
             let Ok(rd) = fs::read_dir(&dir) else { return };
             for e in rd.flatten() {
@@ -544,24 +800,22 @@ impl Unit {
                 if self.mnts.iter().any(|m| Path::new(m).join(&n) == Path::new(&self.ws)) {
                     continue;
                 }
-                let sc = self.sidecar_in(&p.join(&self.out_rel));
-                if sc.is_file() {
-                    v.push(p);
+                if has(&p) {
+                    v.push((p, false));
                 }
             }
         };
-        add(mnt.to_path_buf(), "");
-        if let Some(home) = mnt.parent() {
-            add(home.join("bases"), ".tree");
-        }
+        add(PathBuf::from(&self.mnts[0]), "");
+        add(self.home.join("bases"), ".tree");
         v
     }
 
-    /// Clone a sibling's outputs if everything they were built from matches this workspace now.
+    /// Clone a donor's outputs if everything they were built from matches this workspace now.
     fn try_reuse(&self) -> io::Result<bool> {
         let mut hashes: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut hash = |p: PathBuf| -> Option<String> { hashes.entry(p.clone()).or_insert_with(|| hash_file(&p).ok()).clone() };
-        for donor in self.donors() {
+        let dep_info_name = format!("{}.d", self.stem);
+        for (donor, trusted) in self.donors() {
             let dout = donor.join(&self.out_rel);
             let Ok(text) = fs::read_to_string(self.sidecar_in(&dout)) else { continue };
             let Ok(sc) = serde_json::from_str::<Sidecar>(&text) else { continue };
@@ -569,39 +823,49 @@ impl Unit {
                 debug(&format!("{}: {} built it differently", self.stem, donor.display()));
                 continue;
             }
-            if sc.env_deps.iter().any(|(k, v)| std::env::var(k).ok().map(|x| norm(&x, &self.ws, WS_TOKEN)) != *v) {
+            if let Some(o) = sc.outputs.iter().find(|o| !plain_name(&o.name)) {
+                debug(&format!("{}: {} records a bad output name {:?}", self.stem, donor.display(), o.name));
+                continue;
+            }
+            if sc.dep_info.is_empty() || !sc.outputs.iter().any(|o| o.name == dep_info_name) {
+                continue;
+            }
+            let now = |k: &str| std::env::var(k).ok().map(|x| if k == "OUT_DIR" { self.n(&x) } else { x });
+            if sc.env_deps.iter().any(|(k, v)| now(k) != *v) {
                 debug(&format!("{}: env-deps differ from {}", self.stem, donor.display()));
                 continue;
             }
             let mine = |p: &str| PathBuf::from(p.replace(WS_TOKEN, &self.ws));
-            let extern_set: HashSet<String> = self.externs.iter().map(|e| norm(e, &self.ws, WS_TOKEN)).collect();
-            if !extern_set.iter().all(|e| sc.inputs.contains_key(e)) || !sc.inputs.contains_key(&norm(&self.root, &self.ws, WS_TOKEN)) {
+            let needed: HashSet<String> = self.externs.iter().chain(&self.link_libs).chain(std::iter::once(&self.root)).map(|e| self.n(e)).collect();
+            if !needed.iter().all(|e| sc.inputs.contains_key(e)) {
                 continue;
             }
             if let Some((p, _)) = sc.inputs.iter().find(|(p, h)| hash(mine(p)).as_deref() != Some(h.as_str())) {
                 debug(&format!("{}: input {p} differs from {}", self.stem, donor.display()));
                 continue;
             }
-            if self.clone_outputs(&donor, &dout, &sc)? {
+            if self.clone_outputs(&dout, &sc)? {
                 // This workspace can now serve the unit too.
                 let mut sc2 = sc;
                 for o in &mut sc2.outputs {
                     let md = fs::metadata(self.out_dir.join(&o.name))?;
                     (o.size, o.mtime_ns) = (md.len(), mtime_ns(&md));
                 }
-                write_sidecar(&self.sidecar_in(&self.out_dir), &sc2)?;
                 let err = sc2.stderr.replace(WS_TOKEN, &self.ws);
+                let err = if trusted { err } else { untrusted_stderr(&err, &self.out_dir, &sc2.outputs) };
+                sc2.stderr = self.n(&err);
+                write_sidecar(&self.sidecar_in(&self.out_dir), &sc2)?;
                 let mut e = io::stderr().lock();
                 e.write_all(err.as_bytes())?;
                 e.flush()?;
-                debug(&format!("{}: reused from {}", self.stem, donor.display()));
+                debug(&format!("{}: reused from {}{}", self.stem, donor.display(), if trusted { " (trusted)" } else { "" }));
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn clone_outputs(&self, donor: &Path, dout: &Path, sc: &Sidecar) -> io::Result<bool> {
+    fn clone_outputs(&self, dout: &Path, sc: &Sidecar) -> io::Result<bool> {
         let unchanged = |o: &Output| fs::metadata(dout.join(&o.name)).is_ok_and(|md| md.len() == o.size && mtime_ns(&md) == o.mtime_ns);
         if !sc.outputs.iter().all(unchanged) {
             return Ok(false);
@@ -609,13 +873,13 @@ impl Unit {
         fs::create_dir_all(&self.out_dir)?;
         let mut tmps = vec![];
         let cleanup = |tmps: &[(PathBuf, PathBuf)]| tmps.iter().for_each(|(t, _)| drop(fs::remove_file(t)));
-        let donor_root = donor.to_string_lossy();
+        let dep_info_name = format!("{}.d", self.stem);
         for o in &sc.outputs {
-            let tmp = self.out_dir.join(format!(".aivs-tmp.{}.{}", std::process::id(), o.name));
+            let tmp = self.out_dir.join(format!("{TMP_PREFIX}.{}.{}", std::process::id(), o.name));
             let _ = fs::remove_file(&tmp);
-            let r = if o.name.ends_with(".d") {
-                // dep-info names its own outputs (and OUT_DIR files): point it at this workspace.
-                fs::read_to_string(dout.join(&o.name)).and_then(|t| fs::write(&tmp, norm(&t, &donor_root, &self.ws)))
+            let r = if o.name == dep_info_name {
+                // dep-info names its own outputs (and OUT_DIR files): this workspace's paths.
+                fs::write(&tmp, sc.dep_info.replace(WS_TOKEN, &self.ws))
             } else {
                 crate::reflink::clone_file(&dout.join(&o.name), &tmp).or_else(|_| fs::copy(dout.join(&o.name), &tmp).map(|_| ()))
             };
@@ -646,6 +910,14 @@ impl Unit {
         let sidecar = self.sidecar_in(&self.out_dir);
         let _ = fs::remove_file(&sidecar);
         let before = listing(&self.out_dir);
+        // The inputs we know now, hashed before rustc reads them: a file that changes while
+        // rustc runs must not pair its new hash with outputs built from the old content.
+        let started = SystemTime::now();
+        let pre: BTreeMap<String, Option<String>> = std::iter::once(&self.root)
+            .chain(&self.externs)
+            .chain(&self.link_libs)
+            .map(|p| (self.n(p), hash_file(Path::new(p)).ok()))
+            .collect();
         let mut child = match cmd.stderr(Stdio::piped()).spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -672,14 +944,21 @@ impl Unit {
         if !st.success() {
             return ExitCode::from(st.code().map(|c| c as u8).unwrap_or_else(|| 128 + st.signal().unwrap_or(0) as u8));
         }
-        if let Err(e) = self.record(&sidecar, &before, buf) {
+        if let Err(e) = self.record(&sidecar, &before, buf, &pre, started) {
             debug(&format!("{}: not recorded: {e}", self.stem));
             let _ = fs::remove_file(&sidecar);
         }
         ExitCode::SUCCESS
     }
 
-    fn record(&self, sidecar: &Path, before: &HashMap<OsString, (u64, i128)>, stderr: Vec<u8>) -> io::Result<()> {
+    fn record(
+        &self,
+        sidecar: &Path,
+        before: &HashMap<OsString, (u64, i128)>,
+        stderr: Vec<u8>,
+        pre: &BTreeMap<String, Option<String>>,
+        started: SystemTime,
+    ) -> io::Result<()> {
         let bad = |m: String| io::Error::other(m);
         let stderr = String::from_utf8(stderr).map_err(|_| bad("stderr is not UTF-8".into()))?;
         let mut artifacts = HashSet::new();
@@ -718,29 +997,165 @@ impl Unit {
         if !artifacts.contains(d.file_name().unwrap()) {
             return Err(bad("no dep-info".into()));
         }
-        let (_, deps, mut env_deps) = parse_dep_info(&fs::read_to_string(&d)?);
-        for v in env_deps.values_mut().flatten() {
-            *v = norm(v, &self.ws, WS_TOKEN); // OUT_DIR
+        let dep_info = fs::read_to_string(&d)?;
+        let (_, deps, mut env_deps) = parse_dep_info(&dep_info);
+        // OUT_DIR names this unit's directory in the workspace, so it differs between workspaces.
+        // Its value may only be used to find files (`include!(concat!(env!("OUT_DIR"), ..))`),
+        // which are inputs; a crate that embeds it is caught below. Every other env-dep must match.
+        if let Some(Some(v)) = env_deps.get_mut("OUT_DIR") {
+            *v = self.n(v);
         }
         // Inputs: every file the dep-info names (sources, include!/include_bytes! files, OUT_DIR
-        // files) except this unit's own outputs, the crate root, and the --extern crates.
+        // files) except this unit's own outputs, the crate root, the --extern crates and the
+        // linked transitive crates.
         let mut inputs = BTreeMap::new();
         let own = |p: &str| Path::new(p).parent() == Some(self.out_dir.as_path());
-        for p in deps.iter().filter(|p| !own(p)).chain(&self.externs).chain(std::iter::once(&self.root)) {
-            inputs.insert(norm(p, &self.ws, WS_TOKEN), hash_file(Path::new(p))?);
+        for p in deps.iter().filter(|p| !own(p)).chain(&self.externs).chain(&self.link_libs).chain(std::iter::once(&self.root)) {
+            let md = fs::metadata(p)?;
+            if md.modified()? > started {
+                return Err(bad(format!("input {p} changed while rustc ran")));
+            }
+            inputs.insert(self.n(p), hash_file(Path::new(p))?);
         }
+        for (p, h) in pre {
+            if inputs.get(p) != h.as_ref() {
+                return Err(bad(format!("input {} changed while rustc ran", p.replace(WS_TOKEN, "<ws>"))));
+            }
+        }
+        // The outputs must not name this workspace: a crate that embeds a path in it (`env!("OUT_DIR")`,
+        // a `cargo:rustc-env` path, a path a build script generated) would make every reuser use
+        // this workspace's files. --remap-path-prefix covers paths rustc itself writes, not those.
+        let needles: Vec<memchr::memmem::Finder> = self.spellings.iter().map(|s| memchr::memmem::Finder::new(s.as_bytes()).into_owned()).collect();
         let mut outputs = vec![];
         for n in &artifacts {
-            let md = fs::metadata(self.out_dir.join(n))?;
+            let p = self.out_dir.join(n);
+            let md = fs::metadata(&p)?;
             if !md.is_file() {
                 return Err(bad(format!("output {n:?} is not a file")));
             }
-            outputs.push(Output { name: n.to_string_lossy().into_owned(), size: md.len(), mtime_ns: mtime_ns(&md) });
+            let name = n.to_string_lossy().into_owned();
+            if !plain_name(&name) {
+                return Err(bad(format!("output name {name:?}")));
+            }
+            if *n != d.file_name().unwrap() && contains_any(&p, &needles)? {
+                return Err(bad(format!("output {name} contains the workspace path")));
+            }
+            outputs.push(Output { name, size: md.len(), mtime_ns: mtime_ns(&md) });
         }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
-        let sc = Sidecar { key: self.key.clone(), inputs, env_deps, outputs, stderr: norm(&stderr, &self.ws, WS_TOKEN) };
+        let sc = Sidecar { key: self.key.clone(), inputs, env_deps, outputs, stderr: self.n(&stderr), dep_info: self.n(&dep_info) };
         write_sidecar(sidecar, &sc)
     }
+}
+
+// ---------------------------------------------------------------- trusted donors: warm bases
+
+/// The trusted dependency builds of base `base` (`jj aivs warm`): `target/.../build/<pkg>/<hash>/out`
+/// unit directories with their records, outside every workspace.
+pub fn warm_dir(home: &Path, base: &str) -> PathBuf {
+    home.join("bases").join(format!("{base}.warm"))
+}
+
+pub struct Warm<'a> {
+    pub home: &'a Path,
+    pub base: &'a str,
+    /// The base's files (`<home>/bases/<base>.tree`).
+    pub tree: &'a Path,
+    /// The aivs binary.
+    pub exe: &'a Path,
+    /// Also `cargo test --no-run` (dev-dependencies, test profile).
+    pub tests: bool,
+    /// Extra arguments for every cargo command (e.g. `--release`, `--all-features`).
+    pub cargo_args: &'a [String],
+}
+
+/// Build base `w.base` through the wrapper in a temporary clone (`<home>/tmp/warm-<pid>/<base>`, a
+/// fresh `target/`) and keep its recorded dependency units as `warm_dir`, replacing the previous
+/// ones. Returns the number of units kept.
+pub fn warm(w: &Warm) -> io::Result<(usize, Duration)> {
+    let t = Instant::now();
+    let tmp = w.home.join("tmp").join(format!("warm-{}", std::process::id()));
+    if tmp.exists() {
+        crate::reflink::remove_tree(&tmp)?;
+    }
+    fs::create_dir_all(&tmp)?;
+    let tmp = fs::canonicalize(&tmp)?;
+    let r = warm_in(w, &tmp);
+    let _ = crate::reflink::remove_tree(&tmp);
+    r.map(|n| (n, t.elapsed()))
+}
+
+fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
+    let ws = tmp.join(w.base);
+    crate::reflink::clone_dir(w.tree, &ws)?;
+    if ws.join("target").exists() {
+        crate::reflink::remove_tree(&ws.join("target"))?; // everything is compiled (and recorded) here
+    }
+    let script = tmp.join(".aivs-rustc");
+    write_atomic(
+        &script,
+        &format!(
+            "#!/bin/sh\n{MARK}: rustc wrapper of `jj aivs warm`\nexec {} __aivs-rustc --home {} {} {} \"$@\"\n",
+            sh_quote(&w.exe.to_string_lossy()),
+            sh_quote(&w.home.to_string_lossy()),
+            sh_quote(&tmp.to_string_lossy()),
+            Mode { remap: true, reuse: true, from_workspaces: false }.arg()
+        ),
+        0o755,
+    )?;
+    let cargo = |args: &[&str]| -> io::Result<()> {
+        let st = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(args)
+            .args(w.cargo_args)
+            .current_dir(&ws)
+            .env("RUSTC_WRAPPER", &script)
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .status()?;
+        if !st.success() {
+            return Err(io::Error::other(format!("cargo {} failed ({st})", args.join(" "))));
+        }
+        Ok(())
+    };
+    cargo(&["build"])?;
+    if w.tests {
+        cargo(&["test", "--no-run"])?;
+    }
+    // Keep only the unit directories that hold a record.
+    let new = tmp.join("warm");
+    let mut n = 0;
+    let mut stack = vec![ws.join("target")];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let mut records = 0;
+        let mut subdirs = vec![];
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                subdirs.push(e.path());
+            } else if ft.is_file() && name.starts_with(SIDECAR_PREFIX) && name.ends_with(".json") && !name.contains(".tmp.") {
+                records += 1;
+            }
+        }
+        if records > 0 {
+            let dst = new.join(d.strip_prefix(&ws).map_err(io::Error::other)?);
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::rename(&d, &dst)?;
+            n += records;
+        } else {
+            stack.extend(subdirs);
+        }
+    }
+    fs::create_dir_all(&new)?;
+    let dst = warm_dir(w.home, w.base);
+    let old = tmp.join("old");
+    if dst.exists() {
+        fs::rename(&dst, &old)?;
+    }
+    fs::rename(&new, &dst)?;
+    Ok(n)
 }
 
 /// Member names of a Unix `ar` archive (BSD `#1/len` and GNU `//` long names).
@@ -889,19 +1304,92 @@ mod tests {
         let d = std::env::temp_dir().join(format!("aivs-cargowrap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        install(&d, Mode { remap: true, reuse: true }, Path::new("/bin/aivs")).unwrap();
+        install(&d, Path::new("/h"), Mode { remap: true, reuse: true, from_workspaces: false }, Path::new("/bin/aivs")).unwrap();
         let cfg = fs::read_to_string(d.join(".cargo/config.toml")).unwrap();
         assert!(cfg.contains("rustc-wrapper") && cfg.contains(SCRIPT));
         let sh = fs::read_to_string(d.join(".cargo").join(SCRIPT)).unwrap();
-        assert!(sh.contains("__aivs-rustc") && sh.contains("remap,reuse"));
-        install(&d, Mode { remap: false, reuse: false }, Path::new("/bin/aivs")).unwrap();
+        assert!(sh.contains("__aivs-rustc --home '/h' ") && sh.contains("remap,reuse \"$@\""));
+        install(&d, Path::new("/h"), Mode { remap: false, reuse: false, from_workspaces: false }, Path::new("/bin/aivs")).unwrap();
         assert!(!d.join(".cargo").exists());
         // A config we didn't write is never touched.
         fs::create_dir_all(d.join(".cargo")).unwrap();
         fs::write(d.join(".cargo/config.toml"), "[build]\n").unwrap();
-        assert!(install(&d, Mode { remap: true, reuse: true }, Path::new("/bin/aivs")).is_err());
-        install(&d, Mode { remap: false, reuse: false }, Path::new("/bin/aivs")).unwrap();
+        assert!(install(&d, Path::new("/h"), Mode { remap: true, reuse: true, from_workspaces: false }, Path::new("/bin/aivs")).is_err());
+        install(&d, Path::new("/h"), Mode { remap: false, reuse: false, from_workspaces: false }, Path::new("/bin/aivs")).unwrap();
         assert_eq!(fs::read_to_string(d.join(".cargo/config.toml")).unwrap(), "[build]\n");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn mode_args() {
+        for m in [
+            Mode { remap: true, reuse: true, from_workspaces: true },
+            Mode { remap: true, reuse: true, from_workspaces: false },
+            Mode { remap: true, reuse: false, from_workspaces: false },
+            Mode { remap: false, reuse: false, from_workspaces: false },
+        ] {
+            assert_eq!(Mode::parse(m.arg()), m);
+        }
+        assert_eq!(Mode::parse("reuse,workspaces"), Mode { remap: false, reuse: false, from_workspaces: false });
+    }
+
+    #[test]
+    fn output_names() {
+        for ok in ["libx-1.rlib", "x-1.d", "x-1.x.0.rcgu.o", "build_script_build-1"] {
+            assert!(plain_name(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "/etc/passwd", "a\0b", ".aivs-tmp.1.x", ".aivs-tmp", ".aivs-rustc-x.json"] {
+            assert!(!plain_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_spellings() {
+        let m = s(&["/tmp/r/ws"]);
+        let v = spellings("/tmp/r/ws/a1", &m);
+        assert!(v.contains(&"/tmp/r/ws/a1".to_string()) && v.contains(&"/private/tmp/r/ws/a1".to_string()));
+        assert!(v.windows(2).all(|w| w[0].len() >= w[1].len()), "longest first: {v:?}");
+        let v = spellings("/private/var/x/a1", &s(&["/private/var/x"]));
+        assert!(v.contains(&"/var/x/a1".to_string()));
+        // Normalizing with every spelling: the longer one first.
+        assert_eq!(norm_all("/private/tmp/r/ws/a1/t /tmp/r/ws/a1/u", &spellings("/tmp/r/ws/a1", &m), "@"), "@/t @/u");
+    }
+
+    #[test]
+    fn linker_args() {
+        let a = s(&["--crate-name", "pm", "/reg/pm/src/lib.rs", "--crate-type", "proc-macro", "-C", "extra-filename=-1", "--target", "aarch64-apple-darwin"]);
+        let m = s(&["/m"]);
+        let v = remap_args(&parse(&a), "/m/a1", &m, "pm");
+        assert!(v.iter().any(|x| x.contains("oso_prefix")) && v.iter().any(|x| x.contains("install_name,@rpath/libpm-1.dylib")));
+        for extra in [&["-C", "linker=/usr/bin/clang"][..], &["-Clinker-flavor=gcc"][..]] {
+            let mut b = a.clone();
+            b.extend(s(extra));
+            let inv = parse(&b);
+            assert!(inv.custom_linker);
+            let v = remap_args(&inv, "/m/a1", &m, "pm");
+            assert_eq!(v, vec!["--remap-path-prefix=/m/a1=.".to_string()], "no ld64 arguments with {extra:?}");
+        }
+        let inv = parse(&s(&["--crate-name", "x", "/r/x.rs", "-L", "dependency=/m/a1/t/build/y/1/out", "-Lcrate=/z/out", "-L", "native=/n"]));
+        assert_eq!(inv.dep_dirs, s(&["/m/a1/t/build/y/1/out", "/z/out"]));
+        assert!(inv.native_search && !inv.custom_linker);
+    }
+
+    #[test]
+    fn rustc_wrapper_settings() {
+        assert_eq!(rustc_wrapper_in("[build]\nrustc-wrapper = \"sccache\"\n").as_deref(), Some("sccache"));
+        assert_eq!(rustc_wrapper_in("build.rustc-wrapper = '/x/y'\n").as_deref(), Some("/x/y"));
+        assert_eq!(rustc_wrapper_in("[build]\nrustc-wrapper = \"\"\n"), None);
+        assert_eq!(rustc_wrapper_in("[target.x]\nrustc-wrapper = \"a\"\n[build]\njobs = 2\n"), None);
+    }
+
+    #[test]
+    fn untrusted_stderr_keeps_only_own_artifacts() {
+        let outs = vec![Output { name: "libx-1.rlib".into(), size: 0, mtime_ns: 0 }];
+        let s = "{\"$message_type\":\"artifact\",\"artifact\":\"/w/o/libx-1.rlib\",\"emit\":\"link\"}\n\
+                 {\"$message_type\":\"artifact\",\"artifact\":\"/etc/libx-1.rlib\",\"emit\":\"link\"}\n\
+                 {\"$message_type\":\"diagnostic\",\"rendered\":\"\\u001b]0;pwned\\u0007\"}\n\x1b[2J raw\n";
+        let o = untrusted_stderr(s, Path::new("/w/o"), &outs);
+        assert_eq!(o.lines().count(), 1);
+        assert!(o.contains("/w/o/libx-1.rlib") && !o.contains('\x1b') && !o.contains("pwned"));
     }
 }

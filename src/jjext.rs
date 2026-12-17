@@ -197,6 +197,29 @@ enum AivsCmd {
         /// `auto`: macOS → reflink if the filesystem supports it, else fuse; Linux → fuse.
         #[arg(long, default_value = "auto", value_parser = ["auto", "fuse", "reflink"])]
         backend: String,
+        /// Reflink: then run `jj aivs warm` (build the base's dependencies once, for every workspace to reuse)
+        #[arg(long)]
+        warm: bool,
+        #[command(flatten)]
+        loc: LocArgs,
+    },
+    /// Reflink: build a base's cargo dependencies once through the aivs wrapper, so that new
+    /// workspaces reuse them (trusted dependency builds, docs/jj-dist.md §12)
+    Warm {
+        /// The base (default: `aivs.default-base`, else main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Also `cargo test --no-run` (dev-dependencies, test profile)
+        #[arg(long)]
+        tests: bool,
+        /// Mark the base trusted first: you vouch for its files (warming runs its build scripts and
+        /// proc macros as you, and every workspace then reuses what it built). Needed for bases
+        /// made by `jj aivs snapshot`, `workspace add --from`, or an older aivs
+        #[arg(long)]
+        trust: bool,
+        /// Arguments for every cargo command (after `--`), e.g. `-- --release --all-features`
+        #[arg(last = true)]
+        cargo_args: Vec<String>,
         #[command(flatten)]
         loc: LocArgs,
     },
@@ -431,9 +454,19 @@ impl Loc {
         if self.backend != ops::Backend::Reflink {
             return;
         }
-        let r = std::env::current_exe().and_then(std::fs::canonicalize).and_then(|exe| crate::cargowrap::install(&self.mnt, self.cargo, &exe));
+        let r = std::env::current_exe().and_then(std::fs::canonicalize).and_then(|exe| crate::cargowrap::install(&self.mnt, &self.home, self.cargo, &exe));
         if let Err(e) = r {
             eprintln!("Warning: cargo path remapping for aivs workspaces not set up: {e}");
+            return;
+        }
+        // Once per command (`workspace add --count` installs for each workspace).
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if self.cargo.remap {
+            WARNED.call_once(|| {
+                for w in crate::cargowrap::wrapper_conflicts(&self.mnt) {
+                    eprintln!("Warning: {w}");
+                }
+            });
         }
     }
 
@@ -451,13 +484,14 @@ impl Loc {
         }
     }
 
-    pub fn import(&self, bname: &str, dir: &Path, consume: bool, jj: Option<ops::JjMeta>) -> anyhow::Result<()> {
+    /// `trusted`: `dir` is the user's own checkout, not an agent workspace (base.rs).
+    pub fn import(&self, bname: &str, dir: &Path, consume: bool, jj: Option<ops::JjMeta>, trusted: bool) -> anyhow::Result<()> {
         match self.backend {
-            ops::Backend::Fuse => ops::import(&self.home, bname, dir, consume, jj, false),
+            ops::Backend::Fuse => ops::import(&self.home, bname, dir, consume, jj, false, trusted),
             ops::Backend::Reflink if consume => {
                 anyhow::bail!("--move is for the FUSE store; the reflink backend clones the checkout (no second copy on disk)")
             }
-            ops::Backend::Reflink => ops::reflink_import(&self.home, bname, dir, jj, false),
+            ops::Backend::Reflink => ops::reflink_import(&self.home, bname, dir, jj, false, trusted),
         }
     }
 
@@ -560,7 +594,9 @@ pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend
         backend,
         cargo: {
             let remap = s.get_bool("aivs.cargo.remap-paths").unwrap_or(true);
-            crate::cargowrap::Mode { remap, reuse: remap && s.get_bool("aivs.cargo.reuse").unwrap_or(true) }
+            let reuse = remap && s.get_bool("aivs.cargo.reuse").unwrap_or(true);
+            let from_workspaces = reuse && s.get_bool("aivs.cargo.reuse-from-workspaces").unwrap_or(false);
+            crate::cargowrap::Mode { remap, reuse, from_workspaces }
         },
     })
 }
@@ -1570,7 +1606,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
     match cmd {
         AivsCmd::Overlap(a) => return Box::pin(overlap::cmd_overlap(ui, helper, a)).await,
         AivsCmd::Land(a) => return Box::pin(land::cmd_land(ui, helper, a)).await,
-        AivsCmd::Init { base: bname, consume, no_base, backend, loc: la } => {
+        AivsCmd::Warm { base: b, tests, trust, cargo_args, loc: la } => {
+            let loc = loc(helper, &la)?;
+            warm_cmd(ui, helper, &loc, b, tests, trust, &cargo_args)?;
+        }
+        AivsCmd::Init { base: bname, consume, no_base, backend, warm, loc: la } => {
             let mut wsc = helper.workspace_helper(ui).await?;
             if wsc.working_copy().name() == wc::NAME {
                 return Err(user_error("Run `jj aivs init` in a regular workspace (e.g. the main one)"));
@@ -1611,7 +1651,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     let rev = base_commit_for(ui, wsc.repo(), &id).await?;
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
-                    loc.import(&bname, &root, consume, Some(meta)).map_err(ae)?;
+                    // The checkout `jj aivs init` runs in (never an aivs workspace): the user's own.
+                    loc.import(&bname, &root, consume, Some(meta), true).map_err(ae)?;
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
@@ -1671,6 +1712,13 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     loc.mnt.display()
                 )?,
             }
+            if warm && !no_base {
+                if backend == ops::Backend::Reflink {
+                    warm_cmd(ui, helper, &loc, Some(bname.clone()), false, false, &[])?;
+                } else {
+                    writeln!(ui.warning_default(), "--warm applies to the reflink backend only")?;
+                }
+            }
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
         AivsCmd::Import { base: bname, dir, consume, no_jj, jj: _, loc: la } => {
@@ -1688,7 +1736,14 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             } else {
                 None
             };
-            loc.import(&bname, &dir, consume, meta).map_err(ae)?;
+            // Trusted unless the directory is (in) an aivs workspace or the aivs home.
+            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let home = std::fs::canonicalize(&loc.home).unwrap_or_else(|_| loc.home.clone());
+            let trusted = !canon.starts_with(&loc.mnt) && !canon.starts_with(&home);
+            loc.import(&bname, &dir, consume, meta, trusted).map_err(ae)?;
+            if !trusted {
+                writeln!(ui.status(), "Base {bname} is untrusted (made from an aivs workspace): other workspaces don't reuse its builds")?;
+            }
         }
         AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, dir_cache, neg_ttl, passthrough, no_writeback, loc: la } => {
             let mut la = la;
@@ -1841,7 +1896,16 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             let loc = loc(helper, &la)?;
             for b in base::list_bases(&loc.home).unwrap_or_default() {
                 let h = base::read_header(&loc.home, &b).map_err(|e| user_error(e.to_string()))?;
-                writeln!(ui.stdout(), "{b}\tcommit {}\tfrom {}{}", h.jj_rev.unwrap_or("-".into()), h.source_dir, if h.auto { "\tauto" } else { "" })?;
+                let warm = crate::cargowrap::warm_dir(&loc.home, &b).is_dir();
+                writeln!(
+                    ui.stdout(),
+                    "{b}\tcommit {}\tfrom {}{}{}{}",
+                    h.jj_rev.unwrap_or("-".into()),
+                    h.source_dir,
+                    if h.auto { "\tauto" } else { "" },
+                    if h.trusted { "\ttrusted" } else { "" },
+                    if warm { "\twarm" } else { "" }
+                )?;
             }
         }
         AivsCmd::Base(BaseCmd::Rm { name, loc: la }) => {
@@ -1853,6 +1917,51 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::ReflinkProbe { dir } => ops::reflink_probe(&dir),
         AivsCmd::ReflinkClone { src, dst } => ops::reflink_clone(&src, &dst).map_err(ae)?,
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- warm (reflink)
+
+/// `jj aivs warm`: the trusted dependency builds of a base (cargowrap.rs `warm`).
+fn warm_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, base: Option<String>, tests: bool, trust: bool, cargo_args: &[String]) -> Result<(), CommandError> {
+    if loc.backend != ops::Backend::Reflink {
+        return Err(user_error("`jj aivs warm` applies to the reflink backend (FUSE workspaces share one stable path)"));
+    }
+    if !loc.cargo.reuse {
+        return Err(user_error("Dependency reuse is off (aivs.cargo.reuse / aivs.cargo.remap-paths): nothing would use a warm base"));
+    }
+    let b = base.unwrap_or_else(|| helper.settings().get_string("aivs.default-base").unwrap_or_else(|_| "main".into()));
+    let mut h = base::read_header(&loc.home, &b).map_err(|e| user_error(format!("No base {b}: {e}")))?;
+    let tree = ops::base_tree_dir(&loc.home, &b);
+    if !tree.is_dir() {
+        return Err(user_error(format!("Base {b} has no files at {}", tree.display())));
+    }
+    if !h.trusted {
+        if !trust {
+            return Err(user_error(format!(
+                "Base {b} is not trusted: it was not imported from your own checkout (a snapshot of an agent workspace, \
+                 `workspace add --from`, or a base made by an older aivs)"
+            ))
+            .hinted(
+                "Warming runs the base's build scripts and proc macros as you, and every workspace then reuses what it built. \
+                 If you vouch for its files, run `jj aivs warm --trust`.",
+            ));
+        }
+        h.trusted = true;
+        base::write_header(&loc.home, &h)?;
+        writeln!(ui.status(), "Base {b} is now trusted")?;
+    }
+    // The wrapper must see this repository's settings (e.g. an updated wrapper script) too.
+    loc.install_cargo_config();
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize)?;
+    writeln!(ui.status(), "Building base {b}'s dependencies (cargo build{}) through the aivs wrapper...", if tests { ", cargo test --no-run" } else { "" })?;
+    let w = crate::cargowrap::Warm { home: &loc.home, base: &b, tree: &tree, exe: &exe, tests, cargo_args };
+    let (n, t) = crate::cargowrap::warm(&w).map_err(|e| user_error(format!("warm {b}: {e}")))?;
+    writeln!(
+        ui.status(),
+        "Warmed base {b}: {n} dependency units in {} ({t:.1?}); new workspaces reuse them",
+        crate::cargowrap::warm_dir(&loc.home, &b).display()
+    )?;
     Ok(())
 }
 

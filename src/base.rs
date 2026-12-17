@@ -44,6 +44,11 @@ pub struct BaseHeader {
     /// Created implicitly (`jj workspace add --from`): removed with the last workspace using it.
     #[serde(default)]
     pub auto: bool,
+    /// Imported from the user's own checkout (`jj aivs init`, `jj aivs import` of a directory outside
+    /// the workspaces), or vouched for with `jj aivs warm --trust`; never a snapshot of an agent
+    /// workspace. Only trusted bases' warm builds are reused by other workspaces (cargowrap.rs).
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 pub struct Base {

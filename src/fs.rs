@@ -687,7 +687,7 @@ impl Shared {
         let src = st.base.as_ref().map(|b| b.header.source_dir.clone()).unwrap_or_default();
         base::write_header(
             &self.home,
-            &base::BaseHeader { name: base_name.into(), root: crate::store::hex(&root), source_dir: src, jj_rev, created: now_ts().0, auto: false },
+            &base::BaseHeader { name: base_name.into(), root: crate::store::hex(&root), source_dir: src, jj_rev, created: now_ts().0, auto: false, trusted: false },
         )?;
         self.bases.lock().remove(base_name);
         Ok(())
