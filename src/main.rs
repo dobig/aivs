@@ -14,6 +14,8 @@ mod base;
 mod ctl;
 #[cfg(target_os = "macos")]
 mod dedup;
+#[cfg(target_os = "macos")]
+mod dedupwatch;
 #[cfg(aivs_fuse)]
 mod fs;
 mod fsopts;

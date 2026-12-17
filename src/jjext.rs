@@ -356,6 +356,10 @@ pub(crate) struct DedupArgs {
     /// (files open in any process are still skipped)
     #[arg(long)]
     include_busy: bool,
+    /// Keep running: watch bases and workspaces with FSEvents and dedup changed files once they
+    /// have been quiet for the quiet period
+    #[arg(long)]
+    watch: bool,
     /// List every replaced group (default: the 20 largest)
     #[arg(long)]
     all: bool,
@@ -1865,6 +1869,13 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
     {
         let opts = dedup_opts(helper, a)?;
         crate::dedup::install_signal_handlers();
+        if a.watch {
+            if a.dry_run {
+                return Err(user_error("--watch and --dry-run don't go together"));
+            }
+            ui.finalize_pager();
+            return crate::dedupwatch::watch(&loc.home, &loc.mnt, &opts).map_err(ae);
+        }
         let r = crate::dedup::run(&loc.home, &loc.mnt, &opts).map_err(ae)?;
         if agent::json() && !from_gc {
             let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
