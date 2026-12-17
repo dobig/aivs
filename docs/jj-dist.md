@@ -921,10 +921,9 @@ Two reflink workspaces of this repository, each running `cargo build` (debug pro
 | `cargo build` in both workspaces afterwards | no-op (0.59 s, 0.33 s): mtimes kept |
 | `jj st`, `git status` | unchanged |
 
-Most of the remaining 1.4 GB per workspace differs by content, not just by layout. Debug info and
-incremental caches embed the workspace's absolute path, so only path-independent outputs dedup:
-dependency rlibs, build-script outputs and object files. Release builds with
-`debug = "line-tables-only"` or `--remap-path-prefix` would dedup more.
+Most of the remaining 1.4 GB per workspace differed by content, not just by layout: rustc embeds the
+workspace's absolute path. Path-independent builds (next section) fix that: the same two builds now
+dedup by 2.4 GB, and with dependency reuse the second workspace doesn't write the copy at all.
 
 Test: `tests/reflink-dedup.sh` (39 checks), which passes on macOS. It covers two workspaces writing the
 same 192 MiB artifact and 64 MiB tracked file; `df` reclaimed about 256 MiB; content, mode, mtime (cargo
@@ -934,6 +933,168 @@ write after dedup; hard links kept; open file skipped; busy workspace used as so
 dedup and `--no-dedup` skips it; `--min-size`; `--watch` dedups new duplicates and stops cleanly on
 SIGINT; verify. `cargo test` adds 4 unit tests (metadata kept, re-run no-op, quiet/open skips, changed
 and content-differs refusals, path exclusions).
+
+### Path-independent cargo builds, dependency reuse
+
+Without a stable path, every reflink workspace builds at its own absolute path, and rustc writes
+that path into what it builds. Two workspaces compiling the same code wrote 2.9 GB each, and dedup
+found only 1.3 GB of it identical.
+
+**What differs, and why** (two workspaces, clean `cargo build` of this repository, debug profile,
+rustc 1.100.1; 5,275 files, 2.98 GB per `target/`; compared file by file)
+
+| outputs | identical / total | what differs |
+|---|---|---|
+| rlibs | 251 / 381 (902 MB differ) | 16 bytes, at 3 places in `lib.rmeta`: the crate hash (SVH). Cargo runs rustc in the workspace root, and the working directory is a tracked option that goes into the hash. Every dependent records its dependencies' hashes. The object code is identical |
+| rmeta | 252 / 381 (129 MB differ) | same |
+| proc-macro dylibs | 0 / 30 (96 MB) | `LC_ID_DYLIB`: ld's default install name is the absolute output path. The UUID and code signature follow from it |
+| binaries | build scripts 47 / 52; `aivs` 0 / 2 (2 × 168 MB) | the debug map (`OSO`) names objects by absolute path. The incremental crate's objects also get a new random suffix per compile session |
+| objects | 1,028 / 1,030 named the same; 256 (64 MB) named differently | names: the incremental session suffix. The 2 that differ are C objects from `cc` (mimalloc) |
+| incremental cache | 0 / 279 (121 MB) | session directories and file names are random per session; 53 % of the content is identical |
+| dep-info (`.d`) | 0 / 465 (2.5 MB) | absolute paths; almost all below dedup's 16 KiB minimum |
+| `.fingerprint`, `-C metadata`, file names | identical | cargo hashes path packages relative to the workspace root |
+
+**What works, and what doesn't**
+
+| technique | result |
+|---|---|
+| `--remap-path-prefix=<ws>=.` | every rlib and rmeta byte-identical across workspaces (762 / 762). Rebuilt objects are identical by content |
+| `--remap-path-scope=object` (keeps paths in diagnostics) | not enough: the crate hash still differs |
+| `profile.*.trim-paths` | refused by cargo 1.100.1 ("not stabilized") |
+| `RUSTFLAGS` / `build.rustflags` | changes every unit's fingerprint, so the first build in each workspace (cloned from a built base) recompiles everything |
+| `build.rustc-wrapper` adding the flags | **not in cargo's fingerprint**: a fresh workspace's build stays a no-op (0 units) |
+| ld `-oso_prefix <ws>/` | binaries of non-incremental crates byte-identical; lldb finds the objects when started in the workspace |
+| `-install_name @rpath/<file>` for proc-macros | proc-macro dylibs byte-identical (30 / 30) |
+| same output as a build in the main checkout (remap to its path) | impossible: a remapped build differs from an unremapped one even at the same path |
+| incremental crates (workspace members, dev profile) | binaries never identical: rustc names the objects per session. `CARGO_INCREMENTAL=0` makes them identical but costs 4.0 s instead of 1.5–2.6 s per edit of the `aivs` crate. Incremental is kept |
+| a relocatable incremental cache | not possible on stable rustc (phase 0: the remap is a tracked option, so the cache from another path is invalid) |
+
+**Design** (`src/cargowrap.rs`)
+
+* `jj aivs init` and every `jj workspace add` (reflink) write `<mnt>/.cargo/config.toml` with
+  `build.rustc-wrapper = "<mnt>/.cargo/aivs-rustc"`. `<mnt>` is `.jj/aivs/workspaces` by default.
+  Cargo reads `.cargo/config.toml` from every parent directory, so any cargo run in a workspace (by
+  `jj workspace run`, an agent's shell or an IDE) uses it. The file is outside every workspace, so
+  `jj st` and `git status` stay clean, and outside the main checkout, which builds as before. No
+  tracked file, `~/.cargo/config.toml` or environment variable is changed. `aivs-rustc` is a shell
+  script: it runs `aivs __aivs-rustc <mnt> <mode> rustc …`, or plain rustc if the aivs binary is
+  gone. A `config.toml` that aivs didn't write is never overwritten.
+* **Remap.** For a compile in workspace `<ws>`, the wrapper adds `--remap-path-prefix=<ws>=.`. When
+  linking for Apple targets, it adds `-Wl,-oso_prefix,<ws>/`, and for proc-macros
+  `-Wl,-install_name,@rpath/lib<crate><extra>.dylib`. The target is `.`, not the main checkout's
+  path. Outputs can't match the main checkout's build anyway (see the table), and relative paths
+  resolve to the workspace's *own* sources: lldb started in the workspace shows its files, never
+  a different version in the main checkout. Elsewhere, set `settings set target.source-map . <ws>`.
+  Diagnostics for the workspace's crates were relative already.
+* **Reuse.** Remapped outputs no longer depend on the workspace. A dependency compiled in one
+  workspace is therefore exactly what another workspace would compile from the same inputs. A unit
+  qualifies when it is non-local (`--cap-lints`, source outside the workspace: registry and git
+  dependencies), not incremental, in cargo's per-unit directory (`target/<profile>/build/<pkg>/<hash>/out`),
+  without `-l` native libraries, and not linked with native search paths or linker arguments.
+  * When the wrapper compiles such a unit, it records `.aivs-rustc-<crate><extra>.json` next to the
+    outputs. It holds a key (BLAKE3 of the rustc path, every argument and the cwd, with the workspace
+    path normalized, plus the `CARGO*` environment, `OUT_DIR`, `SDKROOT`, `*_DEPLOYMENT_TARGET`,
+    `RUSTC_BOOTSTRAP` and `RUSTUP_TOOLCHAIN`). It also holds the BLAKE3 of every input (each file
+    in the dep-info, which covers sources, `include!`/`include_bytes!` and generated `OUT_DIR` files;
+    the crate root; every `--extern` crate), the values of the `env!`/`option_env!` variables, the
+    outputs (name, size, mtime) and rustc's stderr. The outputs are the notified artifacts plus this
+    unit's own object files. Any other new file in the directory means nothing is recorded. If
+    native search paths were present, it is recorded only when the rlib holds nothing but rustc's
+    own members (no bundled static library).
+  * Before compiling a unit, the wrapper looks for the same directory in sibling workspaces (and
+    bases). A donor is used only if the key matches, every recorded input hashes the same in *this*
+    workspace now, the env-deps have the same values, and the donor's outputs still have the
+    recorded size and mtime before and after cloning. Then the outputs are cloned (APFS: no space),
+    the dep-info is rewritten to this workspace, all outputs are touched (as a compile would) and
+    rustc's stderr is replayed (artifact notifications keep cargo's pipelining working). Any
+    mismatch, or any error, means rustc runs as usual. A wrong reuse needs a rustc input that is
+    neither in its command line, environment, dep-info nor `--extern` crates: a proc-macro reading
+    an undeclared file, for example. Cargo's own freshness check misses those too.
+  * Workspace members (incremental, edited by the agent) are never reused, and build-script *runs*
+    aren't either (cargo runs them, not rustc).
+* Settings: `aivs.cargo.remap-paths` (default true; false removes `<mnt>/.cargo`) and
+  `aivs.cargo.reuse` (default true). Both take effect at the next `jj workspace add`.
+  `AIVS_RUSTC_WRAPPER=sccache` chains another wrapper. `AIVS_RUSTC_DEBUG=1` logs each reuse decision
+  to stderr. An environment `RUSTC_WRAPPER`, or a repository `.cargo/config.toml` with its own
+  `rustc-wrapper`, takes precedence, and then builds are as before.
+
+**Measurements** (M3 Ultra, macOS 26, APFS; `bench/reflink-cargo.sh`, this repository at `7dbe92f`,
+debug profile; *off* = `aivs.cargo.remap-paths=false`, the behavior before this change;
+*remap* = `aivs.cargo.reuse=false`. Other jobs shared the machine (load 10–20), so times vary by
+about ±10 %, and `df` by a few hundred MB.)
+
+Two workspaces with no `target/` in the base, `cargo build` in a1 then a2, then `jj aivs dedup`:
+
+| | off | remap | reuse (default) |
+|---|---|---|---|
+| a1 build | 48.0 s | 40.4 s | 42.9 s |
+| a2 build | 44.7 s | 38.8 s | **23.0 s** |
+| disk added by a2 (`df`) | 2,910 MiB | 2,704 MiB | **303 MiB** |
+| `jj aivs dedup` | 1,472 files, 1,288 MiB reclaimed (44 % of a2's) | 1,762 files, **2,425 MiB** (90 %) | 13 files, 15 MiB (nothing left to do) |
+| after dedup, a2 costs | 1,622 MiB | 279 MiB | 288 MiB |
+| rebuild afterwards, `jj st`, `git status` | no-op, clean | no-op, clean | no-op, clean |
+
+What dedup can't share after remapping (per workspace): the `aivs` binary (168 MB, the incremental
+crate's binary; its two copies within a workspace do dedup), about 57 MB of incremental cache, and
+files below 16 KiB. By content, 86.6 % of `target/` is identical between the workspaces, against
+1.38 of 2.98 GB before.
+
+The base's `target/` built in the main checkout (42–48 s); then both workspaces make the same
+dependency change (a `serde_json` feature: 5 packages, including jj-lib and jj-cli) and one edit of
+the `aivs` crate:
+
+| | off | remap | reuse (default) |
+|---|---|---|---|
+| first build in a1, a2 (cloned `target/`) | no-op (1.7 s, 1.5 s) | no-op (2.0 s, 1.6 s) | no-op (1.9 s, 1.7 s) |
+| dependency change, a1 | 28.1 s | 27.8 s | 26.8 s |
+| dependency change, a2 | 31.6 s | 27.4 s | **12.9 s** |
+| disk added by a2's dependency change (`df`) | 299 MiB | 786 MiB | **276 MiB** |
+| first member edit, a1 / a2 | 5.2 s / 3.7 s | 4.0 s / 2.8 s | 4.0 s / 3.0 s |
+| `jj aivs dedup` afterwards | 234 MB (estimate) | 529 MB | 0.5 MB |
+
+What remains in a2's dependency change with reuse is the `aivs` crate itself: incremental, and its
+first compile in a workspace can't use the cache from the base's path. The `df` numbers for a2 in
+the *off* run are too low (outside activity); the dedup estimate shows what was duplicated.
+
+Correctness: `tests/reflink-cargo.sh` (43 checks, passes on macOS) uses a synthetic project with a
+`file://` git dependency whose build script writes code into `OUT_DIR` and which has an
+`option_env!`. It checks:
+* the config is written outside the workspaces; `jj st` and `git status` are clean in the main
+  checkout and the workspaces;
+* the dependency's rlib and build script are byte-identical and contain no workspace path; debug
+  info and the debug map are relative;
+* a2 reuses a1's unit, gives the same output, rebuilds as a no-op, and `cargo test` passes;
+* a changed env-dep, a changed generated `OUT_DIR` file, and a donor output changed after it was
+  recorded each make the wrapper compile instead (the outputs show the new values);
+* a member edit rebuilds only in its workspace;
+* `reuse=false` keeps identical bytes, `remap-paths=false` removes the config (path-dependent
+  again), and the script runs plain rustc without aivs.
+
+`tests/reflink-backend.sh` (32) and `tests/reflink-dedup.sh` (39) still pass. `cargo test`: 18
+(6 new unit tests: argument and dep-info parsing, path normalization, `ar` member names, config
+install/remove). In all three benchmark runs the binaries ran and `jj st` and `git status` showed
+only the intended edits.
+
+**Limits**
+
+* Rust/cargo only. `tsbuildinfo`, `node_modules/.cache` and other tools that record absolute paths
+  are unchanged (the same approach would need a per-tool hook).
+* C/C++ built by build scripts (`cc`) is not remapped (0.6 MB here), and build-script runs are not
+  reused.
+* Reuse needs cargo's per-unit layout (`build/<pkg>/<hash>/out`, the default in cargo 1.100).
+  Older layouts get the remap only.
+* Incremental crates: their binaries and incremental caches differ per workspace, and the first edit
+  in a new workspace recompiles each edited crate in full (as before).
+* Debuggers: paths in debug info are relative to the workspace root (start lldb there, or set a
+  source map). Panic messages name workspace crates' files relative (as before) and dependencies by
+  their registry path.
+* Keys include the whole `CARGO*` environment. Agents with different `CARGO_*` variables don't share
+  units (safe, just less reuse); `cargo build -p <dep>` doesn't share that dependency (cargo sets
+  `CARGO_PRIMARY_PACKAGE`).
+* A reused unit's files are clones of the donor's. Deleting or rebuilding the donor doesn't affect
+  them.
+* Linux: the wrapper works for the reflink backend (btrfs/XFS), minus the Apple link arguments; not
+  run there. The FUSE backend (stable path `<mnt>/ws`) doesn't need it and is unchanged.
 
 ### macFUSE (optional): untested
 
@@ -952,8 +1113,10 @@ and content-differs refusals, path exclusions).
 
 ### Limitations (macOS)
 
-* No stable path with the reflink backend. Each workspace has its own absolute path, so caches keyed on
-  absolute paths (rustc incremental for path-dependent crates, `tsbuildinfo`) are per workspace.
+* No stable path with the reflink backend. Each workspace has its own absolute path. Cargo builds are
+  made path-independent by the rustc wrapper (above), but caches keyed on absolute paths stay per
+  workspace: rustc's incremental cache (the first edit in a new workspace recompiles each edited
+  crate in full), `tsbuildinfo`, node tooling.
 * Workspace creation is O(files). In-kernel cloning costs about 10 µs per file here, so 100k files
   take about 1 s.
 * `jj st` scans the whole tree, at the same cost as upstream jj. Set `fsmonitor.backend = "watchman"` for

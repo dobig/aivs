@@ -55,7 +55,7 @@ and no macFUSE are involved. The flow above is the same (`init`, `workspace add/
 worktrees). The differences:
 
 * `workspace run` runs in the workspace's own directory. There is no stable `<mnt>/ws` path, and
-  pid and ns modes don't exist.
+  pid and ns modes don't exist. Cargo builds are made path-independent anyway (below).
 * Creating a workspace is O(files) in the kernel, but fast: about 160 ms for a built Rust project with
   1.8 GB and 6.9k files in `target/`. Five such workspaces cost about 13 MB of real disk. A fresh
   workspace's `cargo build` is a no-op, because clones keep mtimes.
@@ -69,6 +69,15 @@ worktrees). The differences:
   `--watch` keeps running and dedups files as they go quiet (FSEvents). `jj aivs gc` runs it
   (`--no-dedup` to skip). `du` has nothing to do (measure space with `df`); `mount` and `umount` don't
   apply.
+* **Cargo builds are path-independent, and dependencies compile once.** aivs writes
+  `.jj/aivs/workspaces/.cargo/config.toml` (outside every workspace, so `jj st` and `git status` stay
+  clean; the main checkout is not affected), which gives every `cargo` run inside a workspace a rustc
+  wrapper. It remaps the workspace path to `.`, so two workspaces building the same code produce
+  byte-identical rlibs, objects and proc-macros (`dedup` reclaims them all). And when a sibling
+  workspace already compiled a registry/git dependency from identical inputs (checked by content
+  hash), its outputs are cloned instead of compiled: a second workspace's clean build of this
+  repository takes 23 s instead of 45 s and adds 0.3 GB instead of 2.9 GB (1.6 GB after dedup). Off switches:
+  `aivs.cargo.reuse = false`, `aivs.cargo.remap-paths = false` (at the next `jj workspace add`).
 * `--backend fuse` needs a build with `--features macfuse` (macFUSE installed, `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`)
   and macFUSE's **kernel extension**, which must be allowed by the user. That path is not tested yet.
   See [docs/jj-dist.md §12](docs/jj-dist.md#12-macos-reflink-backend-optional-macfuse).
