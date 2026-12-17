@@ -60,7 +60,15 @@ worktrees). The differences:
   1.8 GB and 6.9k files in `target/`. Five such workspaces cost about 13 MB of real disk. A fresh
   workspace's `cargo build` is a no-op, because clones keep mtimes.
 * `jj st` uses jj's normal scan (or Watchman, if `fsmonitor.backend` is set). There is no dirty set.
-* `aivs gc` and `du` have nothing to do (measure space with `df`); `mount` and `umount` don't apply.
+* Files written after a workspace was created don't share blocks, even when two agents write the same
+  bytes (the same edit, identical `target/` artifacts). `jj aivs dedup` finds such duplicates across all
+  bases and workspaces and replaces each with an APFS clone of one copy (never a hard link), keeping its
+  mode, owner, mtime, xattrs and flags, so `jj st`, `git status` and cargo see no change. It skips files
+  changed in the last 30 s, files open in any process, small files (< 16 KiB) and workspaces where a
+  process has its working directory. `--dry-run` reports what it would reclaim, `--json` for agents,
+  `--watch` keeps running and dedups files as they go quiet (FSEvents). `jj aivs gc` runs it
+  (`--no-dedup` to skip). `du` has nothing to do (measure space with `df`); `mount` and `umount` don't
+  apply.
 * `--backend fuse` needs a build with `--features macfuse` (macFUSE installed, `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`)
   and macFUSE's **kernel extension**, which must be allowed by the user. That path is not tested yet.
   See [docs/jj-dist.md §12](docs/jj-dist.md#12-macos-reflink-backend-optional-macfuse).

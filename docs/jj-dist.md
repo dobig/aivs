@@ -776,7 +776,7 @@ macOS when the filesystem can clone, otherwise fuse; on Linux it means fuse. A r
 | `workspace run/shell` | in `<home>/workspaces/<name>`; **no stable path** | at `<mnt>/ws` (ns or pid mode) |
 | git worktree | yes; its index is built per clone (clones have their own inodes and ctimes) | yes; one index per base, hard-linked |
 | `aivs snapshot`, `--from` | clone of the workspace becomes a base | store snapshot |
-| `aivs gc` / `du` | nothing to do / use `df` | store gc / usage |
+| `aivs gc` / `du` | `aivs dedup` (below) / use `df` | store gc / usage |
 | `aivs verify` | bases have files and a tree_state; workspaces have a directory and an existing base | store integrity |
 | `aivs mount/umount` | refused | daemon |
 | `aivs overlap` | committed changes only (no live dirty set) | live + committed |
@@ -809,10 +809,131 @@ other tools may not.
 Test: `tests/reflink-backend.sh` (32 checks: init, add, mtimes, clean `st`/`git status`, run, edits,
 isolation between workspaces and from the base, commit, list, snapshot, `--base`, `--from`, `--count`, verify,
 gc, mount refused, forget, remove with snapshot, base rm refused while in use, land) passes on macOS.
-`cargo test --release`: 8/8. The Linux-only suites (`jj-aivs`, `isolation`, `gc-safety`, `git-coloc`,
+`cargo test --release`: 12/12 (with the dedup unit tests). The Linux-only suites (`jj-aivs`, `isolation`, `gc-safety`, `git-coloc`,
 `dircache`, `oplog`, `agent-native`, `fuse-integration`) need fusermount3, `/proc` and an installed
 `~/.local/bin/aivs`; they were not run on macOS. The Linux build was type-checked
 (`cargo check --target x86_64-unknown-linux-gnu`, with and without `--tests`) but not run.
+
+### Dedup: `jj aivs dedup`
+
+A workspace shares the base's blocks only until it writes. Files written later never share blocks,
+even when they are identical: two agents making the same edit, or building the same dependencies into
+their own `target/`. `jj aivs dedup` (macOS/APFS) finds those files across every base
+(`<home>/bases/*.tree`) and workspace (`<home>/workspaces/*`). It replaces each duplicate with a clone
+of one copy, so they share one set of blocks again. It never uses hard links, so later writes to either
+file stay private (copy on write).
+
+```
+jj aivs dedup [--dry-run] [--json] [--min-size 16K] [--quiet-period 30] [--include-busy] [--all]
+jj aivs dedup --watch [--quiet-period 30] [--min-size 16K]     # foreground; Ctrl-C stops
+jj aivs gc [--no-dedup]                                         # reflink repos: runs dedup
+```
+
+Defaults come from `aivs.dedup.min-size` and `aivs.dedup.quiet-period`. The output reports files
+scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files skipped, with reasons.
+`--dry-run` also lists the groups. `--json` is documented in docs/agent.md.
+
+**How a pass works** (`src/dedup.rs`)
+
+1. Walk the roots. It never enters `.jj` or `.git` (in a workspace, at any depth), so jj and git
+   metadata are never touched. It ignores symlinks, special files and files below `--min-size`.
+2. Group the files by size. For each group of two or more, read each file's physical extents with
+   `fcntl(F_LOG2PHYS_EXT)`. Files with the same extent list already share all their blocks. A group
+   that is a single such cluster is finished without reading any data. This is why a re-run is cheap
+   and a no-op.
+3. BLAKE3-hash the rest. Hashes are cached in `<home>/dedup-index.json`, keyed by
+   (dev, inode, size, mtime, ctime). Any write changes mtime or ctime, and a replaced file gets a new
+   inode, so a stale entry can't match. The cache is pruned to the files seen.
+4. Within each set of identical files, pick one cluster as the source. Preference goes to the cluster
+   with the most files that can't be replaced (open, busy, hard-linked), then the largest, then one with
+   a base file. Every file in the other clusters is then replaced.
+
+**One replacement, and what it guarantees**
+
+* Not a candidate: files whose mtime or ctime is newer than the quiet period, files with more than one
+  link, `uchg`/`uappnd`/`schg`/`sappnd`/compressed files, files that any process we can inspect has
+  open (libproc: every vnode fd of every process of the user), and files in a workspace where a
+  process has its working directory (a `workspace run`/`shell`, an agent's shell or build). Files in
+  those last three groups can still be the *source*. `--include-busy` drops the working-directory
+  rule. The open-file rule always applies.
+* Sequence: `fclonefileat(src)` to `.aivs-dedup.<pid>.<n>` in `dst`'s directory, then check that
+  `dst` is still the inode, size, mtime and ctime that were hashed, then **compare clone and `dst`
+  byte for byte**. Then copy `dst`'s xattrs (exactly: the clone's own are removed first), ACL, uid/gid,
+  mode, atime and mtime, creation time and flags onto the clone, and check the result. Then re-stat
+  `dst` and `renamex_np(RENAME_SWAP)` the two atomically. Finally, check that the swapped-out old
+  file still has its hashed size and mtime (if not, swap back), and unlink it. Any failure leaves
+  `dst` unchanged and reports a reason.
+* What changes: the inode number and ctime of `dst`, and the mtime of its directory. jj's
+  `tree_state` compares mtime and size, so `jj st` stays clean and fast. Git also compares inode and
+  ctime, so `git status` re-reads the replaced tracked files once, finds them unchanged, prints the
+  same output, and refreshes its index. Cargo compares mtimes, so builds stay fresh.
+* Concurrency: passes are serialized by `<home>/dedup.lock` (gc, manual run, watcher). SIGINT and
+  SIGTERM stop after the current replacement. A temporary clone left by a killed run is deleted by
+  the next pass once its pid is gone. It never matters for content: it is a clone, never the only
+  copy.
+
+**`--watch`** (`src/dedupwatch.rs`): an FSEvents stream (CoreServices through FFI, file-level
+events, 0.5 s latency; no extra crate) on the aivs home and the workspace directory. Each path is
+debounced by the quiet period, then the normal pass runs on that path's size group only, using an
+in-memory index of candidates by size. An idle watcher costs nothing. Files skipped as open, busy or
+not yet quiet are retried. New and removed workspaces are picked up. Dropped events
+(`MustScanSubDirs`, `UserDropped`, `KernelDropped`) trigger a full rescan. To keep it running in the
+background:
+
+```
+nohup jj aivs dedup --watch > .jj/aivs/dedup-watch.log 2>&1 &      # stop: kill -INT <pid>
+```
+
+(or a launchd agent with `ProgramArguments = [jj, -R, <repo>, aivs, dedup, --watch]` and `KeepAlive`).
+
+**Limits**
+
+* The space is used twice until a pass runs. Without `--watch`, that is until the next
+  `jj aivs dedup`/`gc`.
+* Open-fd risk, narrowed but not zero: a process that opens `dst` for writing *after* the open-file
+  check and before the swap (a window of milliseconds per file) writes into the old inode, which is
+  then unlinked, so that write is lost from the path. The mtime re-check after the swap catches writes
+  that land before the check. A file has to be quiet for the whole quiet period first. Writable
+  memory mappings are not inspected. Processes of other users can't be inspected without root.
+* Busy detection is by working directory, so it covers `jj workspace run/shell` and agents started in
+  the workspace. A process that works in a workspace from elsewhere is caught only by the open-file
+  check.
+* Small files (< `--min-size`) are skipped: each costs a clone, a compare and a rename to save at most
+  a few blocks.
+* `bytes_reclaimed` is an estimate: it counts copies all of whose files were replaced. Blocks that
+  are also shared with something outside the scan (the original checkout, or a file in another
+  directory) are not freed.
+* Extents that the filesystem can't report (data not yet allocated) count as unshared. That costs at
+  most a redundant replacement, never a missed check.
+* macOS only. On Linux (btrfs/XFS) the analogue is `FIDEDUPERANGE`, which the kernel verifies
+  itself. It is not implemented here: the command explains this and points to `duperemove`.
+
+**Measurements** (M3 Ultra, macOS 26, APFS, release build)
+
+Two reflink workspaces of this repository, each running `cargo build` (debug profile):
+
+| step | result |
+|---|---|
+| two `cargo build`s (60 s, 47 s) | +5.87 GB on disk (`df`); 2.84 GB `target/` each |
+| `jj aivs dedup --dry-run`, cold (nothing cached) | 4,420 candidates, 4,012 hashed (5.89 GB) in **11.2 s**: 1,472 duplicates, ~1.38 GB reclaimable |
+| `jj aivs dedup` (hashes cached by the dry run) | 1,472 files replaced in **1.95 s** wall; `df`: **1,316 MiB reclaimed** |
+| re-run | 0 replaced, 0.29 s (0.1 s once the hash cache is warm) |
+| `cargo build` in both workspaces afterwards | no-op (0.59 s, 0.33 s): mtimes kept |
+| `jj st`, `git status` | unchanged |
+
+Most of the remaining 1.4 GB per workspace differs by content, not just by layout. Debug info and
+incremental caches embed the workspace's absolute path, so only path-independent outputs dedup:
+dependency rlibs, build-script outputs and object files. Release builds with
+`debug = "line-tables-only"` or `--remap-path-prefix` would dedup more.
+
+Test: `tests/reflink-dedup.sh` (39 checks), which passes on macOS. It covers two workspaces writing the
+same 192 MiB artifact and 64 MiB tracked file; `df` reclaimed about 256 MiB; content, mode, mtime (cargo
+style), owner, size and xattr unchanged; `jj st` and `git status` unchanged; `.jj` files and small files
+untouched; quiet period skipped; dry run changes nothing; re-run is a no-op (nothing hashed); copy on
+write after dedup; hard links kept; open file skipped; busy workspace used as source only; gc runs
+dedup and `--no-dedup` skips it; `--min-size`; `--watch` dedups new duplicates and stops cleanly on
+SIGINT; verify. `cargo test` adds 4 unit tests (metadata kept, re-run no-op, quiet/open skips, changed
+and content-differs refusals, path exclusions).
 
 ### macFUSE (optional): untested
 

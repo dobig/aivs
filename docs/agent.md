@@ -96,6 +96,7 @@ for binary files), `binary`, and `bytes_delta`.
 | `jj resolve --list --json [-r REV] [PATHS]` | `{"revision": Commit, "conflicts": [{"path", "sides"}]}` |
 | `jj aivs overlap --json` | see below |
 | `jj land --json` | see below |
+| `jj aivs dedup --json [--dry-run] [--min-size SIZE] [--quiet-period S] [--include-busy]` | reflink backend (macOS): `{"dry_run", "bases", "workspaces", "files_scanned", "bytes_scanned", "candidates", "hashed_files", "hashed_bytes", "hash_cache_hits", "already_shared", "duplicates", "replaced", "bytes_reclaimed", "skipped": {reason: count}, "skipped_files": [{"path", "reason"}], "busy_workspaces": [names], "groups": [{"size", "hash", "source", "shared", "replace": [paths]}], "min_size", "quiet_period", "ms"}`. Reasons: `quiet_period`, `open`, `busy_workspace`, `hard_linked`, `flags`, `changed`, `content_differs`, `metadata`, `clone_failed`, `error`. See docs/jj-dist.md §12 |
 | any other command | `{"ok": true, "command": "new", "stdout": "…", "messages": ["…"], "operation": "<op id>", "working_copy": Commit}`. The command's own output is captured |
 
 `jj workspace run/shell` are not wrapped: they run another program.
@@ -287,6 +288,8 @@ done
 | `aivs.auto-update-stale` (bool) | automatic stale recovery; default: on in agent mode |
 | `aivs.overlap-warning` (bool) | overlap warning in `jj status`; default off |
 | `aivs.trunk` (string) | trunk bookmark for `jj land` and `jj aivs overlap`; default `main` |
+| `aivs.dedup.min-size` (size, e.g. `"64K"`) | `jj aivs dedup` (and the dedup step of `gc`) ignores smaller files; default 16K |
+| `aivs.dedup.quiet-period` (seconds) | `jj aivs dedup` leaves files changed more recently alone; default 30 |
 
 Internal (set by aivs; do not set them yourself): `AIVS_AGENT_REEXEC`, `AIVS_INJECTED_JJ_EDITOR`,
 `AIVS_ORIG_JJ_EDITOR`.
