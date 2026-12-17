@@ -25,6 +25,12 @@
 #   4 one workspace, `cargo build`, `cargo test --no-run` and `cargo check` at once (cargo's lock).
 #   5 `jj aivs dedup` passes in a loop and `jj aivs dedup --watch` while workspaces build.
 #   6 builds interrupted (SIGINT to the process group, like Ctrl-C) at random moments, then rebuilt.
+#   7 trusted donors only (the default): `jj aivs warm` builds the base; NWS new workspaces in
+#     rotating states build at once while the base is warmed again; they reuse from the warm base
+#     only, never from a workspace (one built in several states stays around).
+# Scenarios 1-6 run with aivs.cargo.reuse-from-workspaces = true (every workspace is a donor).
+# Every workspace also builds odep, a git dependency that embeds its OUT_DIR (env!) and reads a
+# file there at run time: it must never be reused, and every binary must name its own OUT_DIR.
 # Afterwards every wrapper record (.aivs-rustc-*.json) and dedup-index.json must parse, list
 # outputs that exist as recorded, and no temporary file may be left. AIVS_RUSTC_DEBUG=1 logs must
 # show reuse in scenarios 1 (rounds 2+) and 2-6 (not vacuously passing by compiling).
@@ -32,7 +38,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 W=${1:-$(mktemp -d /tmp/aivs-cargo-cc.XXXXXX)}
 if [ -n "${STRESS:-}" ]; then ITER=${ITER:-5}; NWS=${NWS:-8}; fi
-ITER=${ITER:-2}; NWS=${NWS:-6}; ONLY=${ONLY:-"1 2 3 4 5 6"}
+ITER=${ITER:-2}; NWS=${NWS:-6}; ONLY=${ONLY:-"1 2 3 4 5 6 7"}
 export PATH=$HOME/.cargo/bin:$PATH
 (cd "$here" && cargo build --release -q) || exit 1
 T0=$SECONDS
@@ -97,6 +103,21 @@ pub fn describe() -> String {
 }
 EOF
 (cd "$M" && git init -q -b main && gitc add -A && gitc commit -qm mid)
+# odep (git): embeds its OUT_DIR, and a cargo:rustc-env path to a file there that it reads at run time.
+O=$W/odep; mkdir -p "$O/src"
+printf '[package]\nname = "odep"\nversion = "0.1.0"\nedition = "2021"\n' > "$O/Cargo.toml"
+cat > "$O/build.rs" <<'EOF'
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/data.txt"), "odep-data").unwrap();
+    println!("cargo:rustc-env=DATA_FILE={out}/data.txt");
+}
+EOF
+cat > "$O/src/lib.rs" <<'EOF'
+pub fn out_dir() -> &'static str { env!("OUT_DIR") }
+pub fn data() -> String { std::fs::read_to_string(env!("DATA_FILE")).unwrap_or_else(|e| format!("ERR {e}")) }
+EOF
+(cd "$O" && git init -q -b main && gitc add -A && gitc commit -qm odep)
 
 R=$W/repo; mkdir -p "$R/src" "$R/pdep/src"; cd "$R"
 # State 5 patches dep with this path crate (local to each workspace).
@@ -116,7 +137,13 @@ fn line() -> String {
     let p = P { n: dep::big(4), s: dep::mode().to_string(), v: vec![1, 2] };
     let j = serde_json::to_string(&p).unwrap();
     assert_eq!(serde_json::from_str::<P>(&j).unwrap(), p);
-    format!("ver={} mode={} val={} loud={} mid=[{}] json={j}", dep::ver(), dep::mode(), dep::val(), dep::loud(), mid::describe())
+    // odep's OUT_DIR must be in this workspace (the app's own manifest dir), its file readable.
+    let od = if odep::out_dir().starts_with(env!("CARGO_MANIFEST_DIR")) && odep::data() == "odep-data" {
+        "ok".to_string()
+    } else {
+        format!("BAD({} {})", odep::out_dir(), odep::data())
+    };
+    format!("ver={} mode={} val={} loud={} mid=[{}] json={j} odep={od}", dep::ver(), dep::mode(), dep::val(), dep::loud(), mid::describe())
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -136,7 +163,7 @@ manifest_for() {
     1) d="dep = { git = \"file://$D\", branch = \"main\", features = [\"loud\"] }" ;;
     4) d="dep = { git = \"file://$D\", branch = \"v2\" }" ;;
   esac
-  printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s\nmid = { git = "file://%s" }\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n' "$d" "$M"
+  printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s\nmid = { git = "file://%s" }\nodep = { git = "file://%s" }\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n' "$d" "$M" "$O"
   [ "$1" = 5 ] && printf '\n[patch."file://%s"]\ndep = { path = "pdep" }\n' "$D"
   return 0
 }
@@ -150,7 +177,7 @@ expect() {
     4) ver=2 ;;
     5) ver=p mode=pmode val=pval mver=p mmode=pmode mval=pval big=4 mbig=5 ;;
   esac
-  echo "ver=$ver mode=$mode val=$val loud=$loud mid=[$mver/$mmode/$mval/$loud/$mbig] json={\"n\":$big,\"s\":\"$mode\",\"v\":[1,2]}"
+  echo "ver=$ver mode=$mode val=$val loud=$loud mid=[$mver/$mmode/$mval/$loud/$mbig] json={\"n\":$big,\"s\":\"$mode\",\"v\":[1,2]} odep=ok"
 }
 manifest_for 0 > Cargo.toml
 echo /target/ > .gitignore
@@ -158,6 +185,7 @@ cargo generate-lockfile -q || exit 1
 git init -q && gitc add -A && gitc commit -qm init
 jj git init --colocate >/dev/null 2>&1
 check "init" "jj aivs init --backend reflink"
+check "scenarios 1-6: reuse from workspaces (opt-in)" "jj config set --repo aivs.cargo.reuse-from-workspaces true"
 
 # The reference: another repository (same commit) with aivs.cargo.reuse = false (remap only), one
 # workspace per state, built at the same time (concurrent remap-only builds).
@@ -172,8 +200,9 @@ cg() { local dir=$1 s=$2 log=$3; shift 3; (cd "$dir" && env $(state_env "$s") CA
 runapp() { (cd "$1" && env $(state_env "$2") ./target/debug/app); }
 # Dependency libraries, as `shasum` lines relative to target/debug/build. Not the app and not
 # ./pdep: local packages are built incrementally, whose object names (in the rlib) vary per build.
+# Not odep: it embeds its workspace's OUT_DIR (the binaries check it instead).
 libsums() { (cd "$1/target/debug/build" && for u in */*/out; do
-  case $u in app/*) continue ;; esac; grep -q 'pdep/src/lib.rs' "$u"/*.d 2>/dev/null && continue
+  case $u in app/*|odep/*) continue ;; esac; grep -q 'pdep/src/lib.rs' "$u"/*.d 2>/dev/null && continue
   find "$u" -type f \( -name '*.rlib' -o -name '*.rmeta' -o -name '*.dylib' \); done | sort | xargs shasum -a 256); }
 matches_ref() { (cd "$1/target/debug/build" && shasum -a 256 -c --quiet "$W/man/$2") ; }
 stagger() { sleep "0.$((RANDOM % 4))$((RANDOM % 10))"; }
@@ -318,7 +347,7 @@ if on 4; then
     ok=0; for p in "${pids[@]}"; do wait "$p" && ok=$((ok+1)); done
     check "4/$it: 6 concurrent cargo commands (3 per workspace) succeed ($ok/6)" "[ $ok = 6 ]"
     check "4/$it: test binaries were built" "[ -n \"\$(find $WS/$a/target/debug/build/app -name 'app-*' -type f -perm +111)\" ] && [ -n \"\$(find $WS/$b/target/debug/build/app -name 'app-*' -type f -perm +111)\" ]"
-    check "4/$it: no wrapper errors" "! grep -h 'aivs-rustc: cannot\\|not recorded' $L.*.log"
+    check "4/$it: no wrapper errors (odep is never recorded)" "! grep -h 'aivs-rustc: cannot\\|not recorded' $L.*.log | grep -v 'odep-[0-9a-f]*: not recorded: output .* contains the workspace path'"
     verify "4/$it" "$WS/$a:$s" "$WS/$b:$s"
     n=$(reused $L.*.log); rr=$((rr + n)); note "round $it: $n units reused"
     [ ${#live[@]} -gt 0 ] && forget "${live[@]}"; live=("$a" "$b")
@@ -385,6 +414,34 @@ if on 6; then
   note "scenario 6: $((SECONDS - t)) s"
 fi
 
+# ---------------------------------------------------------------- 7: trusted donors only (default)
+if on 7; then
+  echo "scenario 7: default trust (warm base only): $NWS workspaces at once while the base is warmed again, $ITER rounds"; t=$SECONDS; rr=0
+  [ ${#live[@]} -gt 0 ] && forget "${live[@]}"; live=()
+  # An untrusted donor that holds the units of two states: it must never be used now.
+  addws s7donor && for s in 1 0; do set_state "$WS/s7donor" $s; cg "$WS/s7donor" $s "$W/logs/s7donor.$s.log" build; done
+  check "7: opt-in off (default trust)" "cd $R && jj config set --repo aivs.cargo.reuse-from-workspaces false && jj workspace add s7x >/dev/null 2>&1 && grep -q 'remap,reuse \"' $WS/.cargo/aivs-rustc"
+  check "7: jj aivs warm" "cd $R && CARGO_NET_OFFLINE=true jj aivs warm > $W/logs/s7.warm.log 2>&1"
+  check "7: odep not in the warm base" "! ls $R/.jj/aivs/bases/main.warm/target/debug/build/odep/*/out/.aivs-rustc-odep-*"
+  for it in $(seq 1 "$ITER"); do
+    L=$W/logs/s7r$it
+    names=(); items=(); for j in $(seq 1 "$NWS"); do names+=("s7r$it-$j"); s=$(( (j + it) % NSTATES )); items+=("$WS/s7r$it-$j:$s"); done
+    addws "${names[@]}" || check "7/$it: workspace add" false
+    for i in "${items[@]}"; do set_state "${i%:*}" "${i##*:}"; done
+    ( cd "$R" && CARGO_NET_OFFLINE=true jj aivs warm > "$L.warm.log" 2>&1 ) & wpid=$!
+    par "$L.build" build "${items[@]}"; check "7/$it: builds while the base is warmed again succeed${par_failed:+ (failed:$par_failed)}" "[ -z '$par_failed' ]"
+    wait $wpid; wrc=$?; check "7/$it: the concurrent warm succeeded" "[ $wrc = 0 ] && grep -q 'Warmed base main' $L.warm.log"
+    verify "7/$it" "${items[@]}"
+    n=$(cat $L.build.* | grep -c ': reused from .*/bases/main.warm (trusted)$'); rr=$((rr + n))
+    check "7/$it: nothing reused from a workspace or an untrusted base" "! cat $L.build.* | grep ': reused from ' | grep -v '/bases/main.warm (trusted)\$'"
+    note "round $it: $n units reused from the warm base"
+    [ ${#live[@]} -gt 0 ] && forget "${live[@]}"; live=("${names[@]}")
+  done
+  check "7: units were reused from the warm base ($rr)" "[ $rr -gt 0 ]"
+  forget s7donor s7x
+  note "scenario 7: $((SECONDS - t)) s"
+fi
+
 # ---------------------------------------------------------------- records and leftovers
 cat > "$W/records.py" <<'EOF'
 import json, os, sys
@@ -403,7 +460,7 @@ for root in sys.argv[1:]:
                 except Exception as e:
                     bad.append('torn/unparsable %s: %s' % (p, e)); continue
                 if f == 'dedup-index.json': continue
-                for k in ('key', 'inputs', 'env_deps', 'outputs', 'stderr'):
+                for k in ('key', 'inputs', 'env_deps', 'outputs', 'stderr', 'dep_info'):
                     if k not in j: bad.append('%s: no %s' % (p, k))
                 for o in j.get('outputs', []):
                     q = os.path.join(d, o['name'])
