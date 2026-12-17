@@ -1,11 +1,14 @@
 #!/bin/bash
 # Two reflink workspaces of this repository building with cargo (debug profile), macOS/APFS.
-#   bench/reflink-cargo.sh clean|depchange off|remap|reuse [workdir]
+#   bench/reflink-cargo.sh clean|depchange off|remap|reuse|warm|workspaces [workdir]
 # clean:     no target/ in the base; `cargo build` in a1, then in a2; then `jj aivs dedup`.
 # depchange: target/ built in the main checkout first; both workspaces make the same dependency
 #            change (a serde_json feature), build, make one member edit, build; then dedup.
 # Modes: off = aivs.cargo.remap-paths false (the PR #3 baseline), remap = aivs.cargo.reuse false,
-# reuse = default. Runs target/release/aivs as `jj` (nothing installed). REV (default 7dbe92f) is
+# reuse = default (trusted donors only, none warm: like remap), warm = default after `jj aivs warm`
+# (the base's dependencies built once, before the workspaces), workspaces =
+# aivs.cargo.reuse-from-workspaces true (every workspace a donor; the default before trusted
+# donors). Runs target/release/aivs as `jj` (nothing installed). REV (default 7dbe92f) is
 # the commit of this repository that gets built. Disk numbers are `df` deltas (other activity on the
 # volume adds noise).
 set -uo pipefail
@@ -28,6 +31,8 @@ jj git init --colocate >/dev/null 2>&1; jj aivs init --backend reflink >/dev/nul
 case $mode in
   off) jj config set --repo aivs.cargo.remap-paths false ;;
   remap) jj config set --repo aivs.cargo.reuse false ;;
+  workspaces) jj config set --repo aivs.cargo.reuse-from-workspaces true ;;
+  warm) t0=$(now); f=$(freek); n=$(jj aivs warm -- --offline 2>&1 | grep -c Compiling); say "jj aivs warm: $n packages compiled, $(el $t0) s, disk +$(( (f - $(freek))/1024 )) MiB ($(du -sk .jj/aivs/bases/main.warm | awk '{print int($1/1024)}') MiB in main.warm by du)" ;;
 esac
 jj workspace add a1 >/dev/null 2>&1; jj workspace add a2 >/dev/null 2>&1
 WS=$W/repo/.jj/aivs/workspaces
