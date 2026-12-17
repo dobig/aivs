@@ -73,11 +73,18 @@ worktrees). The differences:
   `.jj/aivs/workspaces/.cargo/config.toml` (outside every workspace, so `jj st` and `git status` stay
   clean; the main checkout is not affected), which gives every `cargo` run inside a workspace a rustc
   wrapper. It remaps the workspace path to `.`, so two workspaces building the same code produce
-  byte-identical rlibs, objects and proc-macros (`dedup` reclaims them all). And when a sibling
-  workspace already compiled a registry/git dependency from identical inputs (checked by content
-  hash), its outputs are cloned instead of compiled: a second workspace's clean build of this
-  repository takes 23 s instead of 45 s and adds 0.3 GB instead of 2.9 GB (1.6 GB after dedup). Off switches:
-  `aivs.cargo.reuse = false`, `aivs.cargo.remap-paths = false` (at the next `jj workspace add`).
+  byte-identical rlibs, objects and proc-macros (`dedup` reclaims them all). `jj aivs warm` (or
+  `jj aivs init --warm`) builds the base's dependencies once through the wrapper; when a workspace
+  then needs a registry/git dependency built from identical inputs (checked by content hash), the
+  warm build's outputs are cloned instead of compiled: each workspace's clean build of this repository
+  adds 0.3 GB instead of 2.7 GB, and takes 62 s instead of 80 s on a busy machine (the rest is the
+  workspace's own crate and running build scripts). Only bases imported from your own checkout
+  (`init`, `import`) can be warmed; agent workspaces and their snapshots are never donors, so an agent
+  can't plant code that other workspaces run. `aivs.cargo.reuse-from-workspaces = true` also reuses
+  between workspaces, for setups where every workspace trusts every other one. Crates that embed
+  their workspace's paths (`env!("OUT_DIR")`) are never reused. Off switches: `aivs.cargo.reuse =
+  false`, `aivs.cargo.remap-paths = false` (at the next `jj workspace add`). Details and residual risks:
+  [docs/jj-dist.md §12](docs/jj-dist.md#path-independent-cargo-builds-dependency-reuse).
 * `--backend fuse` needs a build with `--features macfuse` (macFUSE installed, `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`)
   and macFUSE's **kernel extension**, which must be allowed by the user. That path is not tested yet.
   See [docs/jj-dist.md §12](docs/jj-dist.md#12-macos-reflink-backend-optional-macfuse).

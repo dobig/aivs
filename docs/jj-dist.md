@@ -923,7 +923,7 @@ Two reflink workspaces of this repository, each running `cargo build` (debug pro
 
 Most of the remaining 1.4 GB per workspace differed by content, not just by layout: rustc embeds the
 workspace's absolute path. Path-independent builds (next section) fix that: the same two builds now
-dedup by 2.4 GB, and with dependency reuse the second workspace doesn't write the copy at all.
+dedup by 2.4 GB, and with dependency reuse (from a warm base) a workspace doesn't write the copy at all.
 
 Test: `tests/reflink-dedup.sh` (39 checks), which passes on macOS. It covers two workspaces writing the
 same 192 MiB artifact and 64 MiB tracked file; `df` reclaimed about 256 MiB; content, mode, mtime (cargo
@@ -987,45 +987,127 @@ rustc 1.100.1; 5,275 files, 2.98 GB per `target/`; compared file by file)
   a different version in the main checkout. Elsewhere, set `settings set target.source-map . <ws>`.
   Diagnostics for the workspace's crates were relative already.
 * **Reuse.** Remapped outputs no longer depend on the workspace. A dependency compiled in one
-  workspace is therefore exactly what another workspace would compile from the same inputs. A unit
+  place is therefore exactly what a workspace would compile from the same inputs. A unit
   qualifies when it is non-local (`--cap-lints`, source outside the workspace: registry and git
   dependencies), not incremental, in cargo's per-unit directory (`target/<profile>/build/<pkg>/<hash>/out`),
   without `-l` native libraries, and not linked with native search paths or linker arguments.
   * When the wrapper compiles such a unit, it records `.aivs-rustc-<crate><extra>.json` next to the
     outputs. It holds a key (BLAKE3 of the rustc path, every argument and the cwd, with the workspace
     path normalized, plus the `CARGO*` environment, `OUT_DIR`, `SDKROOT`, `*_DEPLOYMENT_TARGET`,
-    `RUSTC_BOOTSTRAP` and `RUSTUP_TOOLCHAIN`). It also holds the BLAKE3 of every input (each file
-    in the dep-info, which covers sources, `include!`/`include_bytes!` and generated `OUT_DIR` files;
-    the crate root; every `--extern` crate), the values of the `env!`/`option_env!` variables, the
-    outputs (name, size, mtime) and rustc's stderr. The outputs are the notified artifacts plus this
-    unit's own object files. Any other new file in the directory means nothing is recorded. If
-    native search paths were present, it is recorded only when the rlib holds nothing but rustc's
-    own members (no bundled static library).
-  * Before compiling a unit, the wrapper looks for the same directory in sibling workspaces (and
-    bases). A donor is used only if the key matches, every recorded input hashes the same in *this*
-    workspace now, the env-deps have the same values, and the donor's outputs still have the
-    recorded size and mtime before and after cloning. Then the outputs are cloned (APFS: no space),
-    the dep-info is rewritten to this workspace, all outputs are touched (as a compile would) and
-    rustc's stderr is replayed (artifact notifications keep cargo's pipelining working). Any
-    mismatch, or any error, means rustc runs as usual. A wrong reuse needs a rustc input that is
-    neither in its command line, environment, dep-info nor `--extern` crates: a proc-macro reading
-    an undeclared file, for example. Cargo's own freshness check misses those too.
+    `RUSTC_BOOTSTRAP`, `RUSTUP_TOOLCHAIN`, `AIVS_RUSTC_WRAPPER`, and the content of a `--target
+    <spec>.json`). It also holds the BLAKE3 of every input: each file in the dep-info (sources,
+    `include!`/`include_bytes!` and generated `OUT_DIR` files), the crate root, every `--extern`
+    crate, and for linking units (proc macros, build scripts) every crate file in the per-unit
+    `-L dependency=` directories, which are the transitive dependencies the linker can pull code
+    from. It also holds the values of the `env!`/`option_env!` variables, the outputs (name, size,
+    mtime), the dep-info itself with the workspace path replaced by a placeholder, and rustc's
+    stderr. The outputs are the notified artifacts plus this unit's own object files. Any other new
+    file in the directory means nothing is recorded. If native search paths were present, it is
+    recorded only when the rlib holds nothing but rustc's own members (no bundled static library).
+  * **Nothing is recorded** when an output (other than the dep-info) contains the workspace path,
+    in any spelling: as cargo passed it, canonical, and with or without macOS's `/private`. That is a
+    crate that embeds a path the remap doesn't cover: `env!("OUT_DIR")`, a `cargo:rustc-env`
+    variable naming a file in `OUT_DIR`, a path a build script wrote into generated code. Reusing
+    such a unit would make the other workspace's binary use this workspace's files, and fail once
+    this workspace is gone. Nothing is recorded either when the crate root, an `--extern` crate or a
+    linked transitive crate changed while rustc ran (hashed before and after), or any input's mtime
+    is newer than the compile's start.
+  * Before compiling a unit, the wrapper looks for the same directory in the **donors** (below). A
+    donor is used only if the key matches, the env-deps have the same values (only `OUT_DIR`, which
+    names the unit's own directory, is compared with the workspace path normalized; it can only
+    reach the outputs by being embedded, which the record check refuses), every recorded input hashes
+    the same in *this* workspace now, every output name is a plain file name (no `/`, `..`, NUL,
+    `.aivs-tmp*`), and the donor's outputs still have the recorded size and mtime before and after
+    cloning. Then the outputs are cloned (APFS: no space), the dep-info is written from the record
+    with this workspace's path (so cargo's next build is a no-op, whatever workspace or base the donor
+    was made from), all outputs are touched (as a compile would) and rustc's stderr is replayed
+    (artifact notifications keep cargo's pipelining working). Any mismatch, or any error, means rustc
+    runs as usual.
   * Workspace members (incremental, edited by the agent) are never reused, and build-script *runs*
     aren't either (cargo runs them, not rustc).
-* Settings: `aivs.cargo.remap-paths` (default true; false removes `<mnt>/.cargo`) and
-  `aivs.cargo.reuse` (default true). Both take effect at the next `jj workspace add`.
-  `AIVS_RUSTC_WRAPPER=sccache` chains another wrapper. `AIVS_RUSTC_DEBUG=1` logs each reuse decision
-  to stderr. An environment `RUSTC_WRAPPER`, or a repository `.cargo/config.toml` with its own
-  `rustc-wrapper`, takes precedence, and then builds are as before.
+* **Trust: who may be a donor.** A record and its outputs were written by whoever ran that build.
+  The checks above compare a donor's record with the donor's own files and this workspace's inputs;
+  they can't tell whether the donor's outputs came from those inputs. An agent could compile other
+  code into its own unit directory and write a matching record, and every workspace reusing from it
+  would run that code (at build time, too, for build scripts and proc macros). So by default only
+  **trusted donors** are used:
+  * A base is trusted when the user made it from their own checkout: `jj aivs init` (the checkout it
+    runs in, never an aivs workspace) or `jj aivs import` of a directory outside the workspaces and
+    the aivs home. The base's metadata (`<home>/bases/<name>.base`, `"trusted": true`) records that,
+    and only these commands set it. `jj aivs snapshot <ws>`, `jj workspace add --from` and bases made
+    by an older aivs are untrusted.
+  * `jj aivs warm [--base <name>] [--tests] [-- <cargo args>]` (or `jj aivs init --warm`) gives a
+    trusted base its dependency builds. It clones the base's files to `<home>/tmp/warm-<pid>/<name>`
+    (without `target/`), runs `cargo build` (with `--tests` also `cargo test --no-run`) there through
+    the wrapper, and keeps the unit directories that hold a record in `<home>/bases/<name>.warm/`,
+    replacing the previous ones atomically. Run it again after the base changes, or to add a profile
+    (`-- --release`). The default base is `aivs.default-base`, else `main`. It refuses an untrusted
+    base; `--trust` marks it trusted first, for a base you vouch for (warming runs its build scripts
+    and proc macros as you). Run it in the environment the agents build in: the `CARGO_*` variables are
+    part of the key. `jj aivs base list` shows `trusted` and `warm`; `jj aivs base rm` removes the
+    warm builds too.
+  * Donors: the warm builds of trusted bases, after checking each base's metadata. Agents can't
+    write them: they are in `<home>/bases`, outside every workspace (the wrapper uses no trusted
+    donor if `<home>/bases` is inside `<mnt>` or the workspace). This assumes that agents are confined
+    to their workspace (they can't write `<home>`, or run `jj aivs warm`/`init`/`import` as the user
+    outside the sandbox), and that the toolchain and `$CARGO_HOME` (registry sources, git checkouts)
+    are not writable by them; cargo itself trusts those too.
+  * `aivs.cargo.reuse-from-workspaces = true` (opt-in) also makes every other workspace and every base
+    tree (`<home>/bases/*.tree`) a donor, as before this change. Use it only where **every workspace
+    must trust every other one** (one agent, or agents whose code you would run anyway): a planted
+    unit is reused (`tests/reflink-cargo.sh` checks that it is, with the setting, and isn't without).
+    An untrusted donor's stderr is not replayed as it is: only its artifact notifications for the
+    unit's own outputs, re-encoded (no escape sequences reach the terminal).
+  * Remapping is on regardless, so dedup shares remapped outputs between workspaces either way.
+* Settings: `aivs.cargo.remap-paths` (default true; false removes `<mnt>/.cargo`),
+  `aivs.cargo.reuse` (default true) and `aivs.cargo.reuse-from-workspaces` (default false). They take
+  effect at the next `jj workspace add` (the wrapper script is shared by all workspaces).
+  `AIVS_RUSTC_WRAPPER=sccache` chains another wrapper. `AIVS_RUSTC_DEBUG=1` logs each reuse and record
+  decision to stderr. An environment `RUSTC_WRAPPER`, or a repository `.cargo/config.toml` with its own
+  `rustc-wrapper`, takes precedence, and then builds are as before. Conversely aivs' config replaces a
+  `build.rustc-wrapper` from `~/.cargo/config.toml` (or a config above the workspaces) in the
+  workspaces. `jj aivs init` and `jj workspace add` warn about both cases and suggest
+  `AIVS_RUSTC_WRAPPER` (an `RUSTC_WRAPPER` in their environment; a `build.rustc-wrapper` in
+  `$CARGO_HOME/config.toml` or a parent directory's `.cargo/config.toml`).
 
-**Measurements** (M3 Ultra, macOS 26, APFS; `bench/reflink-cargo.sh`, this repository at `7dbe92f`,
-debug profile; *off* = `aivs.cargo.remap-paths=false`, the behavior before this change;
-*remap* = `aivs.cargo.reuse=false`. Other jobs shared the machine (load 10–20), so times vary by
+**Measurements with trusted donors** (same machine and benchmark, `bench/reflink-cargo.sh clean
+<mode>`, this repository at `7dbe92f`, debug profile; load average 8–14 from other jobs). The machine
+was slower than for the tables below (a clean build took 80 s instead of 45 s), so compare within a
+table. *default* = no warm base (nothing trusted to reuse: like *remap*); *warm* = `jj aivs warm`
+once after `init`, before the workspaces; *workspaces* = `aivs.cargo.reuse-from-workspaces = true`
+(the default before this change):
+
+| | off | default | warm (default + `jj aivs warm`) | workspaces (opt-in) |
+|---|---|---|---|---|
+| `jj aivs warm` (once per base state) | – | – | 74.2 s, 2.4 GB in `main.warm` | – |
+| a1 build | 79.7 s | 82.6 s | **61.5 s** | 79.1 s |
+| a2 build | 79.0 s | 79.9 s | **62.4 s** | 59.1 s |
+| disk added by a1 / a2 (`df`) | 2,691 / 1,994 MiB | 2,727 / 2,731 MiB | **346 / 298 MiB** | 2,696 / 848 MiB |
+| `jj aivs dedup` | 1,472 files, 1,210 MiB | 1,762 files, 2,397 MiB | 13 files, 8 MiB | 13 files, 13 MiB |
+| rebuild afterwards, binary, `jj st`, `git status` | no-op, runs, clean | no-op, runs, clean | no-op, runs, clean | no-op, runs, clean |
+
+With a warm base, *every* workspace's first build reuses the dependencies (a1 too, not only the
+second workspace), and none of them writes its own copy. All 458 dependency units of this
+repository were reused (`AIVS_RUSTC_DEBUG=1`: none refused by the path check; their reuse checks
+took 4 s in total). The binary of the build before this change, run in the same conditions with
+its all-donor reuse, took 93 s for a1 and 69.6 s for a2.
+
+What the remaining 60 s are: the `aivs` crate itself (27 s, incremental, as before) and running
+the build scripts. On this machine macOS spends about 0.5 s on the first run of any new executable
+file (a clone or a copy alike; the next run takes 3 ms), and a workspace runs about 55 build scripts
+(cargo's `--timings` showed each build-script run taking about 18 s at once). A reused build script
+is a new file in each workspace, so this cost stays. The earlier measurements below (a2 23.0 s with
+reuse from workspaces) were taken on a less busy day, when a clean build took 43–48 s.
+
+**Earlier measurements** (M3 Ultra, macOS 26, APFS; `bench/reflink-cargo.sh`, this repository at `7dbe92f`,
+debug profile; *off* = `aivs.cargo.remap-paths=false`, the behavior before remapping;
+*remap* = `aivs.cargo.reuse=false`; *reuse* = reuse from every workspace, the default before trusted
+donors, now `aivs.cargo.reuse-from-workspaces = true`. Other jobs shared the machine (load 10–20), so times vary by
 about ±10 %, and `df` by a few hundred MB.)
 
 Two workspaces with no `target/` in the base, `cargo build` in a1 then a2, then `jj aivs dedup`:
 
-| | off | remap | reuse (default) |
+| | off | remap | reuse (from workspaces) |
 |---|---|---|---|
 | a1 build | 48.0 s | 40.4 s | 42.9 s |
 | a2 build | 44.7 s | 38.8 s | **23.0 s** |
@@ -1043,7 +1125,7 @@ The base's `target/` built in the main checkout (42–48 s); then both workspace
 dependency change (a `serde_json` feature: 5 packages, including jj-lib and jj-cli) and one edit of
 the `aivs` crate:
 
-| | off | remap | reuse (default) |
+| | off | remap | reuse (from workspaces) |
 |---|---|---|---|
 | first build in a1, a2 (cloned `target/`) | no-op (1.7 s, 1.5 s) | no-op (2.0 s, 1.6 s) | no-op (1.9 s, 1.7 s) |
 | dependency change, a1 | 28.1 s | 27.8 s | 26.8 s |
@@ -1056,29 +1138,49 @@ What remains in a2's dependency change with reuse is the `aivs` crate itself: in
 first compile in a workspace can't use the cache from the base's path. The `df` numbers for a2 in
 the *off* run are too low (outside activity); the dedup estimate shows what was duplicated.
 
-Correctness: `tests/reflink-cargo.sh` (44 checks, passes on macOS) uses a synthetic project with a
-`file://` git dependency whose build script writes code into `OUT_DIR` and which has an
-`option_env!`. It checks:
+Correctness: `tests/reflink-cargo.sh` (84 checks, passes on macOS; `AIVS_BIN=<binary>` runs it
+against another build: 27 of the checks fail with the binary before the trust model, `eb450ba`)
+uses a synthetic project with two `file://` git dependencies. `dep` has a build script that writes
+code into `OUT_DIR` and an `option_env!`. `odep` embeds its workspace's paths: `env!("OUT_DIR")`,
+and a `cargo:rustc-env` path to a file in `OUT_DIR` that it reads at run time. It checks:
 * the config is written outside the workspaces; `jj st` and `git status` are clean in the main
-  checkout and the workspaces;
-* the dependency's rlib and build script are byte-identical and contain no workspace path; debug
-  info and the debug map are relative;
-* a2 reuses a1's unit, gives the same output, rebuilds as a no-op, and `cargo test` passes;
-* a changed env-dep, a changed generated `OUT_DIR` file, and a donor output changed after it was
+  checkout and the workspaces; the base made by `init` is trusted;
+* `odep` is never recorded (in a workspace or a warm base), and every workspace's binary names its
+  own `OUT_DIR` and reads its file, also after the workspace that compiled first is forgotten;
+* by default a2 doesn't reuse a1's units (untrusted), and the outputs are byte-identical anyway and
+  contain no workspace path; debug info and the debug map are relative; records hold the dep-info
+  normalized;
+* with `aivs.cargo.reuse-from-workspaces`: a3 reuses, gives the same output, rebuilds as a no-op;
+  a changed env-dep, a changed generated `OUT_DIR` file, and a donor output changed after it was
   recorded each make the wrapper compile instead (the outputs show the new values);
+* trust: a workspace plants a unit (outputs built with `DEP_MODE=fancy`, under a genuine record of
+  the plain build). By default another workspace doesn't reuse it and prints `plain`; a snapshot of
+  that workspace is an untrusted base, which `jj aivs warm` refuses and which is no donor either;
+  with the opt-in the planted unit *is* reused (`fancy`), which is what the opt-in means. A record
+  with an output named `../escape` is rejected;
+* reuse from a base snapshotted from a workspace that was then forgotten: the dep-info names the
+  reuser's files, and the next two builds are no-ops (before, they rebuilt every time);
+* `jj aivs warm`: the warm base holds the `dep` unit, not `odep`; a new workspace reuses from it
+  (`(trusted)` in the log, nothing from workspaces), prints `plain` (not the planted unit),
+  is byte-identical, builds again as a no-op and passes `cargo test`; warming again reuses the
+  previous warm build; `jj aivs base rm` removes it;
+* warnings for `RUSTC_WRAPPER` and for `build.rustc-wrapper` in `$CARGO_HOME/config.toml`, none
+  otherwise;
 * a member edit rebuilds only in its workspace;
 * `reuse=false` keeps identical bytes, `remap-paths=false` removes the config (path-dependent
   again), and the script runs plain rustc without aivs.
 
-`tests/reflink-backend.sh` (32) and `tests/reflink-dedup.sh` (39) still pass. `cargo test`: 18
-(6 new unit tests: argument and dep-info parsing, path normalization, `ar` member names, config
-install/remove). In all three benchmark runs the binaries ran and `jj st` and `git status` showed
-only the intended edits.
+`tests/reflink-backend.sh` (32) and `tests/reflink-dedup.sh` (39) still pass. `cargo test`: 30,
+including the wrapper's unit tests (argument and dep-info parsing, path normalization and
+spellings, `ar` member names, config install/remove, setting round-trip, output names, no ld64
+arguments with a custom linker, `rustc-wrapper` in cargo configs, untrusted stderr filtering).
 
 Concurrency: `tests/reflink-cargo-concurrent.sh` builds many workspaces at once. Its project uses
 vendored crates.io dependencies (serde with derive, serde_json, itoa, memchr; made once with
 `cargo vendor --offline`) and two `file://` git crates (`dep`, with a build script, an
-`option_env!`, a feature and a v2 branch; `mid`, which depends on it). The reference is a second
+`option_env!`, a feature and a v2 branch; `mid`, which depends on it; `odep`, which embeds its
+`OUT_DIR` and must never be reused: every binary checks that `odep`'s `OUT_DIR` is in its own
+workspace and its file readable). The reference is a second
 repository with `aivs.cargo.reuse=false`, one workspace for each of the 6 dependency states: base,
 a feature, another version (git branch), a `[patch]` path dependency, an `option_env!` variable,
 and a build-script variable. Each scenario runs `ITER` rounds with `NWS` workspaces (default 2 × 6,
@@ -1089,7 +1191,13 @@ about 4 min; `STRESS=1`: 5 × 8):
    `jj workspace forget`-ten during the builds;
 4. `cargo build`, `cargo test --no-run` and `cargo check` at once in one workspace;
 5. `jj aivs dedup` in a loop plus `dedup --watch` during the builds;
-6. builds interrupted with SIGINT to the process group (Ctrl-C) at random moments, then rebuilt.
+6. builds interrupted with SIGINT to the process group (Ctrl-C) at random moments, then rebuilt;
+7. the default trust: `jj aivs warm`, then new workspaces in rotating states build at once while
+   the base is warmed again (its warm build replaced under them). A workspace that built two
+   states stays around; nothing may be reused from it, only from the warm base.
+
+Scenarios 1–6 run with `aivs.cargo.reuse-from-workspaces = true` (they test reuse between
+workspaces under concurrency).
 
 After each round, every workspace's binary must print the expected line for *its* state; every
 dependency rlib, rmeta and dylib must be byte-identical to the reference for that state; a rebuild
@@ -1100,7 +1208,10 @@ everything. Scenario 6 found that an interrupted reuse left `.aivs-tmp.*` files 
 wrapper removes its own leftovers from the unit's directory before running the unit (cargo's build
 lock means no other wrapper is working there). It also removes the unit's own record before
 replacing its outputs. Results: default 95/95 in 217 s; stress 203/203 in 840 s, with about 160
-units reused per round of 8 builds (load average 25–37 from other jobs on a 28-core machine).
+units reused per round of 8 builds (load average 25–37 from other jobs on a 28-core machine). With
+`odep` and scenario 7: default 114/114 in 413 s (load 13–21), 116 units reused from the warm base
+per round of 6 builds, none from a workspace; `odep` was refused 247 times ("contains the
+workspace path"), and was never reused.
 
 **Limits**
 
@@ -1120,6 +1231,16 @@ units reused per round of 8 builds (load average 25–37 from other jobs on a 28
   `CARGO_PRIMARY_PACKAGE`).
 * A reused unit's files are clones of the donor's. Deleting or rebuilding the donor doesn't affect
   them.
+* By default only warm bases are donors, so dependency builds are shared only for the dependency
+  state of a warmed base (and the profiles and commands it was warmed with). A dependency change
+  made in a workspace compiles in each workspace that makes it, as without reuse, unless
+  `aivs.cargo.reuse-from-workspaces` is on.
+* Residual risks of a reuse that was checked: a proc macro or build script that reads files or
+  environment variables it doesn't declare (no `rerun-if-*`, not in the dep-info) can produce
+  different outputs from the same recorded inputs. Cargo's own freshness check misses those too.
+  A crate whose output depends on the *length* of its `OUT_DIR` (`env!("OUT_DIR").len()`) without
+  embedding it is not caught by the path check. Trusted donors rely on agents not being able to
+  write `<home>`, the toolchain or `$CARGO_HOME` (see Trust above).
 * Linux: the wrapper works for the reflink backend (btrfs/XFS), minus the Apple link arguments; not
   run there. The FUSE backend (stable path `<mnt>/ws`) doesn't need it and is unchanged.
 
