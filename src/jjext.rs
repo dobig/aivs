@@ -402,6 +402,8 @@ pub(crate) struct Loc {
     pub stable_name: String,
     pub daemon_args: Vec<String>,
     pub backend: ops::Backend,
+    /// Reflink: the cargo rustc-wrapper for workspaces (`aivs.cargo.remap-paths`, `aivs.cargo.reuse`).
+    pub cargo: crate::cargowrap::Mode,
 }
 
 impl Loc {
@@ -416,7 +418,22 @@ impl Loc {
     pub fn new_ws(&self, wsn: &str, base: &str) -> anyhow::Result<std::time::Duration> {
         match self.backend {
             ops::Backend::Fuse => ops::new_ws(&self.mnt, wsn, base),
-            ops::Backend::Reflink => ops::reflink_new_ws(&self.home, &self.mnt, wsn, base),
+            ops::Backend::Reflink => {
+                let t = ops::reflink_new_ws(&self.home, &self.mnt, wsn, base)?;
+                self.install_cargo_config();
+                Ok(t)
+            }
+        }
+    }
+
+    /// Reflink: (re)write `<mnt>/.cargo/` (path-independent builds); a failure is only a warning.
+    pub fn install_cargo_config(&self) {
+        if self.backend != ops::Backend::Reflink {
+            return;
+        }
+        let r = std::env::current_exe().and_then(std::fs::canonicalize).and_then(|exe| crate::cargowrap::install(&self.mnt, self.cargo, &exe));
+        if let Err(e) = r {
+            eprintln!("Warning: cargo path remapping for aivs workspaces not set up: {e}");
         }
     }
 
@@ -541,6 +558,10 @@ pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend
         stable_name: s.get_string("aivs.stable-name").unwrap_or_else(|_| "ws".into()),
         daemon_args: s.get::<Vec<String>>("aivs.daemon-args").unwrap_or_default(),
         backend,
+        cargo: {
+            let remap = s.get_bool("aivs.cargo.remap-paths").unwrap_or(true);
+            crate::cargowrap::Mode { remap, reuse: remap && s.get_bool("aivs.cargo.reuse").unwrap_or(true) }
+        },
     })
 }
 
@@ -1640,6 +1661,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             if bname != "main" {
                 set("aivs.default-base", &bname)?;
             }
+            loc.install_cargo_config();
             match backend {
                 ops::Backend::Fuse => writeln!(ui.status(), "aivs enabled (fuse): home {}, mount {}", loc.home.display(), loc.mnt.display())?,
                 ops::Backend::Reflink => writeln!(
