@@ -124,6 +124,9 @@ pub fn reflink_rm_ws(home: &Path, mnt: &Path, wsn: &str) -> Result<()> {
         reflink::remove_tree(&dir).with_context(|| format!("remove {}", dir.display()))?;
     }
     let _ = std::fs::remove_file(ws::ws_header_path(home, wsn));
+    // Replaced files of that workspace waiting in the dedup quarantine go with it.
+    #[cfg(target_os = "macos")]
+    crate::quarantine::discard_root(home, &format!("ws:{wsn}"));
     Ok(())
 }
 
@@ -477,6 +480,13 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
     let warm = crate::cargowrap::warm_dir(home, name);
     if warm.exists() {
         reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::quarantine::discard_root(home, &format!("base:{name}"));
+        if let Some(w) = warm.file_name() {
+            crate::quarantine::discard_root(home, &format!("base:{}", w.to_string_lossy()));
+        }
     }
     Ok(())
 }

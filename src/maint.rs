@@ -24,6 +24,8 @@
 //!   from other inputs (`cargowrap::warm_inputs`: the base itself, its `Cargo.lock`, toolchain files,
 //!   `rustc -vV`). A warm that failed is retried when its inputs change, or after an hour.
 //! * **Stop.** SIGTERM/SIGINT, or when the aivs home or the repository is gone.
+//! * **Quarantine.** Replaced files wait in `<home>/.aivs-dedup-quarantine` (quarantine.rs) for
+//!   `aivs.dedup.grace` (10 min); the watcher sweeps it every 2 s while it has entries.
 //! * **Status.** `<home>/maint.json` (`Status`), shown by `jj aivs status` and
 //!   `jj workspace list --aivs`; log in `<home>/maint.log`, cargo output of warms in
 //!   `<home>/warm-<base>.log`.
@@ -58,6 +60,8 @@ pub struct Config {
     pub quiet: Duration,
     pub min_size: u64,
     pub rescan: Duration,
+    /// Quarantine grace period (`aivs.dedup.grace`).
+    pub grace: Duration,
 }
 
 impl Config {
@@ -147,6 +151,13 @@ pub struct Status {
     pub warm_paused: bool,
     #[serde(default)]
     pub stop_reason: String,
+    /// Replaced files waiting in quarantine, and conflicts (quarantine.rs).
+    #[serde(default)]
+    pub quarantine_files: usize,
+    #[serde(default)]
+    pub quarantine_bytes: u64,
+    #[serde(default)]
+    pub quarantine_conflicts: usize,
 }
 
 fn now_ms() -> u64 {
@@ -196,12 +207,14 @@ pub fn running(home: &Path) -> bool {
 fn config_id(p: &Paths, c: &Config, exe: &Path) -> String {
     let exe_id = fs::metadata(exe).map(|m| format!("{}:{}", m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()))).unwrap_or_default();
     format!(
-        "v1 dedup={} warm={} quiet={} min={} rescan={} mnt={} repo={} checkout={} exe={}@{exe_id}",
+        "v2 dedup={} warm={} quiet={} min={} rescan={} grace={} hook={} mnt={} repo={} checkout={} exe={}@{exe_id}",
         c.dedup,
         c.warm,
         c.quiet.as_secs_f64(),
         c.min_size,
         c.rescan.as_secs(),
+        c.grace.as_secs_f64(),
+        std::env::var("AIVS_DEDUP_TEST_HOOK").unwrap_or_default(),
         p.mnt.display(),
         p.repo.display(),
         p.checkout.map(|c| c.display().to_string()).unwrap_or_default(),
@@ -272,6 +285,8 @@ pub fn ensure(p: &Paths, c: &Config) -> Result<Ensured> {
         .arg(c.min_size.to_string())
         .arg("--rescan")
         .arg(c.rescan.as_secs().to_string())
+        .arg("--grace")
+        .arg(c.grace.as_secs_f64().to_string())
         .arg("--config")
         .arg(&id);
     if let Some(co) = p.checkout {
@@ -360,6 +375,9 @@ pub fn describe(home: &Path, c: &Config) -> String {
         parts.push(format!("{} files blocked (open or in a busy workspace)", s.blocked));
     }
     parts.push(format!("replaced {} files, reclaimed ~{} since it started", s.totals.replaced, crate::ops::human(s.totals.bytes_reclaimed)));
+    if s.totals.swapped_back + s.totals.quarantine_restored > 0 {
+        parts.push(format!("put back {} replaced files that were written to", s.totals.swapped_back + s.totals.quarantine_restored));
+    }
     for (b, w) in &s.warms {
         match w.state.as_str() {
             "done" => parts.push(format!("base {b} warm ({} units)", w.units)),
@@ -410,6 +428,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         quiet: Duration::from_secs_f64(get("quiet")?.parse().context("--quiet")?),
         min_size: get("min-size")?.parse().context("--min-size")?,
         rescan: Duration::from_secs(get("rescan")?.parse().context("--rescan")?),
+        grace: fl.get("grace").and_then(|g| g.parse::<f64>().ok()).filter(|g| g.is_finite() && *g >= 0.0).map_or(crate::quarantine::DEFAULT_GRACE, Duration::from_secs_f64),
     };
     crate::sys::background_self();
     let _ = std::env::set_current_dir("/");
@@ -482,7 +501,7 @@ fn pass_info(r: &dedup::Report, full: bool) -> PassInfo {
 
 /// Runs until a stop signal or `alive` fails; returns why it stopped.
 fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh: &Shared, alive: &dyn Fn() -> bool) -> Result<String> {
-    let opts = dedup::Opts { min_size: cfg.min_size, quiet: cfg.quiet, dry_run: false, include_busy: false };
+    let opts = dedup::Opts { min_size: cfg.min_size, quiet: cfg.quiet, grace: cfg.grace, dry_run: false, include_busy: false };
     let mut w: Option<Watcher> = None;
     if cfg.dedup {
         sh.st.lock().unwrap().state = "scanning".into();
@@ -556,6 +575,9 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
             st.files_indexed = wt.files_indexed().1;
             st.totals = wt.totals.clone();
             st.dedup_caught_up = wt.caught_up();
+            st.quarantine_files = wt.quarantine.files;
+            st.quarantine_bytes = wt.quarantine.bytes;
+            st.quarantine_conflicts = wt.quarantine.conflicts;
             st.last_event_ms = wt.last_event.map(|t| now_ms().saturating_sub(t.elapsed().as_millis() as u64));
         } else {
             st.dedup_caught_up = true;
@@ -569,7 +591,19 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         }
         st.caught_up = caught_up;
         // Write on any change of what a reader waits for, and every 5 s.
-        let key = format!("{} {} {} {} {:?} {} {} {}", st.caught_up, st.pending, st.retry, st.state, st.warming, st.totals.replaced, st.warms.len(), st.warm_paused);
+        let key = format!(
+            "{} {} {} {} {:?} {} {} {} {} {}",
+            st.caught_up,
+            st.pending,
+            st.retry,
+            st.state,
+            st.warming,
+            st.totals.replaced,
+            st.warms.len(),
+            st.warm_paused,
+            st.quarantine_files,
+            st.quarantine_conflicts
+        );
         if key != last_written || last_write.elapsed() >= Duration::from_secs(5) {
             st.updated_ms = now_ms();
             write_status(home, &st);

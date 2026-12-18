@@ -392,6 +392,21 @@ pub(crate) struct DedupArgs {
     /// List every replaced group (default: the 20 largest)
     #[arg(long)]
     all: bool,
+    /// Keep replaced files in quarantine at least this many seconds before deleting them
+    /// (default: `aivs.dedup.grace`, else 600)
+    #[arg(long, value_name = "SECONDS")]
+    grace: Option<f64>,
+    /// List the quarantine (replaced files waiting for their grace period, conflicts, orphans);
+    /// with --restore/--discard, resolve entries. Nothing else is done.
+    #[arg(long)]
+    recover: bool,
+    /// With --recover: put the quarantined version of entry ID back at its path (what is at the
+    /// path takes its place in quarantine; nothing is overwritten)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    restore: Vec<String>,
+    /// With --recover: delete the quarantined file of entry ID (or an orphan's name)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    discard: Vec<String>,
     #[command(flatten)]
     loc: LocArgs,
 }
@@ -837,13 +852,25 @@ pub(crate) fn maint_config(helper: &CommandHelper, loc: &Loc) -> crate::maint::C
         .unwrap_or(crate::dedup::DEFAULT_MIN_SIZE)
         .max(1);
     let rescan = s.get_int("aivs.auto.rescan-interval").ok().map_or(3600, |v| v.max(60) as u64);
+    let grace = dedup_grace(s);
     crate::maint::Config {
         dedup: s.get_bool("aivs.auto.dedup").unwrap_or(true),
         warm: loc.cargo.reuse && s.get_bool("aivs.auto.warm").unwrap_or(true),
         quiet,
         min_size,
         rescan: std::time::Duration::from_secs(rescan),
+        grace,
     }
+}
+
+/// `aivs.dedup.grace` (seconds), else 600.
+#[cfg(target_os = "macos")]
+fn dedup_grace(s: &jj_lib::settings::UserSettings) -> std::time::Duration {
+    s.get::<f64>("aivs.dedup.grace")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.grace").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::quarantine::DEFAULT_GRACE, std::time::Duration::from_secs_f64)
 }
 
 /// After any command in a reflink repository: make sure its maintenance daemon runs (or is
@@ -1637,6 +1664,10 @@ fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>, ma
         if let Some(c) = maint {
             writeln!(out, "daemon: {}", crate::maint::describe(&loc.home, c))?;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = crate::quarantine::describe(&loc.home) {
+            writeln!(out, "dedup quarantine: {d}")?;
+        }
     }
     let (mounted, daemon) = match loc.backend {
         ops::Backend::Fuse => (ops::is_mounted(&loc.mnt), ctl::ping(&loc.home)),
@@ -2142,6 +2173,11 @@ fn dedup_opts(helper: &CommandHelper, a: &DedupArgs) -> Result<crate::dedup::Opt
         }
         o.quiet = std::time::Duration::from_secs_f64(q);
     }
+    o.grace = match a.grace {
+        Some(g) if g >= 0.0 && g.is_finite() => std::time::Duration::from_secs_f64(g),
+        Some(g) => return Err(user_error(format!("bad grace period {g}"))),
+        None => dedup_grace(s),
+    };
     Ok(o)
 }
 
@@ -2159,6 +2195,9 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
     #[cfg(target_os = "macos")]
     {
         let opts = dedup_opts(helper, a)?;
+        if a.recover {
+            return recover_cmd(ui, helper, loc, a);
+        }
         crate::dedup::install_signal_handlers();
         if a.watch {
             if a.dry_run {
@@ -2172,11 +2211,68 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
             let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
             v["min_size"] = opts.min_size.into();
             v["quiet_period"] = opts.quiet.as_secs_f64().into();
+            v["grace"] = opts.grace.as_secs_f64().into();
             return agent::print_json(ui, &v);
         }
         print_dedup_report(ui, &r, &opts, a.all)?;
         Ok(())
     }
+}
+
+/// `jj aivs dedup --recover [--restore ID]... [--discard ID]...`
+#[cfg(target_os = "macos")]
+fn recover_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs) -> Result<(), CommandError> {
+    let _l = crate::dedup::lock(&loc.home).map_err(ae)?;
+    let checkout = checkout_of(helper);
+    let roots = crate::dedup::roots(&loc.home, &loc.mnt, checkout.as_deref());
+    let mut q = crate::quarantine::Quarantine::open(&loc.home).map_err(ae)?;
+    let ctx = crate::quarantine::Ctx { home: &loc.home, mnt: &loc.mnt, roots: &roots };
+    let mut done = vec![];
+    for id in &a.restore {
+        done.push(q.restore_cmd(id, &ctx).map_err(ae)?);
+    }
+    for id in &a.discard {
+        done.push(q.discard(id).map_err(ae)?);
+    }
+    let entries: Vec<&crate::quarantine::Entry> = q.entries.values().collect();
+    if agent::json() {
+        let v = serde_json::json!({
+            "done": done,
+            "entries": entries.iter().map(|e| serde_json::json!({
+                "id": e.id, "path": e.dst, "quarantined": q.path(&e.id), "state": e.state, "size": e.q.meta.size,
+                "since_ms": e.since_ms, "note": e.note,
+            })).collect::<Vec<_>>(),
+            "orphans": q.orphans.iter().map(|o| q.path(o)).collect::<Vec<_>>(),
+            "summary": q.summary(),
+        });
+        return agent::print_json(ui, &v);
+    }
+    let mut out = ui.stdout();
+    for d in &done {
+        writeln!(out, "{d}")?;
+    }
+    if entries.is_empty() && q.orphans.is_empty() {
+        writeln!(out, "The dedup quarantine ({}) is empty.", q.dir.display())?;
+        return Ok(());
+    }
+    let now = crate::quarantine::now_ms();
+    for e in &entries {
+        writeln!(
+            out,
+            "{} {:<8} {} ({}, {} s ago){}",
+            e.id,
+            e.state,
+            e.dst.display(),
+            ops::human(e.q.meta.size),
+            now.saturating_sub(e.since_ms) / 1000,
+            if e.note.is_empty() { String::new() } else { format!(": {}", e.note) }
+        )?;
+    }
+    for o in &q.orphans {
+        writeln!(out, "{o} orphan   {} (no journal record: origin unknown)", q.path(o).display())?;
+    }
+    writeln!(out, "Quarantined files are in {}. `--restore ID` puts one back at its path (what is there takes its place), `--discard ID` deletes it.", q.dir.display())?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2221,6 +2317,23 @@ fn print_dedup_report(ui: &mut Ui, r: &crate::dedup::Report, o: &crate::dedup::O
             "Busy (a process has its working directory there){}: {}",
             if o.include_busy { "" } else { "; their files were used as sources only (--include-busy)" },
             r.busy_workspaces.join(", ")
+        )?;
+    }
+    if r.swapped_back > 0 {
+        writeln!(out, "Put back right after the swap (changed, or open for writing): {}", r.swapped_back)?;
+    }
+    for l in &r.log {
+        writeln!(out, "Quarantine: {l}")?;
+    }
+    let q = &r.quarantine;
+    if q.files > 0 || !q.orphans.is_empty() {
+        writeln!(
+            out,
+            "Quarantine: {} replaced files ({}) kept for the grace period ({:.0} s){}",
+            q.files,
+            h(q.bytes),
+            o.grace.as_secs_f64(),
+            if q.conflicts > 0 { format!("; {} CONFLICTS: `jj aivs dedup --recover`", q.conflicts) } else { String::new() }
         )?;
     }
     writeln!(

@@ -20,21 +20,39 @@
 //!    replaced, then the biggest, then one containing a base file) and replace every file of the
 //!    other clusters (`replace`).
 //!
-//! Safety of one replacement (`replace`): the duplicate `dst` must have been quiet (mtime and
-//! ctime older than `quiet`), have one link, no immutable/append/compressed flags, not be open in
-//! any process we can inspect, and not be in a workspace where a process has its working directory
-//! (unless `include_busy`). Then:
-//! clone the source to a temporary file next to `dst` → check `dst` is still the inode/size/mtime/
-//! ctime that was hashed → compare the clone and `dst` byte for byte → copy `dst`'s xattrs, ACL,
-//! owner, mode, atime/mtime, creation time and flags onto the clone and check them →
-//! re-check `dst` → `renamex_np(RENAME_SWAP)` the clone and `dst` → check the swapped-out old
-//! file still has the hashed size and mtime (else swap back) → unlink it.
-//! What remains: a process that opens `dst` for writing after the open-file check and before the
-//! swap writes into the old inode, which is then unlinked (the write is lost from the path). The
-//! window is the few milliseconds of one replacement; files written that recently are excluded
-//! by the quiet period, so this needs a writer that keeps a file unmodified for `quiet` and then
-//! writes to it through a file descriptor opened in that window.
+//! Safety of one replacement (`replace_batch`): the duplicate `dst` must have been quiet (mtime
+//! and ctime older than `quiet`), have one link, no immutable/append/compressed flags, not be open
+//! or mapped in any process we can inspect, not be in a workspace where a process has its working
+//! directory (unless `include_busy`), and be on the volume of the aivs home. Then, per batch of up
+//! to `BATCH` files:
+//! 1. clone the source into the quarantine directory (`<home>/.aivs-dedup-quarantine/<id>`, see
+//!    quarantine.rs) → check `dst` is still the inode/size/mtime/ctime that was hashed → compare the
+//!    clone and `dst` byte for byte → copy `dst`'s xattrs, ACL, owner, mode, atime/mtime, creation
+//!    time and flags onto the clone and check them;
+//! 2. journal every prepared replacement (`swapping`) and fsync the journal;
+//! 3. per file: re-check `dst`, then `renameatx_np(RENAME_SWAP)` the clone and `dst` (directory
+//!    fds, so a renamed parent can't redirect it). The old inode is now in quarantine, never
+//!    unlinked here. If what came out of `dst` is not the inode we checked (renamed away, replaced
+//!    by an editor's save, a symlink, a directory), swap back;
+//! 4. **safeguard 1**: compare the old inode's full metadata (size, mtime, mode, owner, flags,
+//!    xattrs, ACL, link count) with what was checked; enumerate once for the whole batch which
+//!    processes hold the old inodes (fds, and mappings, `sys::proc_holders`). Changed, or held by a
+//!    writer (fd open for writing, shared writable mapping) → swap back (if `dst` is still our
+//!    clone). Readers are harmless: they read the same bytes, from the old inode, which stays in
+//!    quarantine while they hold it;
+//! 5. **safeguard 2**: the old inode waits in quarantine for the grace period and until nobody
+//!    holds it; it is deleted only if its content hash and metadata are still the replaced ones.
+//!    If it changed and `dst` didn't, it is swapped back (the writer's data wins); if both changed,
+//!    it is kept as a conflict (`jj aivs dedup --recover`). A swap renames, which changes the ctime
+//!    of both inodes, so a write that lands between the last check and the swap (even a same-size
+//!    one with its mtime restored) is caught by that hash, not by step 4.
+//!
+//! What remains (docs/jj-dist.md §12): processes we can't inspect (other users without root)
+//! holding the old inode when the grace period ends, and then writing after it was deleted.
+//!
+//! Test hooks: `AIVS_DEDUP_TEST_HOOK` (see `hook`), inert when unset.
 
+use crate::quarantine::{Entry, Quarantine, Side};
 use crate::sys;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -47,11 +65,11 @@ use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Temporary clones are named `<TMP_PREFIX><pid>.<n>` next to the file they replace.
-pub const TMP_PREFIX: &str = ".aivs-dedup.";
+/// Replacements per batch: one journal fsync and one process enumeration each.
+pub const BATCH: usize = 64;
 /// APFS allocates 4 KiB blocks: a smaller file can't share less than one block anyway.
 pub const DEFAULT_MIN_SIZE: u64 = 4 << 10;
 pub const DEFAULT_QUIET: Duration = Duration::from_secs(30);
@@ -66,6 +84,8 @@ const BAD_FLAGS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE
 pub struct Opts {
     pub min_size: u64,
     pub quiet: Duration,
+    /// How long a replaced file stays in quarantine at least (`aivs.dedup.grace`).
+    pub grace: Duration,
     pub dry_run: bool,
     /// Also replace files in workspaces where some process has its working directory.
     pub include_busy: bool,
@@ -73,7 +93,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { min_size: DEFAULT_MIN_SIZE, quiet: DEFAULT_QUIET, dry_run: false, include_busy: false }
+        Opts { min_size: DEFAULT_MIN_SIZE, quiet: DEFAULT_QUIET, grace: crate::quarantine::DEFAULT_GRACE, dry_run: false, include_busy: false }
     }
 }
 
@@ -131,12 +151,12 @@ pub fn classify_any<'a>(roots: &[Root], p: &'a Path) -> Option<(usize, &'a Path)
 }
 
 /// The root containing `p` and `p` relative to it; None outside every root, inside `.jj`/`.git`
-/// or for our temporary files.
+/// or the quarantine directory.
 pub fn classify<'a>(roots: &[Root], p: &'a Path) -> Option<(usize, &'a Path)> {
     let (i, rel) = classify_any(roots, p)?;
     for c in rel.components() {
         let c = c.as_os_str().as_bytes();
-        if c == b".jj" || c == b".git" || c.starts_with(TMP_PREFIX.as_bytes()) {
+        if c == b".jj" || c == b".git" || c == crate::quarantine::DIR.as_bytes() {
             return None;
         }
     }
@@ -180,7 +200,7 @@ impl Stat {
     }
 
     /// Identity and content version: what must not change between hashing and replacing.
-    fn version(&self) -> (u64, u64, u64, (i64, i64), (i64, i64)) {
+    pub fn version(&self) -> (u64, u64, u64, (i64, i64), (i64, i64)) {
         (self.dev, self.ino, self.size, self.mtime, self.ctime)
     }
 
@@ -300,7 +320,7 @@ impl HashCache {
     }
 }
 
-fn hash_file(p: &Path, size: u64) -> io::Result<String> {
+pub fn hash_file(p: &Path, size: u64) -> io::Result<String> {
     let mut h = blake3::Hasher::new();
     if size >= 4 << 20 {
         h.update_mmap_rayon(p)?;
@@ -355,6 +375,14 @@ pub struct Report {
     pub skipped_files: Vec<SkipReport>,
     pub busy_workspaces: Vec<String>,
     pub groups: Vec<GroupReport>,
+    /// Replaced, then put back by safeguard 1 (changed, or open for writing, right after the swap).
+    pub swapped_back: u64,
+    /// What the quarantine sweep before the pass did.
+    pub sweep: crate::quarantine::SweepReport,
+    /// The quarantine after the pass.
+    pub quarantine: crate::quarantine::Summary,
+    /// Notable events (restores, conflicts, recoveries).
+    pub log: Vec<String>,
     pub ms: u64,
 }
 
@@ -382,22 +410,6 @@ pub struct Index {
     pub by_size: HashMap<u64, HashSet<PathBuf>>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
-    /// Temporary clones left by an interrupted run (see `remove_stale_tmp`).
-    pub stale_tmp: Vec<PathBuf>,
-}
-
-/// Remove temporary clones (`.aivs-dedup.<pid>.<n>`) whose process is gone (killed mid-replace).
-/// They are clones, never the only copy of anything.
-pub fn remove_stale_tmp(paths: &[PathBuf]) {
-    for p in paths {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let pid: Option<i32> = name.strip_prefix(TMP_PREFIX).and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok());
-        // SAFETY: kill with signal 0 only checks for existence.
-        let gone = pid.is_some_and(|pid| pid as u32 != std::process::id() && unsafe { libc::kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
-        if gone {
-            let _ = fs::remove_file(p);
-        }
-    }
 }
 
 impl Index {
@@ -433,7 +445,9 @@ impl Index {
     }
 
     /// Walk `dir` (a root or a directory inside one) and add its candidates. Stays on the
-    /// device of `dir`, never enters `.jj`/`.git`, ignores symlinks and special files.
+    /// device of `dir`, never enters `.jj`/`.git` or a quarantine directory, ignores symlinks and
+    /// special files. (Files named like the temporary clones of earlier versions,
+    /// `.aivs-dedup.<pid>.<n>`, are ordinary files now: clones are made in the quarantine.)
     /// Directories in `skip` (other roots inside this one) are not entered.
     pub fn scan_skip(&mut self, dir: &Path, min_size: u64, skip: &[PathBuf]) {
         let Ok(md) = fs::symlink_metadata(dir) else { return };
@@ -447,11 +461,7 @@ impl Index {
             for e in rd.flatten() {
                 let name = e.file_name();
                 let nb = name.as_bytes();
-                if nb == b".jj" || nb == b".git" {
-                    continue;
-                }
-                if nb.starts_with(TMP_PREFIX.as_bytes()) {
-                    self.stale_tmp.push(e.path());
+                if nb == b".jj" || nb == b".git" || nb == crate::quarantine::DIR.as_bytes() {
                     continue;
                 }
                 let Ok(ft) = e.file_type() else { continue };
@@ -489,16 +499,22 @@ impl Index {
 
 // ---------------------------------------------------------------- pass
 
-/// The state of one dedup pass: processes inspected once, busy roots, the hash cache.
+/// The state of one dedup pass: processes inspected once, busy roots, the hash cache, the
+/// quarantine, and the replacements waiting for the next batch.
 pub struct Pass<'a> {
     pub opts: &'a Opts,
     pub roots: &'a [Root],
     pub cache: &'a mut HashCache,
+    pub q: &'a mut Quarantine,
     pub report: Report,
     busy: HashSet<usize>,
-    open: HashSet<(u32, u64)>,
+    open: sys::ProcFiles,
     now: SystemTime,
     t0: Instant,
+    jobs: Vec<(Job, usize, usize)>,
+    groups: Vec<GroupReport>,
+    /// (size, every file of the cluster replaced)
+    clusters: Vec<(u64, bool)>,
 }
 
 /// One file of a size group.
@@ -512,8 +528,8 @@ struct Member {
 }
 
 impl<'a> Pass<'a> {
-    pub fn new(opts: &'a Opts, roots: &'a [Root], cache: &'a mut HashCache) -> Pass<'a> {
-        let procs = sys::proc_files();
+    pub fn new(opts: &'a Opts, roots: &'a [Root], cache: &'a mut HashCache, q: &'a mut Quarantine) -> Pass<'a> {
+        let procs = sys::proc_files(true);
         let mut busy = HashSet::new();
         for (_, cwd) in &procs.cwds {
             if let Some((i, _)) = classify_any(roots, cwd) {
@@ -530,7 +546,8 @@ impl<'a> Pass<'a> {
         if opts.include_busy {
             busy.clear();
         }
-        Pass { opts, roots, cache, report, busy, open: procs.open, now: SystemTime::now(), t0: Instant::now() }
+        let open = if hook::blind() { sys::ProcFiles::default() } else { procs };
+        Pass { opts, roots, cache, q, report, busy, open, now: SystemTime::now(), t0: Instant::now(), jobs: vec![], groups: vec![], clusters: vec![] }
     }
 
     /// Roots where a process has its working directory, but that had no file changes for the quiet
@@ -563,8 +580,44 @@ impl<'a> Pass<'a> {
                 break;
             }
             self.group(size, &paths);
+            if self.jobs.len() >= BATCH {
+                self.flush();
+            }
         }
+        self.flush();
+        for (size, all) in std::mem::take(&mut self.clusters) {
+            if all {
+                self.report.bytes_reclaimed += size;
+            }
+        }
+        self.report.groups.extend(std::mem::take(&mut self.groups).into_iter().filter(|g| !g.replace.is_empty()));
         self.report.ms = self.t0.elapsed().as_millis() as u64;
+    }
+
+    /// Run the waiting replacements.
+    fn flush(&mut self) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(&mut self.jobs);
+        let plain: Vec<&Job> = jobs.iter().map(|(j, _, _)| j).collect();
+        let rs = replace_batch(self.q, self.roots, &plain, &mut self.report);
+        for ((j, gi, ci), r) in jobs.iter().zip(rs) {
+            match r {
+                Ok(()) => {
+                    self.report.replaced += 1;
+                    self.groups[*gi].replace.push(j.dst.clone());
+                    // The new inode has the same content: no re-hash next time.
+                    if let Ok(st) = lstat(&j.dst) {
+                        self.cache.put(&st, j.hash.clone());
+                    }
+                }
+                Err(Skip(why)) => {
+                    self.report.skip(&j.dst, why);
+                    self.clusters[*ci].1 = false;
+                }
+            }
+        }
     }
 
     fn group(&mut self, size: u64, paths: &[PathBuf]) {
@@ -591,6 +644,8 @@ impl<'a> Pass<'a> {
                 Some("open")
             } else if self.busy.contains(&root) {
                 Some("busy_workspace")
+            } else if st.dev != self.q.dev {
+                Some("other_volume")
             } else {
                 None
             };
@@ -658,48 +713,31 @@ impl<'a> Pass<'a> {
         let mut it = clusters.into_iter();
         let src_cluster = it.next().expect("two or more members");
         let si = src_cluster.iter().position(|m| roots[m.root].kind == Kind::Base).unwrap_or(0);
-        let src = &src_cluster[si];
-        let mut g = GroupReport { size, hash, source: src.path.clone(), shared: src_cluster.len() - 1, replace: vec![] };
+        let src = src_cluster[si].path.clone();
+        let gi = self.groups.len();
+        self.groups.push(GroupReport { size, hash: hash.clone(), source: src.clone(), shared: src_cluster.len() - 1, replace: vec![] });
         self.report.already_shared += (src_cluster.len() - 1) as u64;
         for c in it {
             self.report.already_shared += (c.len() - 1) as u64;
-            let mut all = true;
+            let ci = self.clusters.len();
+            self.clusters.push((size, true));
             for m in &c {
                 self.report.duplicates += 1;
                 if STOP.load(Ordering::Relaxed) {
-                    all = false;
+                    self.clusters[ci].1 = false;
                     continue;
                 }
                 if let Some(why) = m.no_dst {
                     self.report.skip(&m.path, why);
-                    all = false;
+                    self.clusters[ci].1 = false;
                     continue;
                 }
                 if self.opts.dry_run {
-                    g.replace.push(m.path.clone());
+                    self.groups[gi].replace.push(m.path.clone());
                     continue;
                 }
-                match replace(&src.path, &m.path, &m.st) {
-                    Ok(()) => {
-                        self.report.replaced += 1;
-                        g.replace.push(m.path.clone());
-                        // The new inode has the same content: no re-hash next time.
-                        if let Ok(st) = lstat(&m.path) {
-                            self.cache.put(&st, g.hash.clone());
-                        }
-                    }
-                    Err(Skip(why)) => {
-                        self.report.skip(&m.path, why);
-                        all = false;
-                    }
-                }
+                self.jobs.push((Job { src: src.clone(), dst: m.path.clone(), st: m.st, hash: hash.clone(), root: m.root }, gi, ci));
             }
-            if all {
-                self.report.bytes_reclaimed += size;
-            }
-        }
-        if !g.replace.is_empty() {
-            self.report.groups.push(g);
         }
     }
 }
@@ -710,25 +748,12 @@ impl<'a> Pass<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Skip(pub &'static str);
 
-static TMP_N: AtomicU64 = AtomicU64::new(0);
-
 fn cstr(p: &Path) -> CString {
     CString::new(p.as_os_str().as_bytes()).expect("path without NUL")
 }
 
 fn ts(t: (i64, i64)) -> libc::timespec {
     libc::timespec { tv_sec: t.0, tv_nsec: t.1 }
-}
-
-/// Removes the temporary file unless disarmed.
-struct TmpGuard(Option<PathBuf>);
-
-impl Drop for TmpGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
 }
 
 fn same_bytes(a: &File, b: &File) -> io::Result<bool> {
@@ -760,7 +785,7 @@ fn read_full(f: &mut &File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-fn xattr_names(f: &File) -> io::Result<Vec<CString>> {
+pub fn xattr_names(f: &File) -> io::Result<Vec<CString>> {
     // SAFETY: size query, then fill.
     let n = unsafe { libc::flistxattr(f.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
     if n < 0 {
@@ -777,7 +802,7 @@ fn xattr_names(f: &File) -> io::Result<Vec<CString>> {
     Ok(v)
 }
 
-fn get_xattr(f: &File, name: &CString) -> io::Result<Vec<u8>> {
+pub fn get_xattr(f: &File, name: &CString) -> io::Result<Vec<u8>> {
     // SAFETY: size query, then fill.
     let n = unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
     if n < 0 {
@@ -834,60 +859,335 @@ fn copy_metadata(d: &File, t: &File, st: &Stat) -> io::Result<()> {
     Ok(())
 }
 
-/// Replace `dst` (recorded as `st` when it was hashed) with a clone of `src`. See the module
-/// docs for the sequence. On any failure `dst` is left as it was.
-pub fn replace(src: &Path, dst: &Path, st: &Stat) -> Result<(), Skip> {
-    let err = |_| Skip("error");
-    let dir = dst.parent().ok_or(Skip("error"))?;
-    let tmp = dir.join(format!("{TMP_PREFIX}{}.{}", std::process::id(), TMP_N.fetch_add(1, Ordering::Relaxed)));
-    let s = open_nofollow(src).map_err(err)?;
-    let dirf = File::open(dir).map_err(err)?;
-    let tname = CString::new(tmp.file_name().unwrap().as_bytes()).unwrap();
+/// One planned replacement: `dst` (recorded as `st` when it was hashed to `hash`) becomes a clone
+/// of `src`.
+pub struct Job {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub st: Stat,
+    pub hash: String,
+    /// Index into the roots of the pass.
+    pub root: usize,
+}
+
+/// A clone ready to be swapped in.
+struct Prepared {
+    job: usize,
+    id: String,
+    dirf: File,
+    name: CString,
+    /// The old file (`dst` as checked), open.
+    d: File,
+    entry: Entry,
+}
+
+fn errno_reason(e: &io::Error, default: &'static str) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) => "no_space",
+        Some(libc::EACCES) | Some(libc::EPERM) | Some(libc::EROFS) => "permission",
+        Some(libc::EXDEV) => "other_volume",
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) => "changed",
+        _ => default,
+    }
+}
+
+/// Step 1 of the module docs for one job: the clone in quarantine, checked and with `dst`'s
+/// metadata, and the entry to journal.
+fn prepare(q: &mut Quarantine, roots: &[Root], i: usize, j: &Job) -> Result<Prepared, Skip> {
+    fn err<E>(_: E) -> Skip {
+        Skip("error")
+    }
+    if j.st.dev != q.dev {
+        return Err(Skip("other_volume"));
+    }
+    let (Some(dir), Some(name)) = (j.dst.parent(), j.dst.file_name()) else { return Err(Skip("error")) };
+    let rel = j.dst.strip_prefix(&roots[j.root].path).map_err(|_| Skip("error"))?.to_path_buf();
+    let dirf = crate::quarantine::open_dir(dir).map_err(|e| Skip(errno_reason(&e, "changed")))?;
+    let name = CString::new(name.as_bytes()).map_err(err)?;
+    let s = open_nofollow(&j.src).map_err(err)?;
+    let id = q.new_id();
+    let cid = CString::new(id.as_str()).unwrap();
     // SAFETY: valid fds and C string.
-    ok(unsafe { libc::fclonefileat(s.as_raw_fd(), dirf.as_raw_fd(), tname.as_ptr(), CLONE_NOFOLLOW) }).map_err(|_| Skip("clone_failed"))?;
-    let mut guard = TmpGuard(Some(tmp.clone()));
-    let d = open_nofollow(dst).map_err(|_| Skip("changed"))?;
-    if fstat(&d).map_err(err)?.version() != st.version() {
-        return Err(Skip("changed"));
+    if unsafe { libc::fclonefileat(s.as_raw_fd(), q.dirf.as_raw_fd(), cid.as_ptr(), CLONE_NOFOLLOW) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(Skip(errno_reason(&e, "clone_failed")));
     }
-    let t = File::open(&tmp).map_err(err)?;
-    if !same_bytes(&t, &d).map_err(err)? {
-        return Err(Skip("content_differs"));
+    let fail = |q: &Quarantine, why: &'static str| {
+        let _ = q.unlink(&id);
+        Skip(why)
+    };
+    hook::at("after_clone", &j.dst, &q.path(&id));
+    let Ok(d) = crate::quarantine::open_at(Some(&dirf), &name) else { return Err(fail(q, "changed")) };
+    match fstat(&d) {
+        Ok(x) if x.version() == j.st.version() && x.nlink == 1 => {}
+        _ => return Err(fail(q, "changed")),
     }
-    copy_metadata(&d, &t, st).map_err(|_| Skip("metadata"))?;
-    let tst = fstat(&t).map_err(err)?;
-    let want = (st.size, st.mode, st.uid, st.gid, st.mtime, st.flags);
-    if (tst.size, tst.mode, tst.uid, tst.gid, tst.mtime, tst.flags) != want
-        || xattr_names(&t).map_err(err)? != xattr_names(&d).map_err(err)?
-    {
-        return Err(Skip("metadata"));
+    let Ok(t) = q.open_file(&id) else { return Err(fail(q, "error")) };
+    match same_bytes(&t, &d) {
+        Ok(true) => {}
+        Ok(false) => return Err(fail(q, "content_differs")),
+        Err(_) => return Err(fail(q, "error")),
     }
-    // Last look, then swap atomically.
-    if lstat(dst).map_err(|_| Skip("changed"))?.version() != st.version() {
-        return Err(Skip("changed"));
+    if copy_metadata(&d, &t, &j.st).is_err() {
+        return Err(fail(q, "metadata"));
     }
-    let (ct, cd) = (cstr(&tmp), cstr(dst));
-    // SAFETY: valid C strings.
-    ok(unsafe { libc::renamex_np(ct.as_ptr(), cd.as_ptr(), libc::RENAME_SWAP) }).map_err(err)?;
-    // `tmp` is now the old file. Written in the meantime? Then put it back.
-    let old = fstat(&d).map_err(err)?;
-    if (old.size, old.mtime) != (st.size, st.mtime) {
-        // SAFETY: valid C strings.
-        let back = ok(unsafe { libc::renamex_np(ct.as_ptr(), cd.as_ptr(), libc::RENAME_SWAP) });
-        if back.is_err() {
-            // Can't swap back: keep the old file at tmp rather than delete data.
-            guard.0 = None;
-            return Err(Skip("changed_unrestored"));
+    let (Ok((tm, tst)), Ok((dm, dst))) = (crate::quarantine::meta_of(&t), crate::quarantine::meta_of(&d)) else { return Err(fail(q, "error")) };
+    if (tm.size, tm.mode, tm.uid, tm.gid, tm.mtime, tm.flags, &tm.xattrs) != (dm.size, dm.mode, dm.uid, dm.gid, dm.mtime, dm.flags, &dm.xattrs) {
+        return Err(fail(q, "metadata"));
+    }
+    let entry = Entry {
+        id: id.clone(),
+        state: "swapping".into(),
+        dev: j.st.dev,
+        root: crate::quarantine::root_key(&roots[j.root]),
+        rel,
+        dst: j.dst.clone(),
+        q: Side { ino: tst.ino, meta: tm, ctime: Some(tst.ctime), hash: Some(j.hash.clone()) },
+        d: Side { ino: dst.ino, meta: dm, ctime: Some(dst.ctime), hash: Some(j.hash.clone()) },
+        since_ms: crate::quarantine::now_ms(),
+        note: String::new(),
+        outcome: String::new(),
+    };
+    Ok(Prepared { job: i, id, dirf, name, d, entry })
+}
+
+/// Replace a batch of duplicates (module docs, steps 1-4). The old files go to quarantine
+/// (safeguard 2); `report.swapped_back` counts the ones safeguard 1 put back.
+pub fn replace_batch(q: &mut Quarantine, roots: &[Root], jobs: &[&Job], report: &mut Report) -> Vec<Result<(), Skip>> {
+    let mut res: Vec<Result<(), Skip>> = jobs.iter().map(|_| Err(Skip("error"))).collect();
+    let mut ready = vec![];
+    for (i, j) in jobs.iter().enumerate() {
+        if STOP.load(Ordering::Relaxed) {
+            res[i] = Err(Skip("stopped"));
+            continue;
         }
-        return Err(Skip("changed"));
+        match prepare(q, roots, i, j) {
+            Ok(p) => ready.push(p),
+            Err(s) => res[i] = Err(s),
+        }
     }
-    if lstat(&tmp).ok().map(|x| x.ino) != Some(st.ino) {
-        guard.0 = None;
-        return Err(Skip("error"));
+    if ready.is_empty() {
+        return res;
     }
-    // The guard unlinks the old file.
-    drop(guard);
-    Ok(())
+    // Step 2: durable before any swap.
+    for p in &ready {
+        q.record(&p.entry);
+    }
+    if q.sync().is_err() {
+        for p in &ready {
+            let _ = q.unlink(&p.id);
+            q.done(&p.entry, "aborted");
+            res[p.job] = Err(Skip("error"));
+        }
+        let _ = q.sync();
+        return res;
+    }
+    // Step 3: swap.
+    let mut swapped = vec![];
+    for p in ready {
+        let j = jobs[p.job];
+        let abort = |q: &mut Quarantine, p: &Prepared| {
+            // Not swapped: the file in quarantine is still our clone.
+            if q.stat(&p.id).map(|s| s.ino).ok() == Some(p.entry.q.ino) {
+                let _ = q.unlink(&p.id);
+                q.done(&p.entry, "aborted");
+            }
+        };
+        hook::at("before_check", &j.dst, &q.path(&p.id));
+        match crate::quarantine::stat_at(&p.dirf, &p.name) {
+            Ok(x) if x.version() == j.st.version() && x.nlink == 1 => {}
+            _ => {
+                abort(q, &p);
+                res[p.job] = Err(Skip("changed"));
+                continue;
+            }
+        }
+        if let Err(e) = q.swap(&p.id, &p.dirf, &p.name) {
+            abort(q, &p);
+            res[p.job] = Err(Skip(errno_reason(&e, "error")));
+            continue;
+        }
+        hook::at("after_swap", &j.dst, &q.path(&p.id));
+        let qs = q.stat(&p.id).ok();
+        if qs.map(|s| s.ino) != Some(p.entry.d.ino) {
+            // Something else was at `dst` by the time of the swap (renamed in, an editor's save,
+            // a symlink or a directory): put it back.
+            let mut e = p.entry.clone();
+            let back = crate::quarantine::stat_at(&p.dirf, &p.name).map(|s| s.ino).ok() == Some(p.entry.q.ino) && q.swap(&p.id, &p.dirf, &p.name).is_ok();
+            if back && q.stat(&p.id).map(|s| s.ino).ok() == Some(p.entry.q.ino) {
+                // The clone is back in quarantine; it was at `dst` for an instant: keep it the
+                // grace period like any other.
+                e.state = "held".into();
+                e.q.ctime = None;
+                e.d.ctime = None;
+                q.record(&e);
+            } else {
+                e.state = "conflict".into();
+                e.note = format!("the file at {} changed during the replacement; what was swapped out is kept here", j.dst.display());
+                if let Ok(f) = q.open_file(&p.id) {
+                    if let Ok((m, st)) = crate::quarantine::meta_of(&f) {
+                        e.q = Side { ino: st.ino, meta: m, ctime: Some(st.ctime), hash: None };
+                    }
+                }
+                q.record(&e);
+            }
+            report.swapped_back += 1;
+            res[p.job] = Err(Skip("changed"));
+            continue;
+        }
+        // Safeguard 1, part one: the old file's full metadata, as checked (its ctime changed with
+        // the rename; content changes are caught by the hash before deletion).
+        let om = crate::quarantine::meta_of(&p.d).ok();
+        let changed = om.as_ref().map(|(m, _)| *m != p.entry.d.meta).unwrap_or(true);
+        let cs = crate::quarantine::stat_at(&p.dirf, &p.name).ok();
+        let mut e = p.entry.clone();
+        // From now on q is the old file, d the clone at `dst`.
+        std::mem::swap(&mut e.q, &mut e.d);
+        e.q.ctime = qs.map(|s| s.ctime);
+        if let Some((m, _)) = &om {
+            e.q.meta = m.clone();
+        }
+        e.d.ctime = cs.filter(|s| s.ino == e.d.ino).map(|s| s.ctime);
+        e.state = "held".into();
+        e.since_ms = crate::quarantine::now_ms();
+        swapped.push((p, e, changed));
+    }
+    // Safeguard 1, part two: who holds the old inodes now (one enumeration for the batch).
+    let set: HashSet<(u32, u64)> = swapped.iter().map(|(_, e, _)| (e.dev as u32, e.q.ino)).collect();
+    let holders = if swapped.is_empty() || hook::blind() { sys::ProcFiles::default() } else { sys::proc_holders(&set) };
+    for (p, mut e, changed) in swapped {
+        let j = jobs[p.job];
+        hook::at("after_holder", &j.dst, &q.path(&p.id));
+        let writer = holders.open.get(&(e.dev as u32, e.q.ino)).is_some_and(|a| a.write);
+        if changed || writer {
+            q.record(&e);
+            match q.restore(&mut e, &j.dst, None) {
+                crate::quarantine::Restore::Restored => {
+                    report.swapped_back += 1;
+                    res[p.job] = Err(Skip(if changed { "changed" } else { "open_for_writing" }));
+                }
+                // `dst` changed too, or the swap failed: the old file stays in quarantine and the
+                // sweep decides (restore, conflict or delete).
+                _ => res[p.job] = Err(Skip("changed")),
+            }
+            continue;
+        }
+        q.record(&e);
+        res[p.job] = Ok(());
+    }
+    if let Err(e) = q.sync() {
+        q.log.push(format!("quarantine journal sync failed: {e}"));
+    }
+    res
+}
+
+/// Test hooks (`AIVS_DEDUP_TEST_HOOK`), so tests can hit each window of a replacement
+/// deterministically. Unset (always, in normal use): every call returns at once. A comma-separated
+/// list of:
+/// * `<stage>=sleep:<seconds>`: sleep at that stage;
+/// * `<stage>=wait:<dir>`: write `<dir>/<stage>.reached` (`dst`, newline, quarantine path), wait
+///   for `<dir>/<stage>.go` (at most 120 s), remove both, continue;
+/// * `<stage>=kill[:<n>]`: SIGKILL this process the n-th time (default 1st) the stage is reached;
+/// * `random=<ms>` (with `seed=<n>`): sleep a random 0..ms at every stage;
+/// * `blind`: process inspection sees nothing (as for processes of other users).
+///
+/// Stages: `after_clone`, `before_check` (before the last check before the swap), `after_swap`,
+/// `after_holder` (after the holder check, per file), `sweep` (per quarantine entry),
+/// `before_restore`, `before_delete`.
+pub mod hook {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    enum Act {
+        Sleep(Duration),
+        Wait(PathBuf),
+        Kill(u64),
+    }
+
+    struct Hooks {
+        acts: HashMap<String, Act>,
+        random_ms: u64,
+        blind: bool,
+        seed: AtomicU64,
+        counts: Mutex<HashMap<String, u64>>,
+    }
+
+    fn get() -> Option<&'static Hooks> {
+        static H: OnceLock<Option<Hooks>> = OnceLock::new();
+        H.get_or_init(|| {
+            let v = std::env::var("AIVS_DEDUP_TEST_HOOK").ok().filter(|v| !v.is_empty())?;
+            let mut h = Hooks { acts: HashMap::new(), random_ms: 0, blind: false, seed: AtomicU64::new(0x9e3779b97f4a7c15 ^ std::process::id() as u64), counts: Mutex::new(HashMap::new()) };
+            for item in v.split(',') {
+                let (k, val) = item.split_once('=').unwrap_or((item, ""));
+                match (k, val.split_once(':')) {
+                    ("blind", _) => h.blind = true,
+                    ("random", _) => h.random_ms = val.parse().unwrap_or(0),
+                    ("seed", _) => h.seed = AtomicU64::new(val.parse::<u64>().unwrap_or(1).wrapping_mul(0x9e3779b97f4a7c15) | 1),
+                    (_, Some(("sleep", t))) => {
+                        h.acts.insert(k.into(), Act::Sleep(Duration::from_secs_f64(t.parse().unwrap_or(0.0))));
+                    }
+                    (_, Some(("wait", d))) => {
+                        h.acts.insert(k.into(), Act::Wait(PathBuf::from(d)));
+                    }
+                    (_, Some(("kill", n))) => {
+                        h.acts.insert(k.into(), Act::Kill(n.parse().unwrap_or(1)));
+                    }
+                    (_, None) if val == "kill" => {
+                        h.acts.insert(k.into(), Act::Kill(1));
+                    }
+                    _ => eprintln!("AIVS_DEDUP_TEST_HOOK: ignoring {item:?}"),
+                }
+            }
+            Some(h)
+        })
+        .as_ref()
+    }
+
+    /// Process inspection disabled (`blind`).
+    pub fn blind() -> bool {
+        get().is_some_and(|h| h.blind)
+    }
+
+    pub fn at(stage: &str, dst: &Path, qpath: &Path) {
+        let Some(h) = get() else { return };
+        if h.random_ms > 0 {
+            // xorshift
+            let mut x = h.seed.load(Ordering::Relaxed);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            h.seed.store(x, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(x % (h.random_ms + 1)));
+        }
+        match h.acts.get(stage) {
+            None => {}
+            Some(Act::Sleep(d)) => std::thread::sleep(*d),
+            Some(Act::Kill(n)) => {
+                let mut c = h.counts.lock().unwrap();
+                let k = c.entry(stage.into()).or_default();
+                *k += 1;
+                if *k == *n {
+                    // SAFETY: plain kill of ourselves.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                }
+            }
+            Some(Act::Wait(dir)) => {
+                let reached = dir.join(format!("{stage}.reached"));
+                let go = dir.join(format!("{stage}.go"));
+                let tmp = dir.join(format!(".{stage}.reached.tmp"));
+                let _ = std::fs::write(&tmp, format!("{}\n{}\n", dst.display(), qpath.display())).and_then(|_| std::fs::rename(&tmp, &reached));
+                let t = Instant::now();
+                while !go.exists() && t.elapsed() < Duration::from_secs(120) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = std::fs::remove_file(&go);
+                let _ = std::fs::remove_file(&reached);
+            }
+        }
+    }
 }
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -921,18 +1221,39 @@ pub fn lock(home: &Path) -> Result<Lock> {
     Ok(Lock(f))
 }
 
-/// One full pass over all bases and workspaces.
+/// The lock if it is free now (None: a pass holds it).
+pub fn try_lock(home: &Path) -> Option<Lock> {
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("dedup.lock")).ok()?;
+    // SAFETY: valid fd.
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(f))
+}
+
+/// The holder enumeration used by sweeps (`blind` for tests).
+pub fn holders(set: &HashSet<(u32, u64)>) -> sys::ProcFiles {
+    if hook::blind() { sys::ProcFiles::default() } else { sys::proc_holders(set) }
+}
+
+/// Re-check the quarantine (with the lock held): see quarantine.rs.
+pub fn sweep(q: &mut Quarantine, home: &Path, mnt: &Path, roots: &[Root], grace: Duration) -> crate::quarantine::SweepReport {
+    let ctx = crate::quarantine::Ctx { home, mnt, roots };
+    q.sweep(&ctx, grace, &holders)
+}
+
+/// One full pass over all bases and workspaces. The quarantine is swept first (one-shot runs
+/// clean up after the daemon and after each other).
 pub fn run(home: &Path, mnt: &Path, checkout: Option<&Path>, opts: &Opts) -> Result<Report> {
     let _l = lock(home)?;
     let roots = roots(home, mnt, checkout);
+    let mut q = Quarantine::open(home)?;
+    let sw = if opts.dry_run { Default::default() } else { sweep(&mut q, home, mnt, &roots, opts.grace) };
     let ix = Index::scan_roots(&roots, opts.min_size);
-    if !opts.dry_run {
-        remove_stale_tmp(&ix.stale_tmp);
-    }
     let mut cache = HashCache::load(home);
-    let mut pass = Pass::new(opts, &roots, &mut cache);
+    let mut pass = Pass::new(opts, &roots, &mut cache, &mut q);
     pass.run(&ix, None);
-    let report = std::mem::take(&mut pass.report);
+    let mut report = std::mem::take(&mut pass.report);
+    report.sweep = sw;
+    report.log = std::mem::take(&mut q.log);
+    report.quarantine = q.summary();
     // Keep the entries of files that still exist (hashed or hit in this pass).
     if !opts.dry_run || cache.dirty {
         cache.save(true)?;
@@ -976,7 +1297,7 @@ mod tests {
     }
 
     fn opts() -> Opts {
-        Opts { min_size: 16 << 10, quiet: Duration::ZERO, dry_run: false, include_busy: true }
+        Opts { min_size: 16 << 10, quiet: Duration::ZERO, grace: Duration::from_secs(600), dry_run: false, include_busy: true }
     }
 
     #[test]
@@ -1013,12 +1334,22 @@ mod tests {
         assert_eq!((after.mode, after.mtime, after.atime, after.size), (before.mode, before.mtime, before.atime, before.size));
         let x = fs::OpenOptions::new().read(true).open(&b).unwrap();
         assert_eq!(get_xattr(&x, &CString::new("user.aivs.test").unwrap()).unwrap(), b"v");
-        assert!(fs::read_dir(mnt.join("b/t")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(TMP_PREFIX)));
+        // Nothing new next to the file; the old one waits in quarantine.
+        assert_eq!(fs::read_dir(mnt.join("b/t")).unwrap().count(), 2);
+        assert_eq!(r.quarantine.files, 1, "{r:?}");
+        let qf = only_entry(&home);
+        assert_eq!(fs::read(&qf).unwrap(), big);
+        assert_eq!(lstat(&qf).unwrap().ino, before.ino);
 
         // re-run: no-op, nothing hashed
         let r = run(&home, &mnt, None, &opts()).unwrap();
         assert_eq!((r.duplicates, r.replaced, r.hashed_files), (0, 0, 0), "{r:?}");
         assert_eq!(r.already_shared, 1);
+
+        // Grace over, nobody holds it, unchanged: deleted.
+        let r = run(&home, &mnt, None, &Opts { grace: Duration::ZERO, ..opts() }).unwrap();
+        assert_eq!((r.sweep.deleted, r.quarantine.files), (1, 0), "{r:?}");
+        assert!(!qf.exists());
 
         // CoW: writing one leaves the other alone
         let mut f = fs::OpenOptions::new().write(true).open(&a).unwrap();
@@ -1057,24 +1388,335 @@ mod tests {
         fs::remove_dir_all(&home).unwrap();
     }
 
-    #[test]
-    fn replace_refuses_a_changed_file() {
-        let Some((_home, mnt, _)) = setup("changed") else { return };
-        let big = data(50_000, 3);
+    /// The quarantined file of the only entry.
+    fn only_entry(home: &Path) -> PathBuf {
+        let q = Quarantine::open(home).unwrap();
+        assert_eq!(q.entries.len(), 1, "{:?}", q.entries);
+        q.path(q.entries.keys().next().unwrap())
+    }
+
+    /// Replace `b` by a clone of `a` through the batch path (no pass, so no open-file pre-check:
+    /// anything holding `b` now did so "in the window").
+    fn replace1(home: &Path, mnt: &Path, a: &Path, b: &Path, st: &Stat) -> (Result<(), Skip>, Report) {
+        let roots = roots(home, mnt, None);
+        let root = roots.iter().position(|r| b.starts_with(&r.path)).unwrap();
+        let hash = hash_file(a, st.size).unwrap();
+        let mut q = Quarantine::open(home).unwrap();
+        let job = Job { src: a.to_path_buf(), dst: b.to_path_buf(), st: *st, hash, root };
+        let mut rep = Report::default();
+        let r = replace_batch(&mut q, &roots, &[&job], &mut rep).pop().unwrap();
+        (r, rep)
+    }
+
+    fn sweep_now(home: &Path, mnt: &Path, grace: Duration) -> crate::quarantine::SweepReport {
+        let roots = roots(home, mnt, None);
+        let mut q = Quarantine::open(home).unwrap();
+        sweep(&mut q, home, mnt, &roots, grace)
+    }
+
+    fn two(tag: &str, n: usize) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, Vec<u8>)> {
+        let (home, mnt, _) = setup(tag)?;
+        let big = data(n, 7);
         let (a, b) = (mnt.join("a/t/f"), mnt.join("b/t/f"));
         fs::write(&a, &big).unwrap();
         fs::write(&b, &big).unwrap();
+        Some((home, mnt, a, b, big))
+    }
+
+    fn sh(script: &str, args: &[&Path]) -> std::process::Child {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(script).arg("sh");
+        for a in args {
+            c.arg(a);
+        }
+        let ch = c.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        ch
+    }
+
+    #[test]
+    fn replace_refuses_a_changed_file() {
+        let Some((home, mnt, a, b, _)) = two("changed", 50_000) else { return };
         let st = lstat(&b).unwrap();
         // Changed after it was "hashed": same size, new content.
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&b, data(50_000, 4)).unwrap();
-        assert_eq!(replace(&a, &b, &st), Err(Skip("changed")));
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("changed")));
         assert_eq!(fs::read(&b).unwrap(), data(50_000, 4));
         // Stale record with matching version but different bytes: byte comparison refuses.
         let st = lstat(&b).unwrap();
-        assert_eq!(replace(&a, &b, &st), Err(Skip("content_differs")));
-        assert!(fs::read_dir(mnt.join("b/t")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(TMP_PREFIX)));
-        fs::remove_dir_all(&_home).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("content_differs")));
+        assert_eq!(fs::read_dir(mnt.join("b/t")).unwrap().count(), 1);
+        // No clone left in quarantine.
+        let q = Quarantine::open(&home).unwrap();
+        assert!(q.entries.is_empty());
+        assert_eq!(fs::read_dir(home.join(crate::quarantine::DIR)).unwrap().count(), 1);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn writer_in_the_window_is_swapped_back() {
+        // Safeguard 1: a process that opened `dst` for writing before the swap.
+        for (tag, how) in [("w-rdwr", "exec 3<>\"$1\""), ("w-append", "exec 3>>\"$1\""), ("w-wronly", "exec 3<>\"$1\" 4>>\"$1\"")] {
+            let Some((home, mnt, a, b, big)) = two(tag, 40_000) else { return };
+            let st = lstat(&b).unwrap();
+            let mut ch = sh(&format!("{how}; sleep 1; printf WRITTEN >&3; exec sleep 30"), &[&b]);
+            let (r, rep) = replace1(&home, &mnt, &a, &b, &st);
+            assert_eq!(r, Err(Skip("open_for_writing")), "{tag}");
+            assert_eq!(rep.swapped_back, 1);
+            assert_eq!(lstat(&b).unwrap().ino, st.ino, "{tag}: the original inode is back at the path");
+            std::thread::sleep(Duration::from_millis(1500));
+            let got = fs::read(&b).unwrap();
+            if tag == "w-append" {
+                assert_eq!(&got[big.len()..], b"WRITTEN", "{tag}: the write reached the path");
+            } else {
+                assert_eq!(&got[..7], b"WRITTEN", "{tag}: the write reached the path");
+                assert_eq!(&got[7..], &big[7..]);
+            }
+            ch.kill().unwrap();
+            ch.wait().unwrap();
+            // The clone (briefly at the path) waits out its grace period, then goes.
+            let s = sweep_now(&home, &mnt, Duration::ZERO);
+            assert_eq!(s.deleted, 1, "{tag}: {s:?}");
+            assert!(Quarantine::open(&home).unwrap().entries.is_empty());
+            fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_writable_mapping_is_a_writer_private_and_readonly_are_not() {
+        let Some((home, mnt, a, b, _)) = two("mmap", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        // Raw mmap (ctypes), fd closed afterwards: only the mapping holds the file. (Python's
+        // mmap module keeps a dup of the fd, which alone would count as a writer for "r+b".)
+        let py = |flags: u32, rw: bool, prot: u32| {
+            format!(
+                "import ctypes,os,sys,time\nl=ctypes.CDLL(None)\nl.mmap.restype=ctypes.c_void_p\nl.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]\nfd=os.open(sys.argv[1],{})\na=l.mmap(None,40000,{prot},{flags},fd,0)\nassert a not in (None,ctypes.c_void_p(-1).value)\nos.close(fd)\ntime.sleep(30)",
+                if rw { "os.O_RDWR" } else { "os.O_RDONLY" }
+            )
+        };
+        let spawn = |code: String| {
+            let c = std::process::Command::new("python3").arg("-c").arg(code).arg(&b).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            c
+        };
+        // MAP_SHARED = 1, MAP_PRIVATE = 2, PROT_READ = 1, PROT_WRITE = 2
+        let mut ch = spawn(py(1, true, 3));
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("open_for_writing")));
+        ch.kill().unwrap();
+        ch.wait().unwrap();
+        sweep_now(&home, &mnt, Duration::ZERO);
+        // Read-only shared and private (copy-on-write) mappings can't write the file.
+        for (fl, rw, prot) in [(1, false, 1), (2, true, 3), (2, false, 3)] {
+            let st = lstat(&b).unwrap();
+            let mut ch = spawn(py(fl, rw, prot));
+            assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()), "{fl} {rw} {prot}");
+            // Held (mapped) at the end of the grace period: kept.
+            let s = sweep_now(&home, &mnt, Duration::ZERO);
+            assert_eq!((s.deleted, s.extended), (0, 1), "{fl}: {s:?}");
+            ch.kill().unwrap();
+            ch.wait().unwrap();
+            let s = sweep_now(&home, &mnt, Duration::ZERO);
+            assert_eq!(s.deleted, 1, "{fl}: {s:?}");
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn reader_keeps_reading_the_same_bytes() {
+        let Some((home, mnt, a, b, big)) = two("reader", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        let out = home.join("read.out");
+        let mut ch = sh("exec 3<\"$1\"; sleep 1; cat <&3 > \"$2\"; exec sleep 30", &[&b, &out]);
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(fs::read(&out).unwrap(), big);
+        assert_eq!(fs::read(&b).unwrap(), big);
+        let s = sweep_now(&home, &mnt, Duration::ZERO);
+        assert_eq!(s.extended, 1, "{s:?} {:?}", Quarantine::open(&home).unwrap().entries);
+        ch.kill().unwrap();
+        ch.wait().unwrap();
+        assert_eq!(sweep_now(&home, &mnt, Duration::ZERO).deleted, 1);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn undetected_write_is_restored_from_quarantine() {
+        // Safeguard 2: a writer the holder check didn't see (simulated by writing to the
+        // quarantined file itself), a same-size write with the mtime restored.
+        let Some((home, mnt, a, b, big)) = two("undetected", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        let qf = only_entry(&home);
+        let mut changed = big.clone();
+        changed[100] ^= 0xff;
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&qf).unwrap();
+            f.write_all(&changed).unwrap();
+        }
+        let c = cstr(&qf);
+        let t = [ts(st.atime), ts(st.mtime)];
+        unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), t.as_ptr(), 0) };
+        assert_eq!(lstat(&qf).unwrap().mtime, st.mtime);
+        // Not due yet, but a change is acted on at once.
+        let s = sweep_now(&home, &mnt, Duration::from_secs(600));
+        assert_eq!(s.restored, 1, "{s:?}");
+        assert_eq!(fs::read(&b).unwrap(), changed);
+        assert_eq!(lstat(&b).unwrap().ino, st.ino);
+        // The clone now waits in quarantine, and goes after the grace period.
+        assert_eq!(sweep_now(&home, &mnt, Duration::ZERO).deleted, 1);
+        assert_eq!(fs::read(&b).unwrap(), changed);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn both_changed_is_a_conflict_and_recover_works_both_ways() {
+        let Some((home, mnt, a, b, _)) = two("conflict", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        let qf = only_entry(&home);
+        fs::write(&qf, b"quarantined version").unwrap();
+        fs::write(&b, b"path version").unwrap();
+        let s = sweep_now(&home, &mnt, Duration::ZERO);
+        assert_eq!((s.new_conflicts, s.deleted, s.restored), (1, 0, 0), "{s:?}");
+        assert_eq!(fs::read(&b).unwrap(), b"path version");
+        assert_eq!(fs::read(&qf).unwrap(), b"quarantined version");
+        // Stays a conflict, whatever the grace period.
+        assert_eq!(sweep_now(&home, &mnt, Duration::ZERO).deleted, 0);
+        assert_eq!(crate::quarantine::read_summary(&home).unwrap().conflicts, 1);
+        let roots = roots(&home, &mnt, None);
+        let ctx = crate::quarantine::Ctx { home: &home, mnt: &mnt, roots: &roots };
+        let mut q = Quarantine::open(&home).unwrap();
+        let id = q.entries.keys().next().unwrap().clone();
+        q.restore_cmd(&id, &ctx).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"quarantined version");
+        assert_eq!(fs::read(&qf).unwrap(), b"path version");
+        q.restore_cmd(&id, &ctx).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"path version");
+        q.discard(&id).unwrap();
+        assert!(!qf.exists());
+        assert!(Quarantine::open(&home).unwrap().entries.is_empty());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn metadata_changes_before_the_swap_are_refused() {
+        for tag in ["link", "chmod", "xattr"] {
+            let Some((home, mnt, a, b, _)) = two(&format!("meta-{tag}"), 40_000) else { return };
+            let st = lstat(&b).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            match tag {
+                "link" => fs::hard_link(&b, mnt.join("b/t/f2")).unwrap(),
+                "chmod" => fs::set_permissions(&b, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap(),
+                _ => sys::setxattr(&b, "user.x", b"1").unwrap(),
+            }
+            assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("changed")), "{tag}");
+            assert_eq!(lstat(&b).unwrap().ino, st.ino);
+            assert!(Quarantine::open(&home).unwrap().entries.is_empty());
+            fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    #[test]
+    fn metadata_changes_in_quarantine_restore_the_latest() {
+        // chmod / xattr / hard link through the old inode after the swap: the user's latest
+        // metadata wins (swapped back).
+        for tag in ["chmod", "xattr", "link", "flags"] {
+            let Some((home, mnt, a, b, big)) = two(&format!("qmeta-{tag}"), 40_000) else { return };
+            let st = lstat(&b).unwrap();
+            assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+            let qf = only_entry(&home);
+            let link = home.join("hl");
+            match tag {
+                "chmod" => fs::set_permissions(&qf, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap(),
+                "xattr" => sys::setxattr(&qf, "user.x", b"1").unwrap(),
+                "link" => fs::hard_link(&qf, &link).unwrap(),
+                _ => {
+                    let c = cstr(&qf);
+                    assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_NODUMP) }, 0);
+                }
+            }
+            let want = lstat(&qf).unwrap();
+            let s = sweep_now(&home, &mnt, Duration::from_secs(600));
+            assert_eq!(s.restored, 1, "{tag}: {s:?}");
+            let got = lstat(&b).unwrap();
+            assert_eq!((got.ino, got.mode, got.flags, got.nlink), (want.ino, want.mode, want.flags, want.nlink), "{tag}");
+            assert_eq!(fs::read(&b).unwrap(), big);
+            fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    #[test]
+    fn removed_workspace_entries_are_discarded() {
+        let Some((home, mnt, a, b, _)) = two("rmws", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        let qf = only_entry(&home);
+        crate::ops::reflink_rm_ws(&home, &mnt, "b").unwrap();
+        assert!(!qf.exists());
+        assert!(Quarantine::open(&home).unwrap().entries.is_empty());
+        // Removed without discarding (lock busy): the sweep deletes an unchanged one after grace.
+        fs::create_dir_all(mnt.join("b/t")).unwrap();
+        fs::write(&b, fs::read(&a).unwrap()).unwrap();
+        let st = lstat(&b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        fs::remove_dir_all(mnt.join("b")).unwrap();
+        assert_eq!(sweep_now(&home, &mnt, Duration::ZERO).deleted, 1);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn swapped_object_is_put_back() {
+        // The path is replaced (an editor's atomic save) between the prepare step and the swap:
+        // the final check refuses; nothing at the path changes.
+        let Some((home, mnt, a, b, _)) = two("editor", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        let tmp = mnt.join("b/t/.f.swp");
+        fs::write(&tmp, b"saved by the editor").unwrap();
+        fs::rename(&tmp, &b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("changed")));
+        assert_eq!(fs::read(&b).unwrap(), b"saved by the editor");
+        assert!(Quarantine::open(&home).unwrap().entries.is_empty());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn crash_recovery_of_the_journal() {
+        let Some((home, mnt, a, b, big)) = two("journal", 40_000) else { return };
+        let st = lstat(&b).unwrap();
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Ok(()));
+        let dir = home.join(crate::quarantine::DIR);
+        let q = Quarantine::open(&home).unwrap();
+        let id = q.entries.keys().next().unwrap().clone();
+        let epoch = id.rsplit_once('-').unwrap().0.to_string();
+        drop(q);
+        // A clone whose record never became durable (current epoch, no record): removed.
+        fs::write(dir.join(format!("{epoch}-999")), &big).unwrap();
+        // A torn last line: ignored.
+        fs::OpenOptions::new().append(true).open(dir.join("journal.jsonl")).unwrap().write_all(b"{\"id\":\"x").unwrap();
+        // A file of another epoch (journal lost): kept as an orphan.
+        fs::write(dir.join("deadbeef-1"), b"unknown").unwrap();
+        let q = Quarantine::open(&home).unwrap();
+        assert!(!dir.join(format!("{epoch}-999")).exists());
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.orphans, vec!["deadbeef-1".to_string()]);
+        drop(q);
+        assert_eq!(sweep_now(&home, &mnt, Duration::ZERO).deleted, 1);
+        assert!(dir.join("deadbeef-1").exists(), "orphans are never deleted automatically");
+        // The journal lost: everything left is an orphan.
+        fs::remove_file(dir.join("journal.jsonl")).unwrap();
+        let mut q = Quarantine::open(&home).unwrap();
+        assert_eq!(q.orphans, vec!["deadbeef-1".to_string()]);
+        q.discard("deadbeef-1").unwrap();
+        drop(q);
+        // A user file named like the temporary clones of earlier versions is an ordinary file.
+        let user = mnt.join("a/t/.aivs-dedup.123.4");
+        fs::write(&user, &big).unwrap();
+        old_mtime(&user);
+        run(&home, &mnt, None, &Opts { grace: Duration::ZERO, ..opts() }).unwrap();
+        run(&home, &mnt, None, &Opts { grace: Duration::ZERO, ..opts() }).unwrap();
+        assert_eq!(fs::read(&user).unwrap(), big);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1083,7 +1725,8 @@ mod tests {
         assert!(classify(&roots, Path::new("/w/a/src/x")).is_some());
         assert!(classify(&roots, Path::new("/w/a/.git/objects/x")).is_none());
         assert!(classify(&roots, Path::new("/w/a/sub/.jj/x")).is_none());
-        assert!(classify(&roots, Path::new("/w/a/.aivs-dedup.1.2")).is_none());
+        assert!(classify(&roots, Path::new("/w/a/.aivs-dedup.1.2")).is_some());
+        assert!(classify(&roots, Path::new("/w/a/x/.aivs-dedup-quarantine/1-2")).is_none());
         assert!(classify(&roots, Path::new("/w/b/x")).is_none());
     }
 }

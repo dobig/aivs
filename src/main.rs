@@ -30,6 +30,8 @@ mod nsrun;
 mod oplog;
 mod overlap;
 mod ops;
+#[cfg(target_os = "macos")]
+mod quarantine;
 mod reflink;
 mod store;
 mod sys;

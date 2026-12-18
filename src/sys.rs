@@ -197,20 +197,85 @@ pub fn fuse_umount(mnt: &Path) -> anyhow::Result<()> {
     anyhow::bail!("no unmount helper found ({})", progs.iter().map(|p| p.0).collect::<Vec<_>>().join(", "))
 }
 
-/// What the processes we can inspect have open: the (dev, inode) of every open file (vnode fds),
-/// and each process's working directory. macOS: libproc (`proc_listallpids`, `PROC_PIDLISTFDS`,
-/// `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDVNODEPATHINFO`). Processes of other users can't be
-/// inspected without root and are counted in `hidden`. Memory mappings are not included.
+/// How a process can reach a file: read only, or able to write it (an fd opened for writing, or a
+/// shared mapping whose maximum protection allows writing).
+#[cfg(target_os = "macos")]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+}
+
+/// What the processes we can inspect have open or mapped: the (dev, inode) of every vnode fd and
+/// of every file mapping, with how (`Access`), and each process's working directory. macOS:
+/// libproc (`proc_listallpids`, `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO` for fds,
+/// `PROC_PIDREGIONPATHINFO2` for mappings, `PROC_PIDVNODEPATHINFO` for the cwd). The calling
+/// process is left out. Processes of other users can't be inspected without root and are counted
+/// in `hidden`.
 #[cfg(target_os = "macos")]
 #[derive(Default, Debug)]
 pub struct ProcFiles {
-    pub open: std::collections::HashSet<(u32, u64)>,
+    pub open: std::collections::HashMap<(u32, u64), Access>,
     pub cwds: Vec<(i32, std::path::PathBuf)>,
     pub hidden: usize,
 }
 
 #[cfg(target_os = "macos")]
-pub fn proc_files() -> ProcFiles {
+impl ProcFiles {
+    pub fn contains(&self, k: &(u32, u64)) -> bool {
+        self.open.contains_key(k)
+    }
+}
+
+/// `sys/proc_info.h` `struct proc_regioninfo` (not in the libc crate).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcRegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    pri_address: u64,
+    pri_size: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcRegionWithPathInfo {
+    prp_prinfo: ProcRegionInfo,
+    prp_vip: libc::vnode_info_path,
+}
+
+/// All processes (`proc_files(true)`: also their file mappings, ~10x the cost of fds alone).
+#[cfg(target_os = "macos")]
+pub fn proc_files(regions: bool) -> ProcFiles {
+    proc_scan(regions, None)
+}
+
+/// Like `proc_files(true)`, but only the files in `only` are recorded.
+#[cfg(target_os = "macos")]
+pub fn proc_holders(only: &std::collections::HashSet<(u32, u64)>) -> ProcFiles {
+    proc_scan(true, Some(only))
+}
+
+#[cfg(target_os = "macos")]
+fn proc_scan(regions: bool, only: Option<&std::collections::HashSet<(u32, u64)>>) -> ProcFiles {
     use std::os::unix::ffi::OsStrExt as _;
     #[repr(C)]
     struct ProcFileinfo {
@@ -226,6 +291,10 @@ pub fn proc_files() -> ProcFiles {
         pvip: libc::vnode_info_path,
     }
     const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    const PROC_PIDREGIONPATHINFO2: libc::c_int = 22;
+    // <sys/fcntl.h> kernel file flags in fi_openflags.
+    const FWRITE: u32 = 0x0002;
+    const VM_INHERIT_COPY: u32 = 1;
     fn path_of(p: &[[libc::c_char; 32]; 32]) -> std::path::PathBuf {
         // SAFETY: a [[c_char; 32]; 32] is 1024 contiguous bytes.
         let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 1024) };
@@ -233,6 +302,17 @@ pub fn proc_files() -> ProcFiles {
         std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b))
     }
     let mut out = ProcFiles::default();
+    let add = |out: &mut ProcFiles, k: (u32, u64), write: bool| {
+        if only.is_some_and(|o| !o.contains(&k)) {
+            return;
+        }
+        let a = out.open.entry(k).or_default();
+        if write {
+            a.write = true;
+        } else {
+            a.read = true;
+        }
+    };
     let me = std::process::id() as i32;
     // SAFETY: size query, then fill; the buffer has room for `n + 64` pids.
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -256,29 +336,52 @@ pub fn proc_files() -> ProcFiles {
         }
         out.cwds.push((pid, path_of(&vp.pvi_cdir.vip_path)));
         let need = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if need <= 0 {
+        if need > 0 {
+            let cap = need as usize / std::mem::size_of::<libc::proc_fdinfo>() + 16;
+            let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
+            let got = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr() as *mut _, (cap * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int)
+            };
+            if got > 0 {
+                unsafe { fds.set_len(got as usize / std::mem::size_of::<libc::proc_fdinfo>()) };
+                for fd in &fds {
+                    if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                        continue;
+                    }
+                    let mut vi: VnodeFdinfoWithPath = unsafe { std::mem::zeroed() };
+                    let sz = std::mem::size_of::<VnodeFdinfoWithPath>() as libc::c_int;
+                    let r = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &mut vi as *mut _ as *mut _, sz) };
+                    if r == sz {
+                        let st = &vi.pvip.vip_vi.vi_stat;
+                        add(&mut out, (st.vst_dev as u32, st.vst_ino), vi.pfi.fi_openflags & FWRITE != 0);
+                    }
+                }
+            }
+        }
+        if !regions {
             continue;
         }
-        let cap = need as usize / std::mem::size_of::<libc::proc_fdinfo>() + 16;
-        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
-        let got = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr() as *mut _, (cap * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int)
-        };
-        if got <= 0 {
-            continue;
-        }
-        unsafe { fds.set_len(got as usize / std::mem::size_of::<libc::proc_fdinfo>()) };
-        for fd in &fds {
-            if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
-                continue;
+        // Every file-backed region (PROC_PIDREGIONPATHINFO2 skips anonymous memory). A mapping can
+        // write its file if its maximum protection allows writing and it is not a private (copy
+        // on write) mapping; the share mode isn't reported for this flavor, the inheritance is
+        // (MAP_SHARED: VM_INHERIT_SHARE, MAP_PRIVATE: VM_INHERIT_COPY).
+        let mut addr: u64 = 0;
+        for _ in 0..1_000_000 {
+            let mut rw: ProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
+            let sz = std::mem::size_of::<ProcRegionWithPathInfo>() as libc::c_int;
+            let r = unsafe { libc::proc_pidinfo(pid, PROC_PIDREGIONPATHINFO2, addr, &mut rw as *mut _ as *mut _, sz) };
+            if r <= 0 {
+                break;
             }
-            let mut vi: VnodeFdinfoWithPath = unsafe { std::mem::zeroed() };
-            let sz = std::mem::size_of::<VnodeFdinfoWithPath>() as libc::c_int;
-            let r = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &mut vi as *mut _ as *mut _, sz) };
-            if r == sz {
-                let st = &vi.pvip.vip_vi.vi_stat;
-                out.open.insert((st.vst_dev, st.vst_ino));
+            let i = rw.prp_prinfo;
+            let st = &rw.prp_vip.vip_vi.vi_stat;
+            let write = i.pri_max_protection & libc::VM_PROT_WRITE as u32 != 0 && i.pri_inheritance != VM_INHERIT_COPY;
+            add(&mut out, (st.vst_dev as u32, st.vst_ino), write);
+            let next = i.pri_address.saturating_add(i.pri_size);
+            if next <= addr {
+                break;
             }
+            addr = next;
         }
     }
     out

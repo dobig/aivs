@@ -10,11 +10,15 @@
 //! FSEvents reports dropped events (or must-scan-subdirs), and every `rescan_every`, the index is
 //! rebuilt with a full scan and pass.
 //!
+//! The quarantine of replaced files (quarantine.rs) is swept every `SWEEP_EVERY` while it has
+//! entries: restores, conflicts and deletions after the grace period happen here.
+//!
 //! In the daemon, a root (workspace, checkout) where a process has its working directory is not
 //! "busy" once no file in it changed for the quiet period (`idle_busy_ok`): an agent idling in its
 //! shell doesn't keep its workspace from being deduplicated; a running build does.
 
 use crate::dedup::{self, HashCache, Index, Opts, Pass, Root};
+use crate::quarantine::Quarantine;
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
@@ -66,6 +70,9 @@ const MUST_SCAN_SUBDIRS: u32 = 0x01;
 const USER_DROPPED: u32 = 0x02;
 const KERNEL_DROPPED: u32 = 0x04;
 const ROOT_CHANGED: u32 = 0x20;
+/// How often a non-empty quarantine is re-checked (stats only; processes are enumerated only when
+/// an entry's grace period is over).
+pub const SWEEP_EVERY: Duration = Duration::from_secs(2);
 
 type Batch = Vec<(PathBuf, u32)>;
 
@@ -149,7 +156,11 @@ pub fn log(msg: &str) {
 }
 
 pub fn summary(r: &dedup::Report) -> String {
-    let mut s = format!(
+    let mut s = String::new();
+    if r.swapped_back > 0 {
+        s += &format!("swapped back {} (changed or open for writing right after the swap); ", r.swapped_back);
+    }
+    s += &format!(
         "{} duplicates, replaced {}, reclaimed ~{}, hashed {} ({}), {} ms",
         r.duplicates,
         r.replaced,
@@ -174,6 +185,16 @@ pub struct Totals {
     pub bytes_reclaimed: u64,
     pub hashed_bytes: u64,
     pub events: u64,
+    /// Safeguard 1: put back right after the swap.
+    #[serde(default)]
+    pub swapped_back: u64,
+    /// Safeguard 2 (quarantine sweeps).
+    #[serde(default)]
+    pub quarantine_deleted: u64,
+    #[serde(default)]
+    pub quarantine_restored: u64,
+    #[serde(default)]
+    pub quarantine_conflicts: u64,
 }
 
 pub struct Watcher {
@@ -205,6 +226,10 @@ pub struct Watcher {
     pub rescan_every: Option<Duration>,
     /// Busy roots without file changes for the quiet period may be deduplicated.
     pub idle_busy_ok: bool,
+    /// The quarantine after the last pass or sweep.
+    pub quarantine: crate::quarantine::Summary,
+    last_sweep: Instant,
+    q_logged: HashSet<String>,
     pub totals: Totals,
     pub initial_done: bool,
     pub last_event: Option<Instant>,
@@ -248,6 +273,9 @@ impl Watcher {
             new_sizes: HashSet::new(),
             rescan_every: None,
             idle_busy_ok: false,
+            quarantine: Default::default(),
+            last_sweep: Instant::now(),
+            q_logged: HashSet::new(),
             totals: Totals::default(),
             initial_done: false,
             last_event: None,
@@ -273,15 +301,25 @@ impl Watcher {
 
     fn pass(&mut self, sizes: Option<&HashSet<u64>>) -> Result<dedup::Report> {
         let _l = dedup::lock(&self.home)?;
-        if sizes.is_none() {
-            dedup::remove_stale_tmp(&self.ix.stale_tmp);
-            self.ix.stale_tmp.clear();
-        }
+        let mut q = Quarantine::open(&self.home)?;
+        q.extended_logged = std::mem::take(&mut self.q_logged);
+        let sw = dedup::sweep(&mut q, &self.home, &self.mnt, &self.roots, self.opts.grace);
+        self.last_sweep = Instant::now();
         let idle = self.idle_roots();
-        let mut p = Pass::new(&self.opts, &self.roots, &mut self.cache);
+        let mut p = Pass::new(&self.opts, &self.roots, &mut self.cache, &mut q);
         p.allow_idle(&idle);
         p.run(&self.ix, sizes);
-        let r = std::mem::take(&mut p.report);
+        let mut r = std::mem::take(&mut p.report);
+        r.sweep = sw;
+        r.log = std::mem::take(&mut q.log);
+        r.quarantine = q.summary();
+        self.quarantine = r.quarantine.clone();
+        self.q_logged = std::mem::take(&mut q.extended_logged);
+        self.note_sweep(&r.sweep);
+        self.totals.swapped_back += r.swapped_back;
+        for l in &r.log {
+            log(l);
+        }
         let now = Instant::now();
         for g in &r.groups {
             for f in &g.replace {
@@ -296,6 +334,32 @@ impl Watcher {
             self.retry.insert(s.path.clone(), s.reason.clone());
         }
         Ok(r)
+    }
+
+    fn note_sweep(&mut self, s: &crate::quarantine::SweepReport) {
+        self.totals.quarantine_deleted += s.deleted;
+        self.totals.quarantine_restored += s.restored;
+        self.totals.quarantine_conflicts += s.new_conflicts;
+    }
+
+    /// Re-check the quarantine if it has entries and `SWEEP_EVERY` has passed (`force`: now), unless
+    /// a pass of another process holds the lock. Returns what it did.
+    pub fn sweep(&mut self, force: bool) -> Result<Option<crate::quarantine::SweepReport>> {
+        if !force && (self.quarantine.files == 0 || self.last_sweep.elapsed() < SWEEP_EVERY) {
+            return Ok(None);
+        }
+        self.last_sweep = Instant::now();
+        let Some(_l) = dedup::try_lock(&self.home) else { return Ok(None) };
+        let mut q = Quarantine::open(&self.home)?;
+        q.extended_logged = std::mem::take(&mut self.q_logged);
+        let sw = dedup::sweep(&mut q, &self.home, &self.mnt, &self.roots, self.opts.grace);
+        for l in std::mem::take(&mut q.log) {
+            log(&l);
+        }
+        self.quarantine = q.summary();
+        self.q_logged = std::mem::take(&mut q.extended_logged);
+        self.note_sweep(&sw);
+        Ok(Some(sw))
     }
 
     /// Scan every root and dedup everything (the start, dropped events, `rescan_every`).
@@ -368,7 +432,7 @@ impl Watcher {
             if parent == Some(self.mnt.as_path()) || parent == Some(self.bases_dir.as_path()) || p == self.mnt || p == self.bases_dir {
                 roots_changed = true;
             }
-            let ours = self.ours.contains_key(&p) || p.file_name().is_some_and(|n| n.as_bytes().starts_with(dedup::TMP_PREFIX.as_bytes()));
+            let ours = self.ours.contains_key(&p) || p.starts_with(self.home.join(crate::quarantine::DIR));
             if !ours {
                 // Activity in the most specific root; the home (inside the checkout's .jj) is not the checkout's.
                 if let Some((i, _)) = dedup::classify_any(&self.roots, &p) {
@@ -417,6 +481,7 @@ impl Watcher {
             self.retry_at = now + quiet.max(Duration::from_secs(5));
         }
         if due.is_empty() && self.new_sizes.is_empty() {
+            self.sweep(false)?;
             if self.last_save.elapsed() >= Duration::from_secs(60) {
                 self.cache.save(false)?;
                 self.last_save = Instant::now();
