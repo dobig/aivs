@@ -49,10 +49,11 @@ are cached by the kernel (`git status` in a big repo at native speed; `--dir-cac
 
 `cargo build --release` works on a Mac with nothing extra installed (Apple Silicon and Intel). There,
 `jj aivs init` picks the **reflink backend**: the base is an APFS clone (`clonefile`) of the checkout
-and every workspace is a clone of the base, a plain directory at `.jj/aivs/workspaces/<name>`. No daemon
-and no macFUSE are involved. The flow above is the same (`init`, `workspace add/run/shell/forget/remove`,
-`st`/`commit`, `list --aivs`, `aivs snapshot`, `--from`, `--count`, `land`, `overlap`, colocated git
-worktrees). The differences:
+and every workspace is a clone of the base, a plain directory at `.jj/aivs/workspaces/<name>`. No
+macFUSE is involved. **All you run is `jj aivs init` and `jj workspace add`**; the rest is automatic.
+The flow above is the same (`init`, `workspace add/run/shell/forget/remove`, `st`/`commit`,
+`list --aivs`, `aivs snapshot`, `--from`, `--count`, `land`, `overlap`, colocated git worktrees). The
+differences:
 
 * `workspace run` runs in the workspace's own directory. There is no stable `<mnt>/ws` path, and
   pid and ns modes don't exist. Cargo builds are made path-independent anyway (below).
@@ -60,21 +61,26 @@ worktrees). The differences:
   1.8 GB and 6.9k files in `target/`. Five such workspaces cost about 13 MB of real disk. A fresh
   workspace's `cargo build` is a no-op, because clones keep mtimes.
 * `jj st` uses jj's normal scan (or Watchman, if `fsmonitor.backend` is set). There is no dirty set.
-* Files written after a workspace was created don't share blocks, even when two agents write the same
-  bytes (the same edit, identical `target/` artifacts). `jj aivs dedup` finds such duplicates across all
-  bases and workspaces and replaces each with an APFS clone of one copy (never a hard link), keeping its
-  mode, owner, mtime, xattrs and flags, so `jj st`, `git status` and cargo see no change. It skips files
-  changed in the last 30 s, files open in any process, small files (< 16 KiB) and workspaces where a
-  process has its working directory. `--dry-run` reports what it would reclaim, `--json` for agents,
-  `--watch` keeps running and dedups files as they go quiet (FSEvents). `jj aivs gc` runs it
-  (`--no-dedup` to skip). `du` has nothing to do (measure space with `df`); `mount` and `umount` don't
-  apply.
+* **A background maintenance daemon keeps it at one copy.** Any jj command in the repository makes
+  sure one daemon per repository runs (it starts after `init`, again after a crash or a reboot; no
+  launchd agent). It runs at background priority (efficiency cores, throttled I/O), so builds don't
+  notice it, and stops when the repository is gone. It **dedups**: files written after a workspace
+  was created (two agents' identical `target/` artifacts, the same edit) are replaced by APFS clones of
+  one copy, across the main checkout, the bases, the warm build and every workspace, once they have
+  been unchanged for 30 s (never a hard link; mode, owner, mtime, xattrs and flags kept, so `jj st`,
+  `git status` and cargo see no change; never files open in a process, `.jj`/`.git`, or files in a
+  workspace while it is being written to). And it **warms** the base: it builds the base's cargo
+  dependencies once (below), again when `Cargo.lock`, the toolchain or the base change. `jj aivs status`
+  (or `jj workspace list --aivs`) shows what it does (log: `.jj/aivs/maint.log`). Off switches:
+  `aivs.auto.dedup = false`, `aivs.auto.warm = false`. `jj aivs dedup` still runs a pass by hand
+  (`--dry-run`, `--json`, `--watch`), and `jj aivs gc` runs one. `du` has nothing to do (measure space
+  with `df`); `mount` and `umount` don't apply.
 * **Cargo builds are path-independent, and dependencies compile once.** aivs writes
   `.jj/aivs/workspaces/.cargo/config.toml` (outside every workspace, so `jj st` and `git status` stay
   clean; the main checkout is not affected), which gives every `cargo` run inside a workspace a rustc
   wrapper. It remaps the workspace path to `.`, so two workspaces building the same code produce
-  byte-identical rlibs, objects and proc-macros (`dedup` reclaims them all). `jj aivs warm` (or
-  `jj aivs init --warm`) builds the base's dependencies once through the wrapper; when a workspace
+  byte-identical rlibs, objects and proc-macros (dedup shares them all). The daemon builds the base's
+  dependencies once through the wrapper (by hand: `jj aivs warm`); when a workspace
   then needs a registry/git dependency built from identical inputs (checked by content hash), the
   warm build's outputs are cloned instead of compiled: each workspace's clean build of this repository
   adds 0.3 GB instead of 2.7 GB, and takes 62 s instead of 80 s on a busy machine (the rest is the
