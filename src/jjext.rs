@@ -682,6 +682,9 @@ async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_
     if r.is_ok() && enabled(helper) {
         auto_prune(ui, helper).await;
     }
+    if enabled(helper) {
+        auto_maint(ui, helper);
+    }
     match r {
         Err(e) if agent::json_errors() => Err(agent::report_error(e, helper)),
         r => r,
@@ -814,6 +817,80 @@ pub(crate) async fn recover_stale(ui: &mut Ui, helper: &CommandHelper) -> Result
         "ms": t0.elapsed().as_millis() as u64,
     }));
     Ok(())
+}
+
+/// Reflink (macOS): the maintenance daemon's settings (`aivs.auto.*`, `aivs.dedup.*`, maint.rs).
+#[cfg(target_os = "macos")]
+pub(crate) fn maint_config(helper: &CommandHelper, loc: &Loc) -> crate::maint::Config {
+    let s = helper.settings();
+    let quiet = s
+        .get::<f64>("aivs.dedup.quiet-period")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.quiet-period").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::dedup::DEFAULT_QUIET, std::time::Duration::from_secs_f64);
+    let min_size = s
+        .get_string("aivs.dedup.min-size")
+        .ok()
+        .and_then(|m| oplog::parse_size(&m))
+        .or_else(|| s.get_int("aivs.dedup.min-size").ok().map(|v| v.max(1) as u64))
+        .unwrap_or(crate::dedup::DEFAULT_MIN_SIZE)
+        .max(1);
+    let rescan = s.get_int("aivs.auto.rescan-interval").ok().map_or(3600, |v| v.max(60) as u64);
+    crate::maint::Config {
+        dedup: s.get_bool("aivs.auto.dedup").unwrap_or(true),
+        warm: loc.cargo.reuse && s.get_bool("aivs.auto.warm").unwrap_or(true),
+        quiet,
+        min_size,
+        rescan: std::time::Duration::from_secs(rescan),
+    }
+}
+
+/// After any command in a reflink repository: make sure its maintenance daemon runs (or is
+/// stopped, if `aivs.auto.*` turned it off). Costs one `flock` attempt when it runs.
+fn auto_maint(ui: &Ui, helper: &CommandHelper) {
+    if helper.settings().get_string("aivs.backend").ok().as_deref() != Some("reflink") {
+        return;
+    }
+    // `jj config set` (also run by `jj aivs init` while it sets the repository up).
+    if helper.matches().subcommand_name() == Some("config") {
+        return;
+    }
+    if let Ok(loc) = loc(helper, &LocArgs::default()) {
+        ensure_maint(ui, helper, &loc);
+    }
+}
+
+/// Start (or restart, or stop) the maintenance daemon for `loc` as the settings say. Failures are
+/// warnings: they never fail the command.
+pub(crate) fn ensure_maint(ui: &Ui, helper: &CommandHelper, loc: &Loc) {
+    #[cfg(target_os = "macos")]
+    {
+        if loc.backend != ops::Backend::Reflink {
+            return;
+        }
+        let Some(repo) = repo_path(helper) else { return };
+        let checkout = checkout_of(helper);
+        let cfg = maint_config(helper, loc);
+        let p = crate::maint::Paths { home: &loc.home, mnt: &loc.mnt, repo: &repo, checkout: checkout.as_deref() };
+        match crate::maint::ensure(&p, &cfg) {
+            Ok(crate::maint::Ensured::Started(pid) | crate::maint::Ensured::Restarted(pid)) if !agent::agent() => {
+                let what: Vec<&str> = [(cfg.dedup, "dedup"), (cfg.warm, "warm")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                let _ = writeln!(
+                    ui.status(),
+                    "Started the aivs maintenance daemon (pid {pid}: {}, background priority; log {})",
+                    what.join(" + "),
+                    loc.home.join(crate::maint::LOG).display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = writeln!(ui.warning_default(), "aivs maintenance daemon: {e:#}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (ui, helper, loc);
 }
 
 /// Size policy of the operation log (`aivs.op-log.*`, see oplog.rs).
@@ -1537,14 +1614,29 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
 async fn workspace_list_aivs(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
     let loc = loc(helper, &LocArgs::default())?;
     let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-    print_status(ui, &loc, wsc.as_ref())
+    #[cfg(target_os = "macos")]
+    let m = Some(maint_config(helper, &loc));
+    #[cfg(not(target_os = "macos"))]
+    let m: Option<MaintCfg> = None;
+    print_status(ui, &loc, wsc.as_ref(), m.as_ref())
 }
 
-fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) -> Result<(), CommandError> {
+#[cfg(target_os = "macos")]
+type MaintCfg = crate::maint::Config;
+#[cfg(not(target_os = "macos"))]
+type MaintCfg = ();
+
+fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>, maint: Option<&MaintCfg>) -> Result<(), CommandError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = maint;
     let mut out = ui.stdout();
     writeln!(out, "home:   {}", loc.home.display())?;
     if loc.backend == ops::Backend::Reflink {
-        writeln!(out, "backend: reflink (no daemon); workspaces in {}", loc.mnt.display())?;
+        writeln!(out, "backend: reflink; workspaces in {}", loc.mnt.display())?;
+        #[cfg(target_os = "macos")]
+        if let Some(c) = maint {
+            writeln!(out, "daemon: {}", crate::maint::describe(&loc.home, c))?;
+        }
     }
     let (mounted, daemon) = match loc.backend {
         ops::Backend::Fuse => (ops::is_mounted(&loc.mnt), ctl::ping(&loc.home)),
@@ -1750,6 +1842,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     writeln!(ui.warning_default(), "--warm applies to the reflink backend only")?;
                 }
             }
+            // Reflink: dedup and warm from now on, in the background (maint.rs).
+            ensure_maint(ui, helper, &loc);
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
         AivsCmd::Import { base: bname, dir, consume, no_jj, trust, jj: _, loc: la } => {
@@ -1834,7 +1928,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::Status { loc: la } => {
             let loc = loc(helper, &la)?;
             let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-            print_status(ui, &loc, wsc.as_ref())?;
+            #[cfg(target_os = "macos")]
+            let m = Some(maint_config(helper, &loc));
+            #[cfg(not(target_os = "macos"))]
+            let m: Option<MaintCfg> = None;
+            print_status(ui, &loc, wsc.as_ref(), m.as_ref())?;
         }
         AivsCmd::New { ws: w, base: b, loc: la } => {
             let loc = loc(helper, &la)?;

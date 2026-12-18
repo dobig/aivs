@@ -1278,6 +1278,26 @@ pub fn rustc_version_in(dir: &Path) -> String {
 }
 
 
+/// The state recorded with base `base`'s warm build, if any.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn read_warm_state(home: &Path, base: &str) -> Option<WarmState> {
+    serde_json::from_slice(&fs::read(warm_dir(home, base).join(WARM_STATE)).ok()?).ok()
+}
+
+/// Process group of the cargo build a background warm runs (0: none): the daemon stops it
+/// when it stops.
+static WARM_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Stop the cargo build of a background warm, if one runs (its whole process group).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn kill_warm_child() {
+    let g = WARM_CHILD.load(std::sync::atomic::Ordering::Relaxed);
+    if g > 0 {
+        // SAFETY: plain kill of a process group we created.
+        unsafe { libc::kill(-g, libc::SIGTERM) };
+    }
+}
+
 pub struct Warm<'a> {
     pub home: &'a Path,
     pub base: &'a str,
@@ -1306,6 +1326,9 @@ pub const WARM_STATE: &str = ".aivs-warm.json";
 /// serialized); temporary trees of interrupted warms are removed first.
 pub fn warm_locked(w: &Warm) -> io::Result<(usize, Duration)> {
     let t = Instant::now();
+    if !w.home.is_dir() {
+        return Err(io::Error::other(format!("{} is gone", w.home.display())));
+    }
     sweep_stale_warm_tmp(w.home);
     let tmp = w.home.join("tmp").join(format!("warm-{}", std::process::id()));
     if tmp.exists() {
@@ -1322,7 +1345,6 @@ pub fn warm_locked(w: &Warm) -> io::Result<(usize, Duration)> {
 /// None if another warm runs.
 pub fn warm_lock(home: &Path, wait: bool) -> io::Result<Option<fs::File>> {
     use std::os::fd::AsRawFd as _;
-    fs::create_dir_all(home)?;
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("warm.lock"))?;
     let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
     // SAFETY: flock on an fd we own.
@@ -1393,14 +1415,27 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_BUILD_BUILD_DIR");
-        if w.background {
-            // SAFETY: only async-signal-safe calls between fork and exec.
-            unsafe { c.pre_exec(|| { crate::sys::background_self(); Ok(()) }) };
-        }
         if let Some(log) = w.log {
             c.stdout(log.try_clone()?).stderr(log.try_clone()?).stdin(Stdio::null());
         }
-        let st = c.status()?;
+        let st = if w.background {
+            // Its own process group (stopped with the daemon), at background priority.
+            c.process_group(0);
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                c.pre_exec(|| {
+                    crate::sys::background_self();
+                    Ok(())
+                })
+            };
+            let mut child = c.spawn()?;
+            WARM_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+            let r = child.wait();
+            WARM_CHILD.store(0, std::sync::atomic::Ordering::Relaxed);
+            r?
+        } else {
+            c.status()?
+        };
         if !st.success() {
             return Err(io::Error::other(format!("cargo {} failed ({st})", args.join(" "))));
         }

@@ -19,6 +19,8 @@ mod dedup;
 mod dedupwatch;
 #[cfg(aivs_fuse)]
 mod fs;
+#[cfg(target_os = "macos")]
+mod maint;
 mod fsopts;
 mod gitwt;
 mod jjext;
@@ -89,6 +91,13 @@ fn main() -> ExitCode {
         Some("__aivs-rustc") => return cargowrap::run(&args[2..]),
         // Internal: enter a workspace (exec'd by `jj workspace run`, single-threaded).
         Some("__aivs-enter") => return ops::enter_from_argv(&args[2..]).map_or_else(fail, |_| ExitCode::SUCCESS),
+        // Internal: the maintenance daemon of a reflink repository (dedup, warm; see maint.rs),
+        // started by any jj command there.
+        #[cfg(target_os = "macos")]
+        Some("__aivs-maint") => {
+            let (_, fl, _) = flags(&args[2..], &[]);
+            return maint::daemon_main(&fl).map_or_else(fail, |_| ExitCode::SUCCESS);
+        }
         // Internal: the background daemon started by `jj workspace add` / `jj aivs mount`.
         Some("__aivs-daemon") => {
             let (pos, fl, _) = flags(&args[2..], MOUNT_SWITCHES);
