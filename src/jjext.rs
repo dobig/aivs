@@ -197,6 +197,29 @@ enum AivsCmd {
         /// `auto`: macOS → reflink if the filesystem supports it, else fuse; Linux → fuse.
         #[arg(long, default_value = "auto", value_parser = ["auto", "fuse", "reflink"])]
         backend: String,
+        /// Reflink: then run `jj aivs warm` (build the base's dependencies once, for every workspace to reuse)
+        #[arg(long)]
+        warm: bool,
+        #[command(flatten)]
+        loc: LocArgs,
+    },
+    /// Reflink: build a base's cargo dependencies once through the aivs wrapper, so that new
+    /// workspaces reuse them (trusted dependency builds, docs/jj-dist.md §12)
+    Warm {
+        /// The base (default: `aivs.default-base`, else main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Also `cargo test --no-run` (dev-dependencies, test profile)
+        #[arg(long)]
+        tests: bool,
+        /// Mark the base trusted first: you vouch for its files (warming runs its build scripts and
+        /// proc macros as you, and every workspace then reuses what it built). Needed for bases
+        /// made by `jj aivs snapshot`, `workspace add --from`, or an older aivs
+        #[arg(long)]
+        trust: bool,
+        /// Arguments for every cargo command (after `--`), e.g. `-- --release --all-features`
+        #[arg(last = true)]
+        cargo_args: Vec<String>,
         #[command(flatten)]
         loc: LocArgs,
     },
@@ -210,6 +233,12 @@ enum AivsCmd {
         /// Don't record jj metadata even if DIR is a jj workspace
         #[arg(long)]
         no_jj: bool,
+        /// Mark the base trusted: DIR is your own checkout, so workspaces may reuse the dependency
+        /// builds of `jj aivs warm` (docs/jj-dist.md §12). Refused for directories in aivs
+        /// workspaces or an aivs home. Without it the base is untrusted (only `jj aivs init` trusts
+        /// implicitly)
+        #[arg(long)]
+        trust: bool,
         #[arg(long, hide = true)]
         jj: bool,
         #[command(flatten)]
@@ -345,7 +374,7 @@ pub(crate) struct DedupArgs {
     /// Only report what would be replaced (groups, bytes reclaimable)
     #[arg(long)]
     dry_run: bool,
-    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 16K)
+    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 4K)
     #[arg(long, value_name = "SIZE")]
     min_size: Option<String>,
     /// Leave files whose data or metadata changed within this many seconds alone
@@ -363,6 +392,21 @@ pub(crate) struct DedupArgs {
     /// List every replaced group (default: the 20 largest)
     #[arg(long)]
     all: bool,
+    /// Keep replaced files in quarantine at least this many seconds before deleting them
+    /// (default: `aivs.dedup.grace`, else 600)
+    #[arg(long, value_name = "SECONDS")]
+    grace: Option<f64>,
+    /// List the quarantine (replaced files waiting for their grace period, conflicts, orphans);
+    /// with --restore/--discard, resolve entries. Nothing else is done.
+    #[arg(long)]
+    recover: bool,
+    /// With --recover: put the quarantined version of entry ID back at its path (what is at the
+    /// path takes its place in quarantine; nothing is overwritten)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    restore: Vec<String>,
+    /// With --recover: delete the quarantined file of entry ID (or an orphan's name)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    discard: Vec<String>,
     #[command(flatten)]
     loc: LocArgs,
 }
@@ -402,6 +446,8 @@ pub(crate) struct Loc {
     pub stable_name: String,
     pub daemon_args: Vec<String>,
     pub backend: ops::Backend,
+    /// Reflink: the cargo rustc-wrapper for workspaces (`aivs.cargo.remap-paths`, `aivs.cargo.reuse`).
+    pub cargo: crate::cargowrap::Mode,
 }
 
 impl Loc {
@@ -416,7 +462,40 @@ impl Loc {
     pub fn new_ws(&self, wsn: &str, base: &str) -> anyhow::Result<std::time::Duration> {
         match self.backend {
             ops::Backend::Fuse => ops::new_ws(&self.mnt, wsn, base),
-            ops::Backend::Reflink => ops::reflink_new_ws(&self.home, &self.mnt, wsn, base),
+            ops::Backend::Reflink => {
+                let t = ops::reflink_new_ws(&self.home, &self.mnt, wsn, base)?;
+                self.install_cargo_config();
+                Ok(t)
+            }
+        }
+    }
+
+    /// Reflink: (re)write `<mnt>/.cargo/` (path-independent builds); a failure is only a warning.
+    pub fn install_cargo_config(&self) {
+        if self.backend != ops::Backend::Reflink {
+            return;
+        }
+        let r = std::env::current_exe().and_then(std::fs::canonicalize).and_then(|exe| crate::cargowrap::install(&self.mnt, &self.home, self.cargo, &exe));
+        if let Err(e) = r {
+            eprintln!("Warning: cargo path remapping for aivs workspaces not set up: {e}");
+            return;
+        }
+        // Once per command (`workspace add --count` installs for each workspace).
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if self.cargo.remap {
+            WARNED.call_once(|| {
+                let trees: Vec<(PathBuf, Option<PathBuf>)> = base::list_bases(&self.home)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| {
+                        let src = base::read_header(&self.home, &b).ok().map(|h| PathBuf::from(h.source_dir)).filter(|p| p.is_absolute());
+                        (ops::base_tree_dir(&self.home, &b), src)
+                    })
+                    .collect();
+                for w in crate::cargowrap::wrapper_conflicts(&self.mnt, &trees) {
+                    eprintln!("Warning: {w}");
+                }
+            });
         }
     }
 
@@ -434,13 +513,14 @@ impl Loc {
         }
     }
 
-    pub fn import(&self, bname: &str, dir: &Path, consume: bool, jj: Option<ops::JjMeta>) -> anyhow::Result<()> {
+    /// `trusted`: `dir` is the user's own checkout, not an agent workspace (base.rs).
+    pub fn import(&self, bname: &str, dir: &Path, consume: bool, jj: Option<ops::JjMeta>, trusted: bool) -> anyhow::Result<()> {
         match self.backend {
-            ops::Backend::Fuse => ops::import(&self.home, bname, dir, consume, jj, false),
+            ops::Backend::Fuse => ops::import(&self.home, bname, dir, consume, jj, false, trusted),
             ops::Backend::Reflink if consume => {
                 anyhow::bail!("--move is for the FUSE store; the reflink backend clones the checkout (no second copy on disk)")
             }
-            ops::Backend::Reflink => ops::reflink_import(&self.home, bname, dir, jj, false),
+            ops::Backend::Reflink => ops::reflink_import(&self.home, bname, dir, jj, false, trusted),
         }
     }
 
@@ -498,6 +578,19 @@ pub(crate) fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
     helper.workspace_loader().ok().map(|l| l.repo_path().to_path_buf())
 }
 
+/// The user's own checkout: the jj workspace that holds the repository (`<checkout>/.jj/repo`),
+/// unless it is an aivs workspace. Every aivs workspace's `.jj/repo` points there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub(crate) fn checkout_of(helper: &CommandHelper) -> Option<PathBuf> {
+    let repo = repo_path(helper)?;
+    let c = repo.parent()?.parent()?.to_path_buf();
+    let wc = c.join(".jj/working_copy");
+    if !wc.is_dir() || std::fs::read_to_string(wc.join("type")).is_ok_and(|t| t.trim() == wc::NAME) {
+        return None;
+    }
+    Some(c)
+}
+
 pub(crate) fn enabled(helper: &CommandHelper) -> bool {
     helper.settings().get_bool("aivs.enabled").unwrap_or(false)
 }
@@ -541,6 +634,12 @@ pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend
         stable_name: s.get_string("aivs.stable-name").unwrap_or_else(|_| "ws".into()),
         daemon_args: s.get::<Vec<String>>("aivs.daemon-args").unwrap_or_default(),
         backend,
+        cargo: {
+            let remap = s.get_bool("aivs.cargo.remap-paths").unwrap_or(true);
+            let reuse = remap && s.get_bool("aivs.cargo.reuse").unwrap_or(true);
+            let from_workspaces = reuse && s.get_bool("aivs.cargo.reuse-from-workspaces").unwrap_or(false);
+            crate::cargowrap::Mode { remap, reuse, from_workspaces }
+        },
     })
 }
 
@@ -597,6 +696,9 @@ async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_
     }
     if r.is_ok() && enabled(helper) {
         auto_prune(ui, helper).await;
+    }
+    if enabled(helper) {
+        auto_maint(ui, helper);
     }
     match r {
         Err(e) if agent::json_errors() => Err(agent::report_error(e, helper)),
@@ -730,6 +832,92 @@ pub(crate) async fn recover_stale(ui: &mut Ui, helper: &CommandHelper) -> Result
         "ms": t0.elapsed().as_millis() as u64,
     }));
     Ok(())
+}
+
+/// Reflink (macOS): the maintenance daemon's settings (`aivs.auto.*`, `aivs.dedup.*`, maint.rs).
+#[cfg(target_os = "macos")]
+pub(crate) fn maint_config(helper: &CommandHelper, loc: &Loc) -> crate::maint::Config {
+    let s = helper.settings();
+    let quiet = s
+        .get::<f64>("aivs.dedup.quiet-period")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.quiet-period").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::dedup::DEFAULT_QUIET, std::time::Duration::from_secs_f64);
+    let min_size = s
+        .get_string("aivs.dedup.min-size")
+        .ok()
+        .and_then(|m| oplog::parse_size(&m))
+        .or_else(|| s.get_int("aivs.dedup.min-size").ok().map(|v| v.max(1) as u64))
+        .unwrap_or(crate::dedup::DEFAULT_MIN_SIZE)
+        .max(1);
+    let rescan = s.get_int("aivs.auto.rescan-interval").ok().map_or(3600, |v| v.max(60) as u64);
+    let grace = dedup_grace(s);
+    crate::maint::Config {
+        dedup: s.get_bool("aivs.auto.dedup").unwrap_or(true),
+        warm: loc.cargo.reuse && s.get_bool("aivs.auto.warm").unwrap_or(true),
+        quiet,
+        min_size,
+        rescan: std::time::Duration::from_secs(rescan),
+        grace,
+    }
+}
+
+/// `aivs.dedup.grace` (seconds), else 600.
+#[cfg(target_os = "macos")]
+fn dedup_grace(s: &jj_lib::settings::UserSettings) -> std::time::Duration {
+    s.get::<f64>("aivs.dedup.grace")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.grace").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::quarantine::DEFAULT_GRACE, std::time::Duration::from_secs_f64)
+}
+
+/// After any command in a reflink repository: make sure its maintenance daemon runs (or is
+/// stopped, if `aivs.auto.*` turned it off). Costs one `flock` attempt when it runs.
+fn auto_maint(ui: &Ui, helper: &CommandHelper) {
+    if helper.settings().get_string("aivs.backend").ok().as_deref() != Some("reflink") {
+        return;
+    }
+    // `jj config set` (also run by `jj aivs init` while it sets the repository up).
+    if helper.matches().subcommand_name() == Some("config") {
+        return;
+    }
+    if let Ok(loc) = loc(helper, &LocArgs::default()) {
+        ensure_maint(ui, helper, &loc);
+    }
+}
+
+/// Start (or restart, or stop) the maintenance daemon for `loc` as the settings say. Failures are
+/// warnings: they never fail the command.
+pub(crate) fn ensure_maint(ui: &Ui, helper: &CommandHelper, loc: &Loc) {
+    #[cfg(target_os = "macos")]
+    {
+        if loc.backend != ops::Backend::Reflink {
+            return;
+        }
+        let Some(repo) = repo_path(helper) else { return };
+        let checkout = checkout_of(helper);
+        let cfg = maint_config(helper, loc);
+        let p = crate::maint::Paths { home: &loc.home, mnt: &loc.mnt, repo: &repo, checkout: checkout.as_deref() };
+        match crate::maint::ensure(&p, &cfg) {
+            Ok(crate::maint::Ensured::Started(pid) | crate::maint::Ensured::Restarted(pid)) if !agent::agent() => {
+                let what: Vec<&str> = [(cfg.dedup, "dedup"), (cfg.warm, "warm")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                let _ = writeln!(
+                    ui.status(),
+                    "Started the aivs maintenance daemon (pid {pid}: {}, background priority; log {})",
+                    what.join(" + "),
+                    loc.home.join(crate::maint::LOG).display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = writeln!(ui.warning_default(), "aivs maintenance daemon: {e:#}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (ui, helper, loc);
 }
 
 /// Size policy of the operation log (`aivs.op-log.*`, see oplog.rs).
@@ -1453,14 +1641,33 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
 async fn workspace_list_aivs(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
     let loc = loc(helper, &LocArgs::default())?;
     let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-    print_status(ui, &loc, wsc.as_ref())
+    #[cfg(target_os = "macos")]
+    let m = Some(maint_config(helper, &loc));
+    #[cfg(not(target_os = "macos"))]
+    let m: Option<MaintCfg> = None;
+    print_status(ui, &loc, wsc.as_ref(), m.as_ref())
 }
 
-fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) -> Result<(), CommandError> {
+#[cfg(target_os = "macos")]
+type MaintCfg = crate::maint::Config;
+#[cfg(not(target_os = "macos"))]
+type MaintCfg = ();
+
+fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>, maint: Option<&MaintCfg>) -> Result<(), CommandError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = maint;
     let mut out = ui.stdout();
     writeln!(out, "home:   {}", loc.home.display())?;
     if loc.backend == ops::Backend::Reflink {
-        writeln!(out, "backend: reflink (no daemon); workspaces in {}", loc.mnt.display())?;
+        writeln!(out, "backend: reflink; workspaces in {}", loc.mnt.display())?;
+        #[cfg(target_os = "macos")]
+        if let Some(c) = maint {
+            writeln!(out, "daemon: {}", crate::maint::describe(&loc.home, c))?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = crate::quarantine::describe(&loc.home) {
+            writeln!(out, "dedup quarantine: {d}")?;
+        }
     }
     let (mounted, daemon) = match loc.backend {
         ops::Backend::Fuse => (ops::is_mounted(&loc.mnt), ctl::ping(&loc.home)),
@@ -1549,7 +1756,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
     match cmd {
         AivsCmd::Overlap(a) => return Box::pin(overlap::cmd_overlap(ui, helper, a)).await,
         AivsCmd::Land(a) => return Box::pin(land::cmd_land(ui, helper, a)).await,
-        AivsCmd::Init { base: bname, consume, no_base, backend, loc: la } => {
+        AivsCmd::Warm { base: b, tests, trust, cargo_args, loc: la } => {
+            let loc = loc(helper, &la)?;
+            warm_cmd(ui, helper, &loc, b, tests, trust, &cargo_args)?;
+        }
+        AivsCmd::Init { base: bname, consume, no_base, backend, warm, loc: la } => {
             let mut wsc = helper.workspace_helper(ui).await?;
             if wsc.working_copy().name() == wc::NAME {
                 return Err(user_error("Run `jj aivs init` in a regular workspace (e.g. the main one)"));
@@ -1590,7 +1801,12 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     let rev = base_commit_for(ui, wsc.repo(), &id).await?;
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
-                    loc.import(&bname, &root, consume, Some(meta)).map_err(ae)?;
+                    // The checkout `jj aivs init` runs in (never an aivs workspace): the user's own.
+                    let owned = base::aivs_owned(&root, &[&loc.mnt, &loc.home]);
+                    if let Some(why) = &owned {
+                        writeln!(ui.warning_default(), "Base {bname} is untrusted: {why}")?;
+                    }
+                    loc.import(&bname, &root, consume, Some(meta), owned.is_none()).map_err(ae)?;
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
@@ -1640,6 +1856,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             if bname != "main" {
                 set("aivs.default-base", &bname)?;
             }
+            loc.install_cargo_config();
             match backend {
                 ops::Backend::Fuse => writeln!(ui.status(), "aivs enabled (fuse): home {}, mount {}", loc.home.display(), loc.mnt.display())?,
                 ops::Backend::Reflink => writeln!(
@@ -1649,9 +1866,18 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     loc.mnt.display()
                 )?,
             }
+            if warm && !no_base {
+                if backend == ops::Backend::Reflink {
+                    warm_cmd(ui, helper, &loc, Some(bname.clone()), false, false, &[])?;
+                } else {
+                    writeln!(ui.warning_default(), "--warm applies to the reflink backend only")?;
+                }
+            }
+            // Reflink: dedup and warm from now on, in the background (maint.rs).
+            ensure_maint(ui, helper, &loc);
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
-        AivsCmd::Import { base: bname, dir, consume, no_jj, jj: _, loc: la } => {
+        AivsCmd::Import { base: bname, dir, consume, no_jj, trust, jj: _, loc: la } => {
             let loc = loc(helper, &la)?;
             if base::base_path(&loc.home, &bname).exists() {
                 return Err(user_error(format!("Base {bname} already exists")).hinted("Pick a new name, or `jj aivs base rm` it first."));
@@ -1666,7 +1892,22 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             } else {
                 None
             };
-            loc.import(&bname, &dir, consume, meta).map_err(ae)?;
+            // Trusted only on request (`--trust`), and never for a directory in an aivs workspace
+            // or home (compared by device and inode: aliases don't hide it).
+            let owned = base::aivs_owned(&dir, &[&loc.mnt, &loc.home]);
+            if let (true, Some(why)) = (trust, &owned) {
+                return Err(user_error(format!("Not trusting {}: {why}", dir.display()))
+                    .hinted("Agents write aivs workspaces: a base made from one is never trusted. Import it without --trust."));
+            }
+            let trusted = trust && owned.is_none();
+            loc.import(&bname, &dir, consume, meta, trusted).map_err(ae)?;
+            if !trusted {
+                writeln!(
+                    ui.status(),
+                    "Base {bname} is untrusted: workspaces don't reuse its dependency builds{}",
+                    if owned.is_some() { " (made from an aivs workspace)" } else { "; pass --trust if it is your own checkout" }
+                )?;
+            }
         }
         AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, dir_cache, neg_ttl, passthrough, no_writeback, loc: la } => {
             let mut la = la;
@@ -1718,7 +1959,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::Status { loc: la } => {
             let loc = loc(helper, &la)?;
             let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-            print_status(ui, &loc, wsc.as_ref())?;
+            #[cfg(target_os = "macos")]
+            let m = Some(maint_config(helper, &loc));
+            #[cfg(not(target_os = "macos"))]
+            let m: Option<MaintCfg> = None;
+            print_status(ui, &loc, wsc.as_ref(), m.as_ref())?;
         }
         AivsCmd::New { ws: w, base: b, loc: la } => {
             let loc = loc(helper, &la)?;
@@ -1819,7 +2064,16 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             let loc = loc(helper, &la)?;
             for b in base::list_bases(&loc.home).unwrap_or_default() {
                 let h = base::read_header(&loc.home, &b).map_err(|e| user_error(e.to_string()))?;
-                writeln!(ui.stdout(), "{b}\tcommit {}\tfrom {}{}", h.jj_rev.unwrap_or("-".into()), h.source_dir, if h.auto { "\tauto" } else { "" })?;
+                let warm = crate::cargowrap::warm_dir(&loc.home, &b).is_dir();
+                writeln!(
+                    ui.stdout(),
+                    "{b}\tcommit {}\tfrom {}{}{}{}",
+                    h.jj_rev.unwrap_or("-".into()),
+                    h.source_dir,
+                    if h.auto { "\tauto" } else { "" },
+                    if h.trusted { "\ttrusted" } else { "" },
+                    if warm { "\twarm" } else { "" }
+                )?;
             }
         }
         AivsCmd::Base(BaseCmd::Rm { name, loc: la }) => {
@@ -1831,6 +2085,74 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::ReflinkProbe { dir } => ops::reflink_probe(&dir),
         AivsCmd::ReflinkClone { src, dst } => ops::reflink_clone(&src, &dst).map_err(ae)?,
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- warm (reflink)
+
+/// `jj aivs warm`: the trusted dependency builds of a base (cargowrap.rs `warm`).
+fn warm_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, base: Option<String>, tests: bool, trust: bool, cargo_args: &[String]) -> Result<(), CommandError> {
+    if loc.backend != ops::Backend::Reflink {
+        return Err(user_error("`jj aivs warm` applies to the reflink backend (FUSE workspaces share one stable path)"));
+    }
+    if !loc.cargo.reuse {
+        return Err(user_error("Dependency reuse is off (aivs.cargo.reuse / aivs.cargo.remap-paths): nothing would use a warm base"));
+    }
+    let b = base.unwrap_or_else(|| helper.settings().get_string("aivs.default-base").unwrap_or_else(|_| "main".into()));
+    let mut h = base::read_header(&loc.home, &b).map_err(|e| user_error(format!("No base {b}: {e}")))?;
+    let tree = ops::base_tree_dir(&loc.home, &b);
+    if !tree.is_dir() {
+        return Err(user_error(format!("Base {b} has no files at {}", tree.display())));
+    }
+    if !h.trusted {
+        if !trust {
+            return Err(user_error(format!(
+                "Base {b} is not trusted: it was not imported from your own checkout (a snapshot of an agent workspace, \
+                 `workspace add --from`, or a base made by an older aivs)"
+            ))
+            .hinted(
+                "Warming runs the base's build scripts and proc macros as you, and every workspace then reuses what it built. \
+                 If you vouch for its files, run `jj aivs warm --trust`.",
+            ));
+        }
+        h.trusted = true;
+        base::write_header(&loc.home, &h)?;
+        writeln!(ui.status(), "Base {b} is now trusted")?;
+    }
+    // The wrapper must see this repository's settings (e.g. an updated wrapper script) too.
+    loc.install_cargo_config();
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize)?;
+    writeln!(ui.status(), "Building base {b}'s dependencies (cargo build{}) through the aivs wrapper...", if tests { ", cargo test --no-run" } else { "" })?;
+    let state = crate::cargowrap::WarmState {
+        inputs: crate::cargowrap::warm_inputs(&loc.home, &b, &tree, None),
+        tests,
+        cargo_args: cargo_args.to_vec(),
+    };
+    let state = serde_json::to_string(&state).map_err(|e| user_error(e.to_string()))?;
+    let w = crate::cargowrap::Warm {
+        home: &loc.home,
+        base: &b,
+        tree: &tree,
+        exe: &exe,
+        tests,
+        cargo_args,
+        background: false,
+        log: None,
+        state: Some(&state),
+    };
+    let _lock = match crate::cargowrap::warm_lock(&loc.home, false)? {
+        Some(l) => l,
+        None => {
+            writeln!(ui.status(), "Waiting for another warm build of this repository (maybe the aivs daemon's) to finish...")?;
+            crate::cargowrap::warm_lock(&loc.home, true)?.expect("blocking lock")
+        }
+    };
+    let (n, t) = crate::cargowrap::warm_locked(&w).map_err(|e| user_error(format!("warm {b}: {e}")))?;
+    writeln!(
+        ui.status(),
+        "Warmed base {b}: {n} dependency units in {} ({t:.1?}); new workspaces reuse them",
+        crate::cargowrap::warm_dir(&loc.home, &b).display()
+    )?;
     Ok(())
 }
 
@@ -1851,6 +2173,11 @@ fn dedup_opts(helper: &CommandHelper, a: &DedupArgs) -> Result<crate::dedup::Opt
         }
         o.quiet = std::time::Duration::from_secs_f64(q);
     }
+    o.grace = match a.grace {
+        Some(g) if g >= 0.0 && g.is_finite() => std::time::Duration::from_secs_f64(g),
+        Some(g) => return Err(user_error(format!("bad grace period {g}"))),
+        None => dedup_grace(s),
+    };
     Ok(o)
 }
 
@@ -1868,24 +2195,84 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
     #[cfg(target_os = "macos")]
     {
         let opts = dedup_opts(helper, a)?;
+        if a.recover {
+            return recover_cmd(ui, helper, loc, a);
+        }
         crate::dedup::install_signal_handlers();
         if a.watch {
             if a.dry_run {
                 return Err(user_error("--watch and --dry-run don't go together"));
             }
             ui.finalize_pager();
-            return crate::dedupwatch::watch(&loc.home, &loc.mnt, &opts).map_err(ae);
+            return crate::dedupwatch::watch(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae);
         }
-        let r = crate::dedup::run(&loc.home, &loc.mnt, &opts).map_err(ae)?;
+        let r = crate::dedup::run(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae)?;
         if agent::json() && !from_gc {
             let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
             v["min_size"] = opts.min_size.into();
             v["quiet_period"] = opts.quiet.as_secs_f64().into();
+            v["grace"] = opts.grace.as_secs_f64().into();
             return agent::print_json(ui, &v);
         }
         print_dedup_report(ui, &r, &opts, a.all)?;
         Ok(())
     }
+}
+
+/// `jj aivs dedup --recover [--restore ID]... [--discard ID]...`
+#[cfg(target_os = "macos")]
+fn recover_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs) -> Result<(), CommandError> {
+    let _l = crate::dedup::lock(&loc.home).map_err(ae)?;
+    let checkout = checkout_of(helper);
+    let roots = crate::dedup::roots(&loc.home, &loc.mnt, checkout.as_deref());
+    let mut q = crate::quarantine::Quarantine::open(&loc.home).map_err(ae)?;
+    let ctx = crate::quarantine::Ctx { home: &loc.home, mnt: &loc.mnt, roots: &roots };
+    let mut done = vec![];
+    for id in &a.restore {
+        done.push(q.restore_cmd(id, &ctx).map_err(ae)?);
+    }
+    for id in &a.discard {
+        done.push(q.discard(id).map_err(ae)?);
+    }
+    let entries: Vec<&crate::quarantine::Entry> = q.entries.values().collect();
+    if agent::json() {
+        let v = serde_json::json!({
+            "done": done,
+            "entries": entries.iter().map(|e| serde_json::json!({
+                "id": e.id, "path": e.dst, "quarantined": q.path(&e.id), "state": e.state, "size": e.q.meta.size,
+                "since_ms": e.since_ms, "note": e.note,
+            })).collect::<Vec<_>>(),
+            "orphans": q.orphans.iter().map(|o| q.path(o)).collect::<Vec<_>>(),
+            "summary": q.summary(),
+        });
+        return agent::print_json(ui, &v);
+    }
+    let mut out = ui.stdout();
+    for d in &done {
+        writeln!(out, "{d}")?;
+    }
+    if entries.is_empty() && q.orphans.is_empty() {
+        writeln!(out, "The dedup quarantine ({}) is empty.", q.dir.display())?;
+        return Ok(());
+    }
+    let now = crate::quarantine::now_ms();
+    for e in &entries {
+        writeln!(
+            out,
+            "{} {:<8} {} ({}, {} s ago){}",
+            e.id,
+            e.state,
+            e.dst.display(),
+            ops::human(e.q.meta.size),
+            now.saturating_sub(e.since_ms) / 1000,
+            if e.note.is_empty() { String::new() } else { format!(": {}", e.note) }
+        )?;
+    }
+    for o in &q.orphans {
+        writeln!(out, "{o} orphan   {} (no journal record: origin unknown)", q.path(o).display())?;
+    }
+    writeln!(out, "Quarantined files are in {}. `--restore ID` puts one back at its path (what is there takes its place), `--discard ID` deletes it.", q.dir.display())?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1930,6 +2317,23 @@ fn print_dedup_report(ui: &mut Ui, r: &crate::dedup::Report, o: &crate::dedup::O
             "Busy (a process has its working directory there){}: {}",
             if o.include_busy { "" } else { "; their files were used as sources only (--include-busy)" },
             r.busy_workspaces.join(", ")
+        )?;
+    }
+    if r.swapped_back > 0 {
+        writeln!(out, "Put back right after the swap (changed, or open for writing): {}", r.swapped_back)?;
+    }
+    for l in &r.log {
+        writeln!(out, "Quarantine: {l}")?;
+    }
+    let q = &r.quarantine;
+    if q.files > 0 || !q.orphans.is_empty() {
+        writeln!(
+            out,
+            "Quarantine: {} replaced files ({}) kept for the grace period ({:.0} s){}",
+            q.files,
+            h(q.bytes),
+            o.grace.as_secs_f64(),
+            if q.conflicts > 0 { format!("; {} CONFLICTS: `jj aivs dedup --recover`", q.conflicts) } else { String::new() }
         )?;
     }
     writeln!(
