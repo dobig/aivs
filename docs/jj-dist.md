@@ -1020,7 +1020,12 @@ each old file once after its swap 2.7 s (from the page cache; a second time only
 moved), 96 process enumerations 2.8 s (per batch of 64: descriptors and mappings before the swaps
 and after them, ~60 ms each, descriptors alone in between, ~5 ms), journal fsyncs 0.16 s, the rest
 metadata digests (xattrs, ACL). Hashing to find duplicates, which a pass mostly spends its time on,
-is unchanged. The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
+is unchanged. In the daemon flow (`bench/reflink-auto.sh default`, as in the table of the maintenance daemon
+below; load 4 at the start): caught up 405 s after the last build (353 s / 455 s before), the
+daemon's own CPU time 4 min 44 s (3 min 22 s before), 3,389 files replaced, none swapped back, no
+conflict; the quarantine peaked at 4.2 GB, still held when the daemon caught up (`df`: +6.7 GB then
+instead of +2.45 GB, until the grace period ends 10 minutes after each replacement). Builds,
+binaries, `jj st` and `git status` afterwards as before. The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
 
 Since the maintenance daemon (below) the roots also include the warm builds
 (`<home>/bases/*.warm`) and the user's own checkout (the jj workspace holding the repository, never its
