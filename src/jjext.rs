@@ -469,7 +469,15 @@ impl Loc {
         static WARNED: std::sync::Once = std::sync::Once::new();
         if self.cargo.remap {
             WARNED.call_once(|| {
-                for w in crate::cargowrap::wrapper_conflicts(&self.mnt) {
+                let trees: Vec<(PathBuf, Option<PathBuf>)> = base::list_bases(&self.home)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| {
+                        let src = base::read_header(&self.home, &b).ok().map(|h| PathBuf::from(h.source_dir)).filter(|p| p.is_absolute());
+                        (ops::base_tree_dir(&self.home, &b), src)
+                    })
+                    .collect();
+                for w in crate::cargowrap::wrapper_conflicts(&self.mnt, &trees) {
                     eprintln!("Warning: {w}");
                 }
             });
@@ -1973,8 +1981,31 @@ fn warm_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, base: Option<String>
     loc.install_cargo_config();
     let exe = std::env::current_exe().and_then(std::fs::canonicalize)?;
     writeln!(ui.status(), "Building base {b}'s dependencies (cargo build{}) through the aivs wrapper...", if tests { ", cargo test --no-run" } else { "" })?;
-    let w = crate::cargowrap::Warm { home: &loc.home, base: &b, tree: &tree, exe: &exe, tests, cargo_args };
-    let (n, t) = crate::cargowrap::warm(&w).map_err(|e| user_error(format!("warm {b}: {e}")))?;
+    let state = crate::cargowrap::WarmState {
+        inputs: crate::cargowrap::warm_inputs(&loc.home, &b, &tree, None),
+        tests,
+        cargo_args: cargo_args.to_vec(),
+    };
+    let state = serde_json::to_string(&state).map_err(|e| user_error(e.to_string()))?;
+    let w = crate::cargowrap::Warm {
+        home: &loc.home,
+        base: &b,
+        tree: &tree,
+        exe: &exe,
+        tests,
+        cargo_args,
+        background: false,
+        log: None,
+        state: Some(&state),
+    };
+    let _lock = match crate::cargowrap::warm_lock(&loc.home, false)? {
+        Some(l) => l,
+        None => {
+            writeln!(ui.status(), "Waiting for another warm build of this repository (maybe the aivs daemon's) to finish...")?;
+            crate::cargowrap::warm_lock(&loc.home, true)?.expect("blocking lock")
+        }
+    };
+    let (n, t) = crate::cargowrap::warm_locked(&w).map_err(|e| user_error(format!("warm {b}: {e}")))?;
     writeln!(
         ui.status(),
         "Warmed base {b}: {n} dependency units in {} ({t:.1?}); new workspaces reuse them",

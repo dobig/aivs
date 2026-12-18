@@ -48,7 +48,7 @@ const MARK: &str = "# Written by aivs";
 pub const SCRIPT: &str = "aivs-rustc";
 const SIDECAR_PREFIX: &str = ".aivs-rustc-";
 const TMP_PREFIX: &str = ".aivs-tmp";
-const KEY_VERSION: &str = "aivs-rustc-v3";
+const KEY_VERSION: &str = "aivs-rustc-v4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
@@ -181,9 +181,12 @@ fn rustc_wrapper_in(text: &str) -> Option<String> {
 
 /// Wrappers the user configured that aivs' wrapper silently replaces, or that silently disable it,
 /// as warnings: `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` in the environment (they win over every
-/// config file), `build.rustc-wrapper` in `$CARGO_HOME/config.toml` or a config file above `<mnt>`
-/// (aivs' `<mnt>/.cargo/config.toml` is deeper, so it wins in the workspaces).
-pub fn wrapper_conflicts(mnt: &Path) -> Vec<String> {
+/// config file); `build.rustc-wrapper` in a base's own `.cargo/config.toml` (`trees`: (base files,
+/// the directory the base was imported from)), which every workspace gets a copy of and which is
+/// deeper than aivs' `<mnt>/.cargo/config.toml`, so it wins and aivs' wrapper never runs; and
+/// `build.rustc-wrapper` in `$CARGO_HOME/config.toml` or a config file above `<mnt>`, which aivs'
+/// config replaces in the workspaces.
+pub fn wrapper_conflicts(mnt: &Path, trees: &[(PathBuf, Option<PathBuf>)]) -> Vec<String> {
     let mut v = vec![];
     for k in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
         if let Some(w) = std::env::var_os(k).filter(|w| !w.is_empty()) {
@@ -195,15 +198,41 @@ pub fn wrapper_conflicts(mnt: &Path) -> Vec<String> {
             ));
         }
     }
+    let canon = |f: PathBuf| fs::canonicalize(&f).unwrap_or(f);
+    let mut seen = HashSet::new();
+    // Config files inside the base: copied into every workspace, where cargo prefers them.
+    for (tree, src) in trees {
+        for name in ["config.toml", "config"] {
+            let f = tree.join(".cargo").join(name);
+            let Some(w) = fs::read_to_string(&f).ok().as_deref().and_then(rustc_wrapper_in) else { continue };
+            let shown = match src {
+                Some(s) => {
+                    let orig = s.join(".cargo").join(name);
+                    seen.insert(canon(orig.clone()));
+                    orig
+                }
+                None => f.clone(),
+            };
+            v.push(format!(
+                "{} sets build.rustc-wrapper = {w:?}. Every aivs workspace has a copy of it, and cargo prefers it over \
+                 aivs' {}, so aivs' wrapper does NOT run in the workspaces: their cargo builds are path-dependent \
+                 (outputs differ between workspaces, so dedup can't share them) and reuse no dependency builds. \
+                 To fix: remove build.rustc-wrapper from that file and set AIVS_RUSTC_WRAPPER={w} in the environment \
+                 of the builds (aivs then runs it for every compile); new workspaces get the change once the base is \
+                 re-imported (docs/jj-dist.md §12).",
+                shown.display(),
+                mnt.join(".cargo/config.toml").display()
+            ));
+        }
+    }
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
     let mut files: Vec<PathBuf> = mnt.parent().into_iter().flat_map(Path::ancestors).map(|d| d.join(".cargo")).collect();
     files.extend(cargo_home);
-    let mut seen = HashSet::new();
     for d in files {
         for f in [d.join("config.toml"), d.join("config")] {
-            let f = fs::canonicalize(&f).unwrap_or(f);
+            let f = canon(f);
             if !seen.insert(f.clone()) {
                 continue;
             }
@@ -287,10 +316,12 @@ fn parse(args: &[String]) -> Inv {
             }
         } else if a == "--test" {
             v.test = true;
-        } else if a == "-C" || (a.starts_with("-C") && a.len() > 2) {
-            let c = if a == "-C" {
+        } else if a == "-C" || a == "--codegen" || (a.starts_with("-C") && a.len() > 2) || a.starts_with("--codegen=") {
+            let c = if a == "-C" || a == "--codegen" {
                 i += 1;
                 args.get(i).cloned().unwrap_or_default()
+            } else if let Some(r) = a.strip_prefix("--codegen=") {
+                r.to_string()
             } else {
                 a[2..].to_string()
             };
@@ -509,6 +540,12 @@ struct Sidecar {
     /// The dep-info file, normalized: a reuser writes it with its own workspace path.
     #[serde(default)]
     dep_info: String,
+    /// BLAKE3 over every file in the build script's `OUT_DIR` (names and contents, the workspace
+    /// path normalized), when the unit has one: a proc macro or `include!` chain may read files
+    /// there that the dep-info doesn't name, and a build script that ran differently in this
+    /// workspace (other environment, other inputs) may have written different ones.
+    #[serde(default)]
+    out_dir_hash: Option<String>,
 }
 
 /// A record's output name must be a plain file name in the unit's directory.
@@ -542,6 +579,9 @@ struct Unit {
     root: String,
     mnts: Vec<String>,
     native_search: bool,
+    /// The build script's output directory (`OUT_DIR` in the environment), if it isn't the unit's
+    /// own directory.
+    env_out_dir: Option<PathBuf>,
 }
 
 fn mtime_ns(md: &fs::Metadata) -> i128 {
@@ -554,16 +594,115 @@ fn hash_file(p: &Path) -> io::Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
-/// Environment variables that reach rustc and can change its output.
+/// Is environment variable `k` part of a unit's reuse key? The variables cargo sets for rustc
+/// (`CARGO`, `CARGO_PKG_*`, `CARGO_MANIFEST_*`, `CARGO_CRATE_NAME`, `CARGO_BIN_*`, `CARGO_CFG_*`,
+/// `CARGO_FEATURE_*`, `CARGO_PRIMARY_PACKAGE`, `CARGO_TARGET_TMPDIR`, `CARGO_RUSTC_CURRENT_DIR`,
+/// `CARGO_ENCODED_RUSTFLAGS`, `CARGO_SBOM_PATH`, `OUT_DIR`) and the documented ones that change
+/// what rustc or the linker produce (`SDKROOT`, `*_DEPLOYMENT_TARGET`, `RUSTC_BOOTSTRAP`,
+/// `RUSTUP_TOOLCHAIN`, `RUST_TARGET_PATH`, `LIBRARY_PATH`, `AIVS_RUSTC_WRAPPER`). Not cargo's own
+/// settings (`CARGO_TERM_*`, `CARGO_NET_*`, `CARGO_HTTP_*`, `CARGO_REGISTRY*`, `CARGO_HOME`,
+/// `CARGO_MAKEFLAGS`, …): they don't reach the compile, and some are secrets. Variables a crate
+/// reads with `env!`/`option_env!` (`cargo:rustc-env`, `[env]`) are compared separately (env-deps).
+fn key_env_var(k: &str) -> bool {
+    const PREFIXES: &[&str] = &["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_BIN_", "CARGO_CFG_", "CARGO_FEATURE_"];
+    const EXACT: &[&str] = &[
+        "CARGO",
+        "CARGO_CRATE_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_TARGET_TMPDIR",
+        "CARGO_RUSTC_CURRENT_DIR",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_SBOM_PATH",
+        "OUT_DIR",
+        "SDKROOT",
+        "RUSTC_BOOTSTRAP",
+        "RUSTUP_TOOLCHAIN",
+        "RUST_TARGET_PATH",
+        "LIBRARY_PATH",
+        "AIVS_RUSTC_WRAPPER",
+    ];
+    EXACT.contains(&k) || PREFIXES.iter().any(|p| k.starts_with(p)) || k.ends_with("_DEPLOYMENT_TARGET")
+}
+
+/// Environment variables that reach rustc and can change its output (`key_env_var`).
 fn key_env() -> BTreeMap<String, String> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| {
-            (k.starts_with("CARGO") && k != "CARGO_MAKEFLAGS")
-                || k.ends_with("_DEPLOYMENT_TARGET")
-                || matches!(k.as_str(), "OUT_DIR" | "SDKROOT" | "RUSTC_BOOTSTRAP" | "RUSTUP_TOOLCHAIN" | "AIVS_RUSTC_WRAPPER")
-        })
+        .filter(|(k, _)| key_env_var(k))
         .collect()
+}
+
+/// A value safe to write into a debug dump: secrets-looking variables are redacted.
+fn redact(k: &str, v: &str) -> String {
+    let u = k.to_ascii_uppercase();
+    if ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "_KEY"].iter().any(|w| u.contains(w)) {
+        "<redacted>".into()
+    } else {
+        v.to_string()
+    }
+}
+
+/// BLAKE3 over the files below `dir` (sorted relative names, kinds, symlink targets and contents,
+/// with every spelling of the workspace root replaced by a token, so a file that names its own
+/// workspace hashes the same in every workspace). None if something can't be read or the tree is
+/// bigger than 1 GiB (then it is not worth it, and the unit is not reused).
+fn hash_tree(dir: &Path, spellings: &[String]) -> Option<String> {
+    let finders: Vec<memchr::memmem::Finder> = spellings.iter().map(|s| memchr::memmem::Finder::new(s.as_bytes()).into_owned()).collect();
+    let mut files = vec![];
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in fs::read_dir(dir.join(&rel)).ok()? {
+            let e = e.ok()?;
+            let r = rel.join(e.file_name());
+            if e.file_type().ok()?.is_dir() {
+                stack.push(r.clone());
+            }
+            files.push(r);
+        }
+    }
+    files.sort();
+    let mut h = blake3::Hasher::new();
+    let mut total = 0u64;
+    for r in files {
+        let p = dir.join(&r);
+        let md = fs::symlink_metadata(&p).ok()?;
+        h.update(r.as_os_str().as_encoded_bytes());
+        h.update(&[0]);
+        if md.is_dir() {
+            h.update(b"d\0");
+        } else if md.file_type().is_symlink() {
+            h.update(b"l\0");
+            h.update(norm_all(&fs::read_link(&p).ok()?.to_string_lossy(), spellings, WS_TOKEN).as_bytes());
+            h.update(&[0]);
+        } else if md.is_file() {
+            total += md.len();
+            if total > 1 << 30 {
+                return None;
+            }
+            h.update(b"f\0");
+            let b = fs::read(&p).ok()?;
+            let mut rest: &[u8] = &b;
+            // Replace the first spelling found at each position (longest first), as `norm_all` does.
+            loop {
+                let hit = finders.iter().filter_map(|f| f.find(rest).map(|i| (i, f.needle().len()))).min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+                match hit {
+                    Some((i, n)) => {
+                        h.update(&rest[..i]);
+                        h.update(WS_TOKEN.as_bytes());
+                        rest = &rest[i + n..];
+                    }
+                    None => {
+                        h.update(rest);
+                        break;
+                    }
+                }
+            }
+            h.update(format!("\0{}\0", md.len()).as_bytes());
+        } else {
+            h.update(b"o\0");
+        }
+    }
+    Some(h.finalize().to_hex().to_string())
 }
 
 /// Crate files in a per-unit directory (`lib<name>-<hash>.{rlib,rmeta,dylib,so}`).
@@ -694,31 +833,46 @@ impl Unit {
         let mut h = blake3::Hasher::new();
         let dump = std::env::var_os("AIVS_RUSTC_DEBUG").is_some_and(|v| v == "key");
         let mut material = String::new();
-        let mut add = |s: &str| {
+        // `shown`: what a debug dump writes for `s` (secrets redacted).
+        let mut add_as = |s: &str, shown: &str| {
             h.update(s.as_bytes());
             h.update(&[0]);
             if dump {
-                material.push_str(s);
+                material.push_str(shown);
                 material.push('\n');
             }
         };
-        add(KEY_VERSION);
-        add(prog);
-        add(&norm_all(cwd, &spellings, WS_TOKEN));
+        add_as(KEY_VERSION, KEY_VERSION);
+        add_as(prog, prog);
+        let c = norm_all(cwd, &spellings, WS_TOKEN);
+        add_as(&c, &c);
         for a in args {
             // rendering width depends on the terminal, not the code
             if !a.starts_with("--diagnostic-width") {
-                add(&norm_all(a, &spellings, WS_TOKEN));
+                let a = norm_all(a, &spellings, WS_TOKEN);
+                add_as(&a, &a);
             }
         }
         for (k, v) in key_env() {
-            add(&k);
-            add(&norm_all(&v, &spellings, WS_TOKEN));
+            add_as(&k, &k);
+            let v = norm_all(&v, &spellings, WS_TOKEN);
+            add_as(&v, &redact(&k, &v));
         }
-        // A custom target's specification: its content, not only its name.
-        if let Some(t) = inv.target.as_deref().filter(|t| t.ends_with(".json")) {
-            add("target-spec");
-            add(&hash_file(&Path::new(cwd).join(t)).ok()?);
+        // A custom target's specification: its content, not only its name. rustc finds a target
+        // that isn't built in as `<name>.json` on RUST_TARGET_PATH; any such file goes into the key
+        // (if the name is built in, rustc uses its own, and the hash only costs reuse).
+        if let Some(t) = inv.target.as_deref() {
+            let spec = if t.ends_with(".json") {
+                Some(Path::new(cwd).join(t))
+            } else {
+                std::env::var_os("RUST_TARGET_PATH")
+                    .and_then(|tp| std::env::split_paths(&tp).map(|d| d.join(format!("{t}.json"))).find(|p| p.is_file()))
+            };
+            if let Some(spec) = spec {
+                add_as("target-spec", "target-spec");
+                let hs = hash_file(&spec).ok()?;
+                add_as(&hs, &hs);
+            }
         }
         if dump {
             let _ = fs::write(format!("{out}/.aivs-rustc-key.txt"), material.replace('\0', "<WS>"));
@@ -737,6 +891,7 @@ impl Unit {
             link_libs,
             root: inv.inputs[0].clone(),
             mnts: mnts.to_vec(),
+            env_out_dir: std::env::var_os("OUT_DIR").map(PathBuf::from).filter(|d| d.as_path() != Path::new(out)),
         })
     }
 
@@ -815,6 +970,7 @@ impl Unit {
         let mut hashes: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut hash = |p: PathBuf| -> Option<String> { hashes.entry(p.clone()).or_insert_with(|| hash_file(&p).ok()).clone() };
         let dep_info_name = format!("{}.d", self.stem);
+        let mut out_dir_hash: Option<Option<String>> = None;
         for (donor, trusted) in self.donors() {
             let dout = donor.join(&self.out_rel);
             let Ok(text) = fs::read_to_string(self.sidecar_in(&dout)) else { continue };
@@ -843,6 +999,15 @@ impl Unit {
             if let Some((p, _)) = sc.inputs.iter().find(|(p, h)| hash(mine(p)).as_deref() != Some(h.as_str())) {
                 debug(&format!("{}: input {p} differs from {}", self.stem, donor.display()));
                 continue;
+            }
+            if let Some(d) = &self.env_out_dir {
+                if out_dir_hash.is_none() {
+                    out_dir_hash = Some(hash_tree(d, &self.spellings));
+                }
+                if sc.out_dir_hash.is_none() || *out_dir_hash.as_ref().unwrap() != sc.out_dir_hash {
+                    debug(&format!("{}: OUT_DIR contents differ from {}", self.stem, donor.display()));
+                    continue;
+                }
             }
             if self.clone_outputs(&dout, &sc)? {
                 // This workspace can now serve the unit too.
@@ -1043,7 +1208,11 @@ impl Unit {
             outputs.push(Output { name, size: md.len(), mtime_ns: mtime_ns(&md) });
         }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
-        let sc = Sidecar { key: self.key.clone(), inputs, env_deps, outputs, stderr: self.n(&stderr), dep_info: self.n(&dep_info) };
+        let out_dir_hash = match &self.env_out_dir {
+            Some(d) => Some(hash_tree(d, &self.spellings).ok_or_else(|| bad(format!("OUT_DIR {} can't be hashed", d.display())))?),
+            None => None,
+        };
+        let sc = Sidecar { key: self.key.clone(), inputs, env_deps, outputs, stderr: self.n(&stderr), dep_info: self.n(&dep_info), out_dir_hash };
         write_sidecar(sidecar, &sc)
     }
 }
@@ -1056,6 +1225,59 @@ pub fn warm_dir(home: &Path, base: &str) -> PathBuf {
     home.join("bases").join(format!("{base}.warm"))
 }
 
+/// What a warm build of a base is made from, as stored in `<warm dir>/.aivs-warm.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct WarmState {
+    /// BLAKE3 over the base's identity (creation time, jj commit), its cargo inputs that decide
+    /// the dependency graph and toolchain (`Cargo.toml`, `Cargo.lock`, `rust-toolchain{,.toml}`,
+    /// `.cargo/config{,.toml}`), `rustc -vV` in the base and the wrapper's key version.
+    pub inputs: String,
+    /// The command it was warmed with (`--tests`, cargo arguments): warming again uses the same.
+    pub tests: bool,
+    pub cargo_args: Vec<String>,
+}
+
+/// The `inputs` fingerprint of base `base` (files at `tree`). `rustc_vv`: `rustc -vV` run in the
+/// base (it names the toolchain a rust-toolchain file selects); None runs it.
+pub fn warm_inputs(home: &Path, base: &str, tree: &Path, rustc_vv: Option<&str>) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(KEY_VERSION.as_bytes());
+    if let Ok(hd) = crate::base::read_header(home, base) {
+        h.update(format!("\0{}\0{}\0{}", hd.created, hd.jj_rev.unwrap_or_default(), hd.source_dir).as_bytes());
+    }
+    for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/config"] {
+        h.update(b"\0");
+        h.update(f.as_bytes());
+        match fs::read(tree.join(f)) {
+            Ok(b) => h.update(blake3::hash(&b).as_bytes()),
+            Err(_) => h.update(b"-"),
+        };
+    }
+    let vv = match rustc_vv {
+        Some(v) => v.to_string(),
+        None => rustc_version_in(tree),
+    };
+    h.update(b"\0rustc\0");
+    h.update(vv.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// `rustc -vV` in `dir` (`$RUSTC`, else rustc on PATH; rustup's proxy honours a rust-toolchain file
+/// there). Empty if it can't run.
+pub fn rustc_version_in(dir: &Path) -> String {
+    Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+
 pub struct Warm<'a> {
     pub home: &'a Path,
     pub base: &'a str,
@@ -1067,13 +1289,24 @@ pub struct Warm<'a> {
     pub tests: bool,
     /// Extra arguments for every cargo command (e.g. `--release`, `--all-features`).
     pub cargo_args: &'a [String],
+    /// Run cargo at background priority (the maintenance daemon).
+    pub background: bool,
+    /// Where cargo's output goes (default: inherited).
+    pub log: Option<&'a fs::File>,
+    /// Written to `<warm dir>/.aivs-warm.json` (what the warm build was made from).
+    pub state: Option<&'a str>,
 }
+
+/// In a warm directory: what it was built from (maint.rs reads it to decide whether to warm again).
+pub const WARM_STATE: &str = ".aivs-warm.json";
 
 /// Build base `w.base` through the wrapper in a temporary clone (`<home>/tmp/warm-<pid>/<base>`, a
 /// fresh `target/`) and keep its recorded dependency units as `warm_dir`, replacing the previous
-/// ones. Returns the number of units kept.
-pub fn warm(w: &Warm) -> io::Result<(usize, Duration)> {
+/// ones. Returns the number of units kept. The caller holds `warm_lock` (warms of one home are
+/// serialized); temporary trees of interrupted warms are removed first.
+pub fn warm_locked(w: &Warm) -> io::Result<(usize, Duration)> {
     let t = Instant::now();
+    sweep_stale_warm_tmp(w.home);
     let tmp = w.home.join("tmp").join(format!("warm-{}", std::process::id()));
     if tmp.exists() {
         crate::reflink::remove_tree(&tmp)?;
@@ -1083,6 +1316,45 @@ pub fn warm(w: &Warm) -> io::Result<(usize, Duration)> {
     let r = warm_in(w, &tmp);
     let _ = crate::reflink::remove_tree(&tmp);
     r.map(|n| (n, t.elapsed()))
+}
+
+/// Serializes warms (and the sweep of their temporary trees) on one home. `wait`: block, else
+/// None if another warm runs.
+pub fn warm_lock(home: &Path, wait: bool) -> io::Result<Option<fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    fs::create_dir_all(home)?;
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("warm.lock"))?;
+    let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    // SAFETY: flock on an fd we own.
+    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    Ok(Some(f))
+}
+
+/// Is process `pid` gone?
+fn pid_gone(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks for existence.
+    pid > 0 && unsafe { libc::kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Remove `<home>/tmp/warm-<pid>` trees whose warm process is gone (killed or interrupted while it
+/// built: they hold a whole `target/`, often gigabytes). Returns how many were removed.
+pub fn sweep_stale_warm_tmp(home: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(home.join("tmp")) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("warm-").and_then(|p| p.parse::<i32>().ok()) else { continue };
+        if pid as u32 != std::process::id() && pid_gone(pid) && crate::reflink::remove_tree(&e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
@@ -1103,16 +1375,32 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
         ),
         0o755,
     )?;
+    // Outputs must land in `<ws>/target`, whatever the user's cargo config says (`build.target-dir`,
+    // `build.build-dir` in `$CARGO_HOME/config.toml` or the repository): command-line `--config`
+    // wins over config files and the environment.
+    let target = toml_str(&ws.join("target").to_string_lossy());
     let cargo = |args: &[&str]| -> io::Result<()> {
-        let st = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(args)
+        let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        c.args(args)
+            .arg("--config")
+            .arg(format!("build.target-dir={target}"))
+            .arg("--config")
+            .arg(format!("build.build-dir={target}"))
             .args(w.cargo_args)
             .current_dir(&ws)
             .env("RUSTC_WRAPPER", &script)
             .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
-            .status()?;
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        if w.background {
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe { c.pre_exec(|| { crate::sys::background_self(); Ok(()) }) };
+        }
+        if let Some(log) = w.log {
+            c.stdout(log.try_clone()?).stderr(log.try_clone()?).stdin(Stdio::null());
+        }
+        let st = c.status()?;
         if !st.success() {
             return Err(io::Error::other(format!("cargo {} failed ({st})", args.join(" "))));
         }
@@ -1148,7 +1436,17 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             stack.extend(subdirs);
         }
     }
+    if n == 0 {
+        // Keep the previous warm build: an empty one would only make every workspace compile.
+        return Err(io::Error::other(
+            "cargo succeeded, but no dependency unit was recorded (no registry or git dependencies, or the \
+             outputs went elsewhere); the previous warm build, if any, is kept",
+        ));
+    }
     fs::create_dir_all(&new)?;
+    if let Some(state) = w.state {
+        fs::write(new.join(WARM_STATE), state)?;
+    }
     let dst = warm_dir(w.home, w.base);
     let old = tmp.join("old");
     if dst.exists() {
@@ -1391,5 +1689,90 @@ mod tests {
         let o = untrusted_stderr(s, Path::new("/w/o"), &outs);
         assert_eq!(o.lines().count(), 1);
         assert!(o.contains("/w/o/libx-1.rlib") && !o.contains('\x1b') && !o.contains("pwned"));
+    }
+
+    #[test]
+    fn key_env_allowlist() {
+        for k in ["CARGO", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "CARGO_MANIFEST_DIR", "CARGO_CRATE_NAME", "CARGO_CFG_UNIX",
+            "CARGO_FEATURE_STD", "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "RUSTC_BOOTSTRAP",
+            "RUSTUP_TOOLCHAIN", "RUST_TARGET_PATH", "CARGO_ENCODED_RUSTFLAGS"]
+        {
+            assert!(key_env_var(k), "{k}");
+        }
+        for k in ["CARGO_TERM_COLOR", "CARGO_TERM_PROGRESS_WHEN", "CARGO_NET_RETRY", "CARGO_NET_OFFLINE", "CARGO_HTTP_TIMEOUT",
+            "CARGO_REGISTRY_TOKEN", "CARGO_REGISTRIES_X_TOKEN", "CARGO_HOME", "CARGO_MAKEFLAGS", "CARGO_BUILD_JOBS", "HOME", "PATH"]
+        {
+            assert!(!key_env_var(k), "{k}");
+        }
+        assert_eq!(redact("MY_API_TOKEN", "s3cr3t"), "<redacted>");
+        assert_eq!(redact("CARGO_PKG_NAME", "x"), "x");
+    }
+
+    #[test]
+    fn codegen_long_form() {
+        for a in [&["--codegen", "linker=/x/cc"][..], &["--codegen=linker=/x/cc"][..], &["-Clinker=/x/cc"][..]] {
+            let mut v = s(&["--crate-name", "pm", "/reg/pm/src/lib.rs", "--crate-type", "proc-macro"]);
+            v.extend(s(a));
+            let inv = parse(&v);
+            assert!(inv.custom_linker && inv.native_search, "{a:?}");
+        }
+        assert_eq!(parse(&s(&["--codegen", "extra-filename=-9"])).extra_filename, "-9");
+    }
+
+    #[test]
+    fn repo_config_wrapper_disables_aivs() {
+        let d = std::env::temp_dir().join(format!("aivs-wrapconf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (src, tree, mnt) = (d.join("repo"), d.join("repo/.jj/aivs/bases/main.tree"), d.join("repo/.jj/aivs/workspaces"));
+        for p in [&src, &tree, &mnt] {
+            fs::create_dir_all(p.join(".cargo")).unwrap();
+        }
+        let cfg = "[build]\nrustc-wrapper = \"/opt/sccache\"\n";
+        fs::write(src.join(".cargo/config.toml"), cfg).unwrap();
+        fs::write(tree.join(".cargo/config.toml"), cfg).unwrap();
+        let v = wrapper_conflicts(&mnt, &[(tree.clone(), Some(fs::canonicalize(&src).unwrap()))]);
+        let v: Vec<&String> = v.iter().filter(|w| w.contains("/opt/sccache") && !w.starts_with("RUSTC_WRAPPER")).collect();
+        assert_eq!(v.len(), 1, "one warning for the repository's file: {v:?}");
+        assert!(v[0].contains("does NOT run") && v[0].contains(&src.join(".cargo/config.toml").display().to_string()), "{}", v[0]);
+        // Only above the workspaces (not in the base): aivs' config wins there.
+        fs::remove_file(tree.join(".cargo/config.toml")).unwrap();
+        let v = wrapper_conflicts(&mnt, &[(tree.clone(), Some(src.clone()))]);
+        assert!(v.iter().any(|w| w.contains("/opt/sccache") && w.contains("replaces it")), "{v:?}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn out_dir_tree_hash() {
+        let d = std::env::temp_dir().join(format!("aivs-hashtree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for w in ["a1", "a2"] {
+            fs::create_dir_all(d.join(w).join("o/sub")).unwrap();
+            fs::write(d.join(w).join("o/gen.rs"), format!("const P: &str = \"{}/x\";", d.join(w).display())).unwrap();
+            fs::write(d.join(w).join("o/sub/data"), "same").unwrap();
+        }
+        let sp = |w: &str| spellings(&d.join(w).to_string_lossy(), &[d.to_string_lossy().into_owned()]);
+        let (h1, h2) = (hash_tree(&d.join("a1/o"), &sp("a1")), hash_tree(&d.join("a2/o"), &sp("a2")));
+        assert!(h1.is_some());
+        assert_eq!(h1, h2, "a file naming its own workspace hashes the same");
+        fs::write(d.join("a2/o/sub/extra"), "untracked").unwrap();
+        assert_ne!(h1, hash_tree(&d.join("a2/o"), &sp("a2")), "an extra file changes it");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn stale_warm_trees_are_swept() {
+        let h = std::env::temp_dir().join(format!("aivs-warmsweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&h);
+        // A pid that is surely gone: a child that has exited and been reaped.
+        let dead = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = dead.id();
+        let mut dead = dead;
+        dead.wait().unwrap();
+        for p in [format!("warm-{pid}"), format!("warm-{}", std::process::id()), "warm-x".into()] {
+            fs::create_dir_all(h.join("tmp").join(p).join("main/target")).unwrap();
+        }
+        assert_eq!(sweep_stale_warm_tmp(&h), 1);
+        assert!(!h.join(format!("tmp/warm-{pid}")).exists() && h.join(format!("tmp/warm-{}", std::process::id())).exists());
+        fs::remove_dir_all(&h).unwrap();
     }
 }

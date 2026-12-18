@@ -283,3 +283,26 @@ pub fn proc_files() -> ProcFiles {
     }
     out
 }
+
+/// Put the calling process (and the children it starts afterwards) at background priority, so
+/// that it never slows down interactive work or builds noticeably. macOS: the Darwin background
+/// band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, as `taskpolicy -b`: low CPU
+/// priority, efficiency cores, throttled disk I/O) plus `nice 19` and throttled I/O
+/// (`setiopolicy_np`). Linux: `nice 19`. Async-signal-safe (usable between fork and exec).
+pub fn background_self() {
+    // SAFETY: plain syscalls on the calling process.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        #[cfg(target_os = "macos")]
+        {
+            const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+            const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+            libc::setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+            // <sys/resource.h>: IOPOL_TYPE_DISK 0, IOPOL_SCOPE_PROCESS 0, IOPOL_THROTTLE 3.
+            unsafe extern "C" {
+                fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+            }
+            setiopolicy_np(0, 0, 3);
+        }
+    }
+}
