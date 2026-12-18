@@ -563,6 +563,19 @@ pub(crate) fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
     helper.workspace_loader().ok().map(|l| l.repo_path().to_path_buf())
 }
 
+/// The user's own checkout: the jj workspace that holds the repository (`<checkout>/.jj/repo`),
+/// unless it is an aivs workspace. Every aivs workspace's `.jj/repo` points there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub(crate) fn checkout_of(helper: &CommandHelper) -> Option<PathBuf> {
+    let repo = repo_path(helper)?;
+    let c = repo.parent()?.parent()?.to_path_buf();
+    let wc = c.join(".jj/working_copy");
+    if !wc.is_dir() || std::fs::read_to_string(wc.join("type")).is_ok_and(|t| t.trim() == wc::NAME) {
+        return None;
+    }
+    Some(c)
+}
+
 pub(crate) fn enabled(helper: &CommandHelper) -> bool {
     helper.settings().get_bool("aivs.enabled").unwrap_or(false)
 }
@@ -2054,9 +2067,9 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
                 return Err(user_error("--watch and --dry-run don't go together"));
             }
             ui.finalize_pager();
-            return crate::dedupwatch::watch(&loc.home, &loc.mnt, &opts).map_err(ae);
+            return crate::dedupwatch::watch(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae);
         }
-        let r = crate::dedup::run(&loc.home, &loc.mnt, &opts).map_err(ae)?;
+        let r = crate::dedup::run(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae)?;
         if agent::json() && !from_gc {
             let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
             v["min_size"] = opts.min_size.into();

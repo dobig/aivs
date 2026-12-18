@@ -52,7 +52,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Temporary clones are named `<TMP_PREFIX><pid>.<n>` next to the file they replace.
 pub const TMP_PREFIX: &str = ".aivs-dedup.";
-pub const DEFAULT_MIN_SIZE: u64 = 16 << 10;
+/// APFS allocates 4 KiB blocks: a smaller file can't share less than one block anyway.
+pub const DEFAULT_MIN_SIZE: u64 = 4 << 10;
 pub const DEFAULT_QUIET: Duration = Duration::from_secs(30);
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// Set by a signal handler: finish the current replacement and stop.
@@ -79,8 +80,11 @@ impl Default for Opts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// `<home>/bases/<name>.tree` and the warm builds `<home>/bases/<name>.warm`.
     Base,
     Workspace,
+    /// The user's own checkout (the main jj workspace), outside `.jj` and `.git`.
+    Checkout,
 }
 
 #[derive(Clone, Debug)]
@@ -90,10 +94,12 @@ pub struct Root {
     pub path: PathBuf,
 }
 
-/// Bases (`<home>/bases/<name>.tree`) and workspaces (directories in `mnt`), canonical paths.
-pub fn roots(home: &Path, mnt: &Path) -> Vec<Root> {
+/// Bases (`<home>/bases/<name>.tree`), warm builds (`<home>/bases/<name>.warm`), workspaces
+/// (directories in `mnt`) and, if given, the user's checkout (last: the others may be inside it,
+/// in `.jj`, and `classify` takes the first root that contains a path). Canonical paths.
+pub fn roots(home: &Path, mnt: &Path, checkout: Option<&Path>) -> Vec<Root> {
     let mut v = vec![];
-    let mut add = |dir: PathBuf, kind: Kind, suffix: &str| {
+    let mut add = |dir: PathBuf, kind: Kind, suffix: &str, keep_suffix: bool| {
         let Ok(rd) = fs::read_dir(&dir) else { return };
         let mut es: Vec<_> = rd.flatten().collect();
         es.sort_by_key(|e| e.file_name());
@@ -104,18 +110,30 @@ pub fn roots(home: &Path, mnt: &Path) -> Vec<Root> {
             }
             let Some(name) = n.strip_suffix(suffix) else { continue };
             let p = e.path();
-            v.push(Root { kind, name: name.to_string(), path: fs::canonicalize(&p).unwrap_or(p) });
+            let name = if keep_suffix { n.clone() } else { name.to_string() };
+            v.push(Root { kind, name, path: fs::canonicalize(&p).unwrap_or(p) });
         }
     };
-    add(home.join("bases"), Kind::Base, ".tree");
-    add(mnt.to_path_buf(), Kind::Workspace, "");
+    add(home.join("bases"), Kind::Base, ".tree", false);
+    add(home.join("bases"), Kind::Base, ".warm", true);
+    add(mnt.to_path_buf(), Kind::Workspace, "", false);
+    if let Some(c) = checkout.and_then(|c| fs::canonicalize(c).ok()) {
+        if c.is_dir() && !v.iter().any(|r| r.path == c) {
+            v.push(Root { kind: Kind::Checkout, name: "(checkout)".into(), path: c });
+        }
+    }
     v
+}
+
+/// The root containing `p` (the first in `roots` order, see `roots`), also inside `.jj`/`.git`.
+pub fn classify_any<'a>(roots: &[Root], p: &'a Path) -> Option<(usize, &'a Path)> {
+    roots.iter().enumerate().find_map(|(i, r)| p.strip_prefix(&r.path).ok().map(|rel| (i, rel)))
 }
 
 /// The root containing `p` and `p` relative to it; None outside every root, inside `.jj`/`.git`
 /// or for our temporary files.
 pub fn classify<'a>(roots: &[Root], p: &'a Path) -> Option<(usize, &'a Path)> {
-    let (i, rel) = roots.iter().enumerate().find_map(|(i, r)| p.strip_prefix(&r.path).ok().map(|rel| (i, rel)))?;
+    let (i, rel) = classify_any(roots, p)?;
     for c in rel.components() {
         let c = c.as_os_str().as_bytes();
         if c == b".jj" || c == b".git" || c.starts_with(TMP_PREFIX.as_bytes()) {
@@ -316,6 +334,8 @@ pub struct Report {
     pub dry_run: bool,
     pub bases: usize,
     pub workspaces: usize,
+    /// The user's checkout was scanned too.
+    pub checkout: bool,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     /// Regular files of at least min_size.
@@ -415,6 +435,11 @@ impl Index {
     /// Walk `dir` (a root or a directory inside one) and add its candidates. Stays on the
     /// device of `dir`, never enters `.jj`/`.git`, ignores symlinks and special files.
     pub fn scan(&mut self, dir: &Path, min_size: u64) {
+        self.scan_skip(dir, min_size, &[]);
+    }
+
+    /// `scan`, not entering the directories `skip` (other roots inside this one).
+    pub fn scan_skip(&mut self, dir: &Path, min_size: u64, skip: &[PathBuf]) {
         let Ok(md) = fs::symlink_metadata(dir) else { return };
         if !md.is_dir() {
             return;
@@ -436,7 +461,7 @@ impl Index {
                 let Ok(ft) = e.file_type() else { continue };
                 let p = e.path();
                 if ft.is_dir() {
-                    if fs::symlink_metadata(&p).map(|m| m.dev() == dev).unwrap_or(false) {
+                    if !skip.contains(&p) && fs::symlink_metadata(&p).map(|m| m.dev() == dev).unwrap_or(false) {
                         stack.push(p);
                     }
                 } else if ft.is_file() {
@@ -454,9 +479,15 @@ impl Index {
     pub fn scan_roots(roots: &[Root], min_size: u64) -> Index {
         let mut ix = Index::default();
         for r in roots {
-            ix.scan(&r.path, min_size);
+            ix.scan_root(roots, r, min_size);
         }
         ix
+    }
+
+    /// Scan root `r` of `roots` (skipping the other roots inside it).
+    pub fn scan_root(&mut self, roots: &[Root], r: &Root, min_size: u64) {
+        let skip: Vec<PathBuf> = roots.iter().filter(|o| o.path != r.path && o.path.starts_with(&r.path)).map(|o| o.path.clone()).collect();
+        self.scan_skip(&r.path, min_size, &skip);
     }
 }
 
@@ -489,13 +520,14 @@ impl<'a> Pass<'a> {
         let procs = sys::proc_files();
         let mut busy = HashSet::new();
         for (_, cwd) in &procs.cwds {
-            if let Some(i) = roots.iter().position(|r| cwd.starts_with(&r.path)) {
+            if let Some((i, _)) = classify_any(roots, cwd) {
                 busy.insert(i);
             }
         }
         let mut report = Report { dry_run: opts.dry_run, ..Default::default() };
         report.bases = roots.iter().filter(|r| r.kind == Kind::Base).count();
-        report.workspaces = roots.len() - report.bases;
+        report.workspaces = roots.iter().filter(|r| r.kind == Kind::Workspace).count();
+        report.checkout = roots.iter().any(|r| r.kind == Kind::Checkout);
         let mut b: Vec<usize> = busy.iter().copied().collect();
         b.sort();
         report.busy_workspaces = b.iter().map(|&i| roots[i].name.clone()).collect();
@@ -503,6 +535,14 @@ impl<'a> Pass<'a> {
             busy.clear();
         }
         Pass { opts, roots, cache, report, busy, open: procs.open, now: SystemTime::now(), t0: Instant::now() }
+    }
+
+    /// Roots where a process has its working directory, but that had no file changes for the quiet
+    /// period (the maintenance daemon knows from FSEvents): their files may be replaced (an agent
+    /// idling in its shell, the user's terminal in the checkout). The open-file check still applies.
+    pub fn allow_idle(&mut self, idle: &HashSet<PathBuf>) {
+        let roots = self.roots;
+        self.busy.retain(|&i| !idle.contains(&roots[i].path));
     }
 
     /// Dedup every size group of `ix` (all of them, or only `sizes`).
@@ -872,19 +912,23 @@ pub fn install_signal_handlers() {
 /// Serializes dedup passes (gc, a manual run and a watcher) on one home.
 pub struct Lock(#[allow(dead_code)] File);
 
+/// The home must exist (it is never created here: the daemon must not recreate a home that was
+/// removed or moved away).
 pub fn lock(home: &Path) -> Result<Lock> {
-    fs::create_dir_all(home)?;
     let p = home.join("dedup.lock");
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("open {}", p.display()))?;
     // SAFETY: valid fd.
-    ok(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }).with_context(|| format!("lock {}", p.display()))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("Waiting for {} (a pass of the aivs maintenance daemon or of another dedup)...", p.display());
+        ok(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }).with_context(|| format!("lock {}", p.display()))?;
+    }
     Ok(Lock(f))
 }
 
 /// One full pass over all bases and workspaces.
-pub fn run(home: &Path, mnt: &Path, opts: &Opts) -> Result<Report> {
+pub fn run(home: &Path, mnt: &Path, checkout: Option<&Path>, opts: &Opts) -> Result<Report> {
     let _l = lock(home)?;
-    let roots = roots(home, mnt);
+    let roots = roots(home, mnt, checkout);
     let ix = Index::scan_roots(&roots, opts.min_size);
     if !opts.dry_run {
         remove_stale_tmp(&ix.stale_tmp);
@@ -958,13 +1002,13 @@ mod tests {
         assert_ne!(fa(), fb());
 
         // dry run: nothing changes
-        let r = run(&home, &mnt, &Opts { dry_run: true, ..opts() }).unwrap();
+        let r = run(&home, &mnt, None, &Opts { dry_run: true, ..opts() }).unwrap();
         assert_eq!((r.duplicates, r.replaced, r.groups.len()), (1, 0, 1));
         assert_eq!(lstat(&b).unwrap().ino, before.ino);
         // Hashing read the file (atime may move); the real run must keep what it found.
         let before = lstat(&b).unwrap();
 
-        let r = run(&home, &mnt, &opts()).unwrap();
+        let r = run(&home, &mnt, None, &opts()).unwrap();
         assert_eq!((r.duplicates, r.replaced, r.bytes_reclaimed), (1, 1, big.len() as u64), "{r:?}");
         assert_eq!(fa(), fb());
         assert_eq!(fs::read(&b).unwrap(), big);
@@ -976,7 +1020,7 @@ mod tests {
         assert!(fs::read_dir(mnt.join("b/t")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(TMP_PREFIX)));
 
         // re-run: no-op, nothing hashed
-        let r = run(&home, &mnt, &opts()).unwrap();
+        let r = run(&home, &mnt, None, &opts()).unwrap();
         assert_eq!((r.duplicates, r.replaced, r.hashed_files), (0, 0, 0), "{r:?}");
         assert_eq!(r.already_shared, 1);
 
@@ -995,7 +1039,7 @@ mod tests {
         let (a, b) = (mnt.join("a/t/f"), mnt.join("b/t/f"));
         fs::write(&a, &big).unwrap();
         fs::write(&b, &big).unwrap();
-        let r = run(&home, &mnt, &Opts { quiet: Duration::from_secs(30), ..opts() }).unwrap();
+        let r = run(&home, &mnt, None, &Opts { quiet: Duration::from_secs(30), ..opts() }).unwrap();
         assert_eq!(r.replaced, 0);
         assert_eq!(r.skipped.get("quiet_period"), Some(&2));
 
@@ -1009,7 +1053,7 @@ mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let r = run(&home, &mnt, &opts()).unwrap();
+        let r = run(&home, &mnt, None, &opts()).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(r.replaced, 0, "{r:?}");

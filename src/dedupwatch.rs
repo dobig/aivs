@@ -1,12 +1,18 @@
-//! `jj aivs dedup --watch`: near-real-time dedup for the reflink backend (macOS).
+//! Continuous dedup for the reflink backend (macOS): `jj aivs dedup --watch` and the maintenance
+//! daemon (maint.rs).
 //!
-//! An FSEvents stream (CoreServices, file-level events) on the aivs home and the workspace
-//! directory feeds a per-path debounce: a path is processed once no event touched it for the
-//! quiet period. Processing updates an in-memory index of candidate files by size and runs the
-//! normal dedup pass (`dedup::Pass`) on the size groups of the changed files only, so an idle
+//! An FSEvents stream (CoreServices, file-level events) on the aivs home, the workspace directory
+//! and the user's checkout feeds a per-path debounce: a path is processed once no event touched it
+//! for the quiet period. Processing updates an in-memory index of candidate files by size and runs
+//! the normal dedup pass (`dedup::Pass`) on the size groups of the changed files only, so an idle
 //! watcher costs nothing and a change costs about one size group. Files skipped because they were
 //! open, in a busy workspace or not yet quiet are retried after another quiet period. When
-//! FSEvents reports dropped events (or must-scan-subdirs), the index is rebuilt with a full scan.
+//! FSEvents reports dropped events (or must-scan-subdirs), and every `rescan_every`, the index is
+//! rebuilt with a full scan and pass.
+//!
+//! In the daemon, a root (workspace, checkout) where a process has its working directory is not
+//! "busy" once no file in it changed for the quiet period (`idle_busy_ok`): an agent idling in its
+//! shell doesn't keep its workspace from being deduplicated; a running build does.
 
 use crate::dedup::{self, HashCache, Index, Opts, Pass, Root};
 use anyhow::{bail, Result};
@@ -137,12 +143,12 @@ impl Drop for Stream {
     }
 }
 
-fn log(msg: &str) {
+pub fn log(msg: &str) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     println!("[{t}] {msg}");
 }
 
-fn summary(r: &dedup::Report) -> String {
+pub fn summary(r: &dedup::Report) -> String {
     let mut s = format!(
         "{} duplicates, replaced {}, reclaimed ~{}, hashed {} ({}), {} ms",
         r.duplicates,
@@ -159,48 +165,172 @@ fn summary(r: &dedup::Report) -> String {
     s
 }
 
-/// Run until SIGINT/SIGTERM. Prints one line per pass that found something.
-pub fn watch(home: &Path, mnt: &Path, opts: &Opts) -> Result<()> {
-    dedup::install_signal_handlers();
-    let home = std::fs::canonicalize(home)?;
-    let mnt = std::fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf());
-    let bases_dir = home.join("bases");
-    let (tx, rx) = crossbeam_channel::unbounded::<Batch>();
-    let mut watched: Vec<&Path> = vec![&home];
-    if !mnt.starts_with(&home) {
-        watched.push(&mnt);
+/// Totals since the watcher started.
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Totals {
+    pub passes: u64,
+    pub full_passes: u64,
+    pub replaced: u64,
+    pub bytes_reclaimed: u64,
+    pub hashed_bytes: u64,
+    pub events: u64,
+}
+
+pub struct Watcher {
+    home: PathBuf,
+    mnt: PathBuf,
+    checkout: Option<PathBuf>,
+    bases_dir: PathBuf,
+    opts: Opts,
+    rx: crossbeam_channel::Receiver<Batch>,
+    _stream: Stream,
+    cache: HashCache,
+    roots: Vec<Root>,
+    ix: Index,
+    pending: HashMap<PathBuf, Instant>,
+    /// Skipped files to retry, with the reason.
+    retry: HashMap<PathBuf, String>,
+    retry_at: Instant,
+    rescan_at: Option<Instant>,
+    last_full: Instant,
+    last_save: Instant,
+    /// Last FSEvent per root (for `idle_busy_ok`).
+    root_events: HashMap<PathBuf, Instant>,
+    /// Files this watcher replaced (their events are ours, not activity).
+    ours: HashMap<PathBuf, Instant>,
+    /// Full rescan and pass this often (None: only when FSEvents drops events).
+    pub rescan_every: Option<Duration>,
+    /// Busy roots without file changes for the quiet period may be deduplicated.
+    pub idle_busy_ok: bool,
+    pub totals: Totals,
+    pub initial_done: bool,
+    pub last_event: Option<Instant>,
+}
+
+impl Watcher {
+    /// Start the FSEvents stream (before any scan, so nothing written during the scan is missed).
+    /// Call `full_pass` next.
+    pub fn new(home: &Path, mnt: &Path, checkout: Option<&Path>, opts: &Opts) -> Result<Watcher> {
+        let home = std::fs::canonicalize(home)?;
+        let mnt = std::fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf());
+        let checkout = checkout.and_then(|c| std::fs::canonicalize(c).ok());
+        let (tx, rx) = crossbeam_channel::unbounded::<Batch>();
+        let mut watched: Vec<&Path> = vec![];
+        for p in [Some(&checkout).and_then(|c| c.as_deref()), Some(home.as_path()), Some(mnt.as_path())].into_iter().flatten() {
+            if !watched.iter().any(|w| p.starts_with(w)) {
+                watched.push(p);
+            }
+        }
+        let stream = Stream::start(&watched, 0.5, tx)?;
+        let roots = dedup::roots(&home, &mnt, checkout.as_deref());
+        Ok(Watcher {
+            bases_dir: home.join("bases"),
+            cache: HashCache::load(&home),
+            home,
+            mnt,
+            checkout,
+            opts: opts.clone(),
+            rx,
+            _stream: stream,
+            roots,
+            ix: Index::default(),
+            pending: HashMap::new(),
+            retry: HashMap::new(),
+            retry_at: Instant::now(),
+            rescan_at: None,
+            last_full: Instant::now(),
+            last_save: Instant::now(),
+            root_events: HashMap::new(),
+            ours: HashMap::new(),
+            rescan_every: None,
+            idle_busy_ok: false,
+            totals: Totals::default(),
+            initial_done: false,
+            last_event: None,
+        })
     }
-    // Start the stream before the first scan, so nothing written during the scan is missed.
-    let _stream = Stream::start(&watched, 0.5, tx)?;
-    let mut cache = HashCache::load(&home);
-    let mut roots: Vec<Root> = dedup::roots(&home, &mnt);
-    let mut ix = Index::scan_roots(&roots, opts.min_size);
-    let full = |ix: &Index, roots: &[Root], cache: &mut HashCache| -> Result<dedup::Report> {
-        let _l = dedup::lock(&home)?;
-        dedup::remove_stale_tmp(&ix.stale_tmp);
-        let mut p = Pass::new(opts, roots, cache);
-        p.run(ix, None);
-        Ok(std::mem::take(&mut p.report))
-    };
-    let r = full(&ix, &roots, &mut cache)?;
-    cache.save(true)?;
-    log(&format!(
-        "watching {} bases and {} workspaces ({} files, quiet period {:.0?}, min size {}); initial pass: {}",
-        r.bases,
-        r.workspaces,
-        ix.files_scanned,
-        opts.quiet,
-        crate::ops::human(opts.min_size),
-        summary(&r)
-    ));
-    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut retry: HashSet<PathBuf> = r.skipped_files.iter().filter(|s| retryable(&s.reason)).map(|s| s.path.clone()).collect();
-    let mut retry_at = Instant::now() + opts.quiet;
-    let mut rescan_at: Option<Instant> = None;
-    let mut roots_changed = false;
-    let mut last_save = Instant::now();
-    while !dedup::STOP.load(Ordering::Relaxed) {
-        let first = rx.recv_timeout(Duration::from_millis(500));
+
+    pub fn roots(&self) -> &[Root] {
+        &self.roots
+    }
+
+    /// Roots that are idle: no FSEvent (other than our own replacements) for the quiet period.
+    fn idle_roots(&self) -> HashSet<PathBuf> {
+        if !self.idle_busy_ok {
+            return HashSet::new();
+        }
+        let now = Instant::now();
+        self.roots
+            .iter()
+            .filter(|r| self.root_events.get(&r.path).is_none_or(|t| now.duration_since(*t) >= self.opts.quiet))
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    fn pass(&mut self, sizes: Option<&HashSet<u64>>) -> Result<dedup::Report> {
+        let _l = dedup::lock(&self.home)?;
+        if sizes.is_none() {
+            dedup::remove_stale_tmp(&self.ix.stale_tmp);
+            self.ix.stale_tmp.clear();
+        }
+        let idle = self.idle_roots();
+        let mut p = Pass::new(&self.opts, &self.roots, &mut self.cache);
+        p.allow_idle(&idle);
+        p.run(&self.ix, sizes);
+        let r = std::mem::take(&mut p.report);
+        let now = Instant::now();
+        for g in &r.groups {
+            for f in &g.replace {
+                self.ours.insert(f.clone(), now);
+            }
+        }
+        self.totals.passes += 1;
+        self.totals.replaced += r.replaced;
+        self.totals.bytes_reclaimed += r.bytes_reclaimed;
+        self.totals.hashed_bytes += r.hashed_bytes;
+        for s in r.skipped_files.iter().filter(|s| retryable(&s.reason)) {
+            self.retry.insert(s.path.clone(), s.reason.clone());
+        }
+        Ok(r)
+    }
+
+    /// Scan every root and dedup everything (the start, dropped events, `rescan_every`).
+    pub fn full_pass(&mut self) -> Result<dedup::Report> {
+        self.roots = dedup::roots(&self.home, &self.mnt, self.checkout.as_deref());
+        self.ix = Index::scan_roots(&self.roots, self.opts.min_size);
+        self.pending.clear();
+        self.retry.clear();
+        self.rescan_at = None;
+        let r = self.pass(None)?;
+        self.cache.save(true)?;
+        self.last_save = Instant::now();
+        self.last_full = Instant::now();
+        self.retry_at = Instant::now() + self.opts.quiet;
+        self.totals.full_passes += 1;
+        self.initial_done = true;
+        Ok(r)
+    }
+
+    pub fn files_indexed(&self) -> (u64, usize) {
+        (self.ix.files_scanned, self.ix.files.len())
+    }
+
+    /// Nothing known left to do: no change waiting for its quiet period, no rescan due, and every
+    /// skipped file is blocked by something outside (open in a process, a busy workspace).
+    pub fn caught_up(&self) -> bool {
+        self.initial_done && self.pending.is_empty() && self.rescan_at.is_none() && self.retry.values().all(|r| !matches!(r.as_str(), "quiet_period" | "changed"))
+    }
+
+    /// (changes waiting, files to retry, of which blocked by an open file or busy workspace)
+    pub fn backlog(&self) -> (usize, usize, usize) {
+        let blocked = self.retry.values().filter(|r| matches!(r.as_str(), "open" | "busy_workspace")).count();
+        (self.pending.len(), self.retry.len(), blocked)
+    }
+
+    /// Wait up to `wait` for events and process what is due. Returns the report of a pass that
+    /// ran (None if none did) and whether it was a full one.
+    pub fn step(&mut self, wait: Duration) -> Result<Option<(dedup::Report, bool)>> {
+        let first = self.rx.recv_timeout(wait);
         let now = Instant::now();
         let mut batches = vec![];
         match first {
@@ -208,102 +338,142 @@ pub fn watch(home: &Path, mnt: &Path, opts: &Opts) -> Result<()> {
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => bail!("FSEvents stream ended"),
         }
-        batches.extend(rx.try_iter());
+        batches.extend(self.rx.try_iter());
+        self.ours.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        let mut roots_changed = false;
         for (p, fl) in batches.into_iter().flatten() {
             if fl & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED) != 0 {
-                rescan_at = Some(now + opts.quiet);
+                self.rescan_at = Some(now + self.opts.quiet);
             }
             let parent = p.parent();
-            if parent == Some(mnt.as_path()) || parent == Some(bases_dir.as_path()) || p == mnt || p == bases_dir {
+            if parent == Some(self.mnt.as_path()) || parent == Some(self.bases_dir.as_path()) || p == self.mnt || p == self.bases_dir {
                 roots_changed = true;
             }
-            pending.insert(p, now);
+            let ours = self.ours.contains_key(&p) || p.file_name().is_some_and(|n| n.as_bytes().starts_with(dedup::TMP_PREFIX.as_bytes()));
+            if !ours {
+                // Activity in the most specific root; the home (inside the checkout's .jj) is not the checkout's.
+                if let Some((i, _)) = dedup::classify_any(&self.roots, &p) {
+                    let r = &self.roots[i];
+                    if r.kind != dedup::Kind::Checkout || !p.starts_with(&self.home) {
+                        self.root_events.insert(r.path.clone(), now);
+                    }
+                }
+                self.last_event = Some(now);
+                self.totals.events += 1;
+            }
+            if dedup::classify(&self.roots, &p).is_some() {
+                self.pending.insert(p, now);
+            }
         }
         if roots_changed {
-            roots_changed = false;
-            let new = dedup::roots(&home, &mnt);
-            for r in &roots {
+            let new = dedup::roots(&self.home, &self.mnt, self.checkout.as_deref());
+            for r in &self.roots {
                 if !new.iter().any(|n| n.path == r.path) {
-                    ix.remove_under(&r.path);
+                    self.ix.remove_under(&r.path);
                 }
             }
             for n in &new {
-                if !roots.iter().any(|r| r.path == n.path) {
-                    ix.scan(&n.path, opts.min_size);
+                if !self.roots.iter().any(|r| r.path == n.path) {
+                    self.ix.scan_root(&new, n, self.opts.min_size);
                 }
             }
-            roots = new;
+            self.roots = new;
         }
-        if rescan_at.is_some_and(|t| now >= t) {
-            rescan_at = None;
-            roots = dedup::roots(&home, &mnt);
-            ix = Index::scan_roots(&roots, opts.min_size);
-            pending.clear();
-            let r = full(&ix, &roots, &mut cache)?;
-            log(&format!("full rescan (FSEvents dropped events): {}", summary(&r)));
-            retry = r.skipped_files.iter().filter(|s| retryable(&s.reason)).map(|s| s.path.clone()).collect();
-            continue;
+        if self.rescan_every.is_some_and(|e| self.last_full.elapsed() >= e) && self.rescan_at.is_none() {
+            self.rescan_at = Some(now);
         }
-        let mut due: Vec<PathBuf> = pending.iter().filter(|(_, t)| now.duration_since(**t) >= opts.quiet).map(|(p, _)| p.clone()).collect();
+        if self.rescan_at.is_some_and(|t| now >= t) {
+            let r = self.full_pass()?;
+            return Ok(Some((r, true)));
+        }
+        let quiet = self.opts.quiet;
+        let mut due: Vec<PathBuf> = self.pending.iter().filter(|(_, t)| now.duration_since(**t) >= quiet).map(|(p, _)| p.clone()).collect();
         for p in &due {
-            pending.remove(p);
+            self.pending.remove(p);
         }
-        if now >= retry_at {
-            due.extend(retry.drain());
-            retry_at = now + opts.quiet.max(Duration::from_secs(5));
+        if now >= self.retry_at && !self.retry.is_empty() {
+            due.extend(self.retry.drain().map(|(p, _)| p));
+            self.retry_at = now + quiet.max(Duration::from_secs(5));
         }
         if due.is_empty() {
-            if cache_dirty_save_due(&last_save) {
-                cache.save(false)?;
-                last_save = Instant::now();
+            if self.last_save.elapsed() >= Duration::from_secs(60) {
+                self.cache.save(false)?;
+                self.last_save = Instant::now();
             }
-            continue;
+            return Ok(None);
         }
         let mut sizes = HashSet::new();
         for p in due {
-            if dedup::classify(&roots, &p).is_none() {
+            if dedup::classify(&self.roots, &p).is_none() {
                 continue;
             }
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_file() => {
-                    if m.len() >= opts.min_size.max(1) {
-                        ix.insert(p, m.len());
+                    if m.len() >= self.opts.min_size.max(1) {
+                        self.ix.insert(p, m.len());
                         sizes.insert(m.len());
                     } else {
-                        ix.remove(&p);
+                        self.ix.remove(&p);
                     }
                 }
                 Ok(m) if m.is_dir() => {
                     // A directory appeared or was renamed in: (re)scan it.
-                    ix.scan(&p, opts.min_size);
-                    sizes.extend(ix.files.iter().filter(|(f, _)| f.starts_with(&p)).map(|(_, s)| *s));
+                    let skip: Vec<PathBuf> = self.roots.iter().filter(|r| r.path != p && r.path.starts_with(&p)).map(|r| r.path.clone()).collect();
+                    self.ix.scan_skip(&p, self.opts.min_size, &skip);
+                    sizes.extend(self.ix.files.iter().filter(|(f, _)| f.starts_with(&p)).map(|(_, s)| *s));
                 }
-                Ok(_) => ix.remove(&p),
-                Err(_) => ix.remove_under(&p),
+                Ok(_) => self.ix.remove(&p),
+                Err(_) => self.ix.remove_under(&p),
             }
         }
-        sizes.retain(|s| ix.by_size.get(s).is_some_and(|v| v.len() >= 2));
+        sizes.retain(|s| self.ix.by_size.get(s).is_some_and(|v| v.len() >= 2));
         if sizes.is_empty() {
-            continue;
+            return Ok(None);
         }
-        let r = {
-            let _l = dedup::lock(&home)?;
-            let mut pass = Pass::new(opts, &roots, &mut cache);
-            pass.run(&ix, Some(&sizes));
-            std::mem::take(&mut pass.report)
-        };
-        retry.extend(r.skipped_files.iter().filter(|s| retryable(&s.reason)).map(|s| s.path.clone()));
-        if r.duplicates > 0 || !r.skipped.is_empty() {
-            log(&summary(&r));
-        }
+        let r = self.pass(Some(&sizes))?;
+        Ok(Some((r, false)))
     }
-    cache.save(false)?;
-    log("stopped");
-    Ok(())
+
+    pub fn save(&mut self) -> Result<()> {
+        self.cache.save(false)
+    }
 }
 
-fn cache_dirty_save_due(last: &Instant) -> bool {
-    last.elapsed() >= Duration::from_secs(60)
+/// `jj aivs dedup --watch`: run until SIGINT/SIGTERM. Prints one line per pass that found
+/// something, `idle` when it has caught up, `stopped` at the end.
+pub fn watch(home: &Path, mnt: &Path, checkout: Option<&Path>, opts: &Opts) -> Result<()> {
+    dedup::install_signal_handlers();
+    let mut w = Watcher::new(home, mnt, checkout, opts)?;
+    let r = w.full_pass()?;
+    let (scanned, _) = w.files_indexed();
+    log(&format!(
+        "watching {} bases and {} workspaces{} ({} files, quiet period {:.0?}, min size {}); initial pass: {}",
+        r.bases,
+        r.workspaces,
+        if r.checkout { " and the checkout" } else { "" },
+        scanned,
+        opts.quiet,
+        crate::ops::human(opts.min_size),
+        summary(&r)
+    ));
+    let mut was_idle = false;
+    while !dedup::STOP.load(Ordering::Relaxed) {
+        if let Some((r, full)) = w.step(Duration::from_millis(500))? {
+            if full {
+                log(&format!("full rescan: {}", summary(&r)));
+            } else if r.duplicates > 0 || !r.skipped.is_empty() {
+                log(&summary(&r));
+            }
+        }
+        let idle = w.caught_up();
+        if idle && !was_idle {
+            log(&format!("idle (replaced {} files, reclaimed ~{} so far)", w.totals.replaced, crate::ops::human(w.totals.bytes_reclaimed)));
+        }
+        was_idle = idle;
+    }
+    w.save()?;
+    log("stopped");
+    Ok(())
 }
 
 fn retryable(reason: &str) -> bool {
