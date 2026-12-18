@@ -198,6 +198,9 @@ pub struct Watcher {
     root_events: HashMap<PathBuf, Instant>,
     /// Files this watcher replaced (their events are ours, not activity).
     ours: HashMap<PathBuf, Instant>,
+    /// Sizes of the files in roots that appeared (a new workspace, a warm build renamed into
+    /// place): their events name only the root, so they are deduplicated by size group.
+    new_sizes: HashSet<u64>,
     /// Full rescan and pass this often (None: only when FSEvents drops events).
     pub rescan_every: Option<Duration>,
     /// Busy roots without file changes for the quiet period may be deduplicated.
@@ -242,6 +245,7 @@ impl Watcher {
             last_save: Instant::now(),
             root_events: HashMap::new(),
             ours: HashMap::new(),
+            new_sizes: HashSet::new(),
             rescan_every: None,
             idle_busy_ok: false,
             totals: Totals::default(),
@@ -300,6 +304,7 @@ impl Watcher {
         self.ix = Index::scan_roots(&self.roots, self.opts.min_size);
         self.pending.clear();
         self.retry.clear();
+        self.new_sizes.clear();
         self.rescan_at = None;
         let r = self.pass(None)?;
         self.cache.save(true)?;
@@ -311,6 +316,20 @@ impl Watcher {
         Ok(r)
     }
 
+    /// Did a file in a workspace or the checkout change (not by us) within `d`?
+    pub fn active_within(&self, d: Duration) -> bool {
+        let now = Instant::now();
+        self.roots
+            .iter()
+            .filter(|r| r.kind != dedup::Kind::Base)
+            .any(|r| self.root_events.get(&r.path).is_some_and(|t| now.duration_since(*t) < d))
+    }
+
+    /// The workspace and checkout roots.
+    pub fn work_roots(&self) -> Vec<PathBuf> {
+        self.roots.iter().filter(|r| r.kind != dedup::Kind::Base).map(|r| r.path.clone()).collect()
+    }
+
     pub fn files_indexed(&self) -> (u64, usize) {
         (self.ix.files_scanned, self.ix.files.len())
     }
@@ -318,7 +337,7 @@ impl Watcher {
     /// Nothing known left to do: no change waiting for its quiet period, no rescan due, and every
     /// skipped file is blocked by something outside (open in a process, a busy workspace).
     pub fn caught_up(&self) -> bool {
-        self.initial_done && self.pending.is_empty() && self.rescan_at.is_none() && self.retry.values().all(|r| !matches!(r.as_str(), "quiet_period" | "changed"))
+        self.initial_done && self.pending.is_empty() && self.new_sizes.is_empty() && self.rescan_at.is_none() && self.retry.values().all(|r| !matches!(r.as_str(), "quiet_period" | "changed"))
     }
 
     /// (changes waiting, files to retry, of which blocked by an open file or busy workspace)
@@ -375,6 +394,8 @@ impl Watcher {
             for n in &new {
                 if !self.roots.iter().any(|r| r.path == n.path) {
                     self.ix.scan_root(&new, n, self.opts.min_size);
+                    let sizes: Vec<u64> = self.ix.files.iter().filter(|(f, _)| f.starts_with(&n.path)).map(|(_, s)| *s).collect();
+                    self.new_sizes.extend(sizes);
                 }
             }
             self.roots = new;
@@ -395,14 +416,14 @@ impl Watcher {
             due.extend(self.retry.drain().map(|(p, _)| p));
             self.retry_at = now + quiet.max(Duration::from_secs(5));
         }
-        if due.is_empty() {
+        if due.is_empty() && self.new_sizes.is_empty() {
             if self.last_save.elapsed() >= Duration::from_secs(60) {
                 self.cache.save(false)?;
                 self.last_save = Instant::now();
             }
             return Ok(None);
         }
-        let mut sizes = HashSet::new();
+        let mut sizes: HashSet<u64> = std::mem::take(&mut self.new_sizes);
         for p in due {
             if dedup::classify(&self.roots, &p).is_none() {
                 continue;

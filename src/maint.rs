@@ -47,6 +47,8 @@ pub const LOG: &str = "maint.log";
 const LOCK: &str = "maint.lock";
 const START_LOCK: &str = "maint-start.lock";
 const LOG_MAX: u64 = 8 << 20;
+/// The warm build resumes after this long without file activity in workspaces or the checkout.
+const WARM_RESUME: Duration = Duration::from_secs(5);
 
 /// What the daemon does (from the repository's settings).
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +142,9 @@ pub struct Status {
     pub warm_checked: bool,
     #[serde(default)]
     pub warming: Option<String>,
+    /// The warm build is paused (SIGSTOP) while workspaces or the checkout are being written to.
+    #[serde(default)]
+    pub warm_paused: bool,
     #[serde(default)]
     pub stop_reason: String,
 }
@@ -347,7 +352,7 @@ pub fn describe(home: &Path, c: &Config) -> String {
             w.push(format!("{} files to retry", s.retry - s.blocked));
         }
         if let Some(b) = &s.warming {
-            w.push(format!("warming base {b}"));
+            w.push(format!("warming base {b}{}", if s.warm_paused { " (paused while workspaces build)" } else { "" }));
         }
         parts.push(if w.is_empty() { "busy".into() } else { w.join(", ") });
     }
@@ -367,6 +372,25 @@ pub fn describe(home: &Path, c: &Config) -> String {
 }
 
 // ---------------------------------------------------------------- the daemon
+
+/// A daemon killed with SIGKILL while its warm build was paused leaves that build stopped: end it
+/// (continue it so it can see the SIGTERM). Only if the process group's leader is still cargo.
+fn continue_orphaned_warm(home: &Path) {
+    let p = home.join(cargowrap::WARM_PGID);
+    let Some(g) = fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|g| *g > 1) else { return };
+    let mut name = [0u8; 256];
+    // SAFETY: proc_name fills at most the buffer's size.
+    let n = unsafe { libc::proc_name(g, name.as_mut_ptr() as *mut _, name.len() as u32) };
+    if n > 0 && String::from_utf8_lossy(&name[..n as usize]).contains("cargo") {
+        dedupwatch::log(&format!("ending the warm build (process group {g}) of a daemon that was killed"));
+        // SAFETY: plain kills.
+        unsafe {
+            libc::kill(-g, libc::SIGTERM);
+            libc::kill(-g, libc::SIGCONT);
+        }
+    }
+    let _ = fs::remove_file(&p);
+}
 
 struct Shared {
     st: Mutex<Status>,
@@ -395,6 +419,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         return Ok(());
     }
     dedup::install_signal_handlers();
+    continue_orphaned_warm(&home);
     let shared = Arc::new(Shared {
         st: Mutex::new(Status {
             pid: std::process::id(),
@@ -474,6 +499,7 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
     let mut last_alive = Instant::now();
     let mut last_write = Instant::now() - Duration::from_secs(60);
     let mut last_written = String::new();
+    let mut last_build_check = Instant::now() - Duration::from_secs(60);
     loop {
         if dedup::STOP.load(Ordering::Relaxed) {
             return Ok("signal".into());
@@ -497,7 +523,31 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         } else {
             std::thread::sleep(Duration::from_millis(500));
         }
+        // Warm only while nobody builds: pause it while a build tool runs in a workspace or the
+        // checkout (checked every 2 s), or files there changed within WARM_RESUME.
+        let mut paused = sh.st.lock().unwrap().warm_paused;
+        if sh.st.lock().unwrap().warming.is_some() {
+            let files = w.as_ref().is_some_and(|wt| wt.active_within(WARM_RESUME));
+            if files {
+                paused = cargowrap::pause_warm_child(true);
+            } else if last_build_check.elapsed() >= Duration::from_secs(2) {
+                last_build_check = Instant::now();
+                let dirs = w.as_ref().map(|wt| wt.work_roots()).unwrap_or_else(|| {
+                    let mut v: Vec<PathBuf> = fs::read_dir(mnt).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+                    v.extend(checkout.map(Path::to_path_buf));
+                    v
+                });
+                let own = [fs::canonicalize(home.join("tmp")).unwrap_or_else(|_| home.join("tmp"))];
+                paused = cargowrap::pause_warm_child(crate::sys::build_running_in(&dirs, &own));
+            }
+        } else {
+            paused = cargowrap::pause_warm_child(false);
+        }
         let mut st = sh.st.lock().unwrap();
+        if paused != st.warm_paused {
+            dedupwatch::log(if paused { "warm build paused: a build runs in a workspace or the checkout" } else { "warm build resumed" });
+            st.warm_paused = paused;
+        }
         if let Some(wt) = w.as_ref() {
             let (pending, retry, blocked) = wt.backlog();
             st.pending = pending;
@@ -519,7 +569,7 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         }
         st.caught_up = caught_up;
         // Write on any change of what a reader waits for, and every 5 s.
-        let key = format!("{} {} {} {} {:?} {} {}", st.caught_up, st.pending, st.retry, st.state, st.warming, st.totals.replaced, st.warms.len());
+        let key = format!("{} {} {} {} {:?} {} {} {}", st.caught_up, st.pending, st.retry, st.state, st.warming, st.totals.replaced, st.warms.len(), st.warm_paused);
         if key != last_written || last_write.elapsed() >= Duration::from_secs(5) {
             st.updated_ms = now_ms();
             write_status(home, &st);

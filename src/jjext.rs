@@ -374,7 +374,7 @@ pub(crate) struct DedupArgs {
     /// Only report what would be replaced (groups, bytes reclaimable)
     #[arg(long)]
     dry_run: bool,
-    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 16K)
+    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 4K)
     #[arg(long, value_name = "SIZE")]
     min_size: Option<String>,
     /// Leave files whose data or metadata changed within this many seconds alone

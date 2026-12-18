@@ -131,6 +131,11 @@ check "watch started" "waitfor watching 120"
 cp "$W/edit" "$WS/a1/w.bin"; cp "$W/edit" "$WS/a2/w.bin"
 waitfor 'replaced [1-9]' 180
 check "watch idle afterwards" "waitfor 'idle (replaced [1-9]' 180"
+# A whole new root renamed into place (as a warm build or a new workspace appears): its events name
+# only the directory, yet its duplicates must be found too.
+mkdir -p "$W/newroot/sub"; cp "$W/edit" "$W/newroot/sub/n.bin"; mv "$W/newroot" "$WS/a9"
+shared() { python3 -I "$here/tests/shared_blocks.py" "$WS/a9" "$WS/a1" | tail -1 | grep -q 'not sharing: 0 '; }
+check "watch: a new root's duplicates are shared" "for i in \$(seq 300); do shared && exit 0; sleep 0.2; done; exit 1"
 kill -INT $watcher; wait $watcher
 cat "$W/watch.out"
 check "watch replaced the new duplicate" "grep -q 'replaced [1-9]' $W/watch.out"

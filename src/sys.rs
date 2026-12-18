@@ -284,6 +284,57 @@ pub fn proc_files() -> ProcFiles {
     out
 }
 
+/// Is a build tool (cargo, rustc, a linker or C compiler, a build script) running with its working
+/// directory in one of `dirs` (and not in `except`, e.g. the warm build's own directory)? Cheaper than
+/// `proc_files`: names first, then the cwd of the matches. The maintenance daemon pauses its warm
+/// build meanwhile.
+#[cfg(target_os = "macos")]
+pub fn build_running_in(dirs: &[std::path::PathBuf], except: &[std::path::PathBuf]) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let me = std::process::id() as i32;
+    // SAFETY: size query, then fill.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return false;
+    }
+    let mut pids = vec![0 as libc::pid_t; n as usize + 64];
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut _, (pids.len() * 4) as libc::c_int) };
+    pids.truncate(n.max(0) as usize);
+    for &pid in &pids {
+        if pid <= 0 || pid == me {
+            continue;
+        }
+        let mut name = [0u8; 64];
+        // SAFETY: fills at most the buffer.
+        let k = unsafe { libc::proc_name(pid, name.as_mut_ptr() as *mut _, name.len() as u32) };
+        if k <= 0 {
+            continue;
+        }
+        let name = &name[..k as usize];
+        let builder = matches!(name, b"cargo" | b"rustc" | b"rustdoc" | b"ld" | b"ld64" | b"clang" | b"cc" | b"c++" | b"clang++" | b"ar" | b"make")
+            || name.starts_with(b"build-script-")
+            || name.starts_with(b"build_script_");
+        if !builder {
+            continue;
+        }
+        // SAFETY: plain data, filled up to its size.
+        let mut vp: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut vp as *mut _ as *mut _, sz) } != sz {
+            continue;
+        }
+        let p = &vp.pvi_cdir.vip_path;
+        // SAFETY: a [[c_char; 32]; 32] is 1024 contiguous bytes.
+        let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 1024) };
+        let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+        let cwd = std::path::Path::new(std::ffi::OsStr::from_bytes(b));
+        if dirs.iter().any(|d| cwd.starts_with(d)) && !except.iter().any(|d| cwd.starts_with(d)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Put the calling process (and the children it starts afterwards) at background priority, so
 /// that it never slows down interactive work or builds noticeably. macOS: the Darwin background
 /// band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, as `taskpolicy -b`: low CPU

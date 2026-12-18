@@ -1288,14 +1288,38 @@ pub fn read_warm_state(home: &Path, base: &str) -> Option<WarmState> {
 /// when it stops.
 static WARM_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+static WARM_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Stop the cargo build of a background warm, if one runs (its whole process group).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
 pub fn kill_warm_child() {
     let g = WARM_CHILD.load(std::sync::atomic::Ordering::Relaxed);
     if g > 0 {
-        // SAFETY: plain kill of a process group we created.
-        unsafe { libc::kill(-g, libc::SIGTERM) };
+        // SAFETY: plain kills of a process group we created (continued, so it can exit).
+        unsafe {
+            libc::kill(-g, libc::SIGTERM);
+            libc::kill(-g, libc::SIGCONT);
+        }
     }
+}
+
+/// Pause (SIGSTOP) or resume (SIGCONT) the cargo build of a background warm, if one runs: the
+/// daemon pauses it while workspaces are being built, so it never competes with them. Returns
+/// whether a warm build is paused now.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn pause_warm_child(pause: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = WARM_CHILD.load(Relaxed);
+    if g <= 0 {
+        WARM_PAUSED.store(false, Relaxed);
+        return false;
+    }
+    if WARM_PAUSED.load(Relaxed) != pause {
+        // SAFETY: plain kill of a process group we created.
+        unsafe { libc::kill(-g, if pause { libc::SIGSTOP } else { libc::SIGCONT }) };
+        WARM_PAUSED.store(pause, Relaxed);
+    }
+    pause
 }
 
 pub struct Warm<'a> {
@@ -1316,6 +1340,9 @@ pub struct Warm<'a> {
     /// Written to `<warm dir>/.aivs-warm.json` (what the warm build was made from).
     pub state: Option<&'a str>,
 }
+
+/// `<home>/warm.pgid`: the process group of a background warm's cargo build while it runs.
+pub const WARM_PGID: &str = "warm.pgid";
 
 /// In a warm directory: what it was built from (maint.rs reads it to decide whether to warm again).
 pub const WARM_STATE: &str = ".aivs-warm.json";
@@ -1429,9 +1456,13 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
                 })
             };
             let mut child = c.spawn()?;
+            WARM_PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
             WARM_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+            // A daemon killed with SIGKILL can't continue a paused build: the next one ends it (maint.rs).
+            let _ = fs::write(w.home.join(WARM_PGID), child.id().to_string());
             let r = child.wait();
             WARM_CHILD.store(0, std::sync::atomic::Ordering::Relaxed);
+            let _ = fs::remove_file(w.home.join(WARM_PGID));
             r?
         } else {
             c.status()?
