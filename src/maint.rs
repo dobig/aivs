@@ -51,6 +51,9 @@ const START_LOCK: &str = "maint-start.lock";
 const LOG_MAX: u64 = 8 << 20;
 /// The warm build resumes after this long without file activity in workspaces or the checkout.
 const WARM_RESUME: Duration = Duration::from_secs(5);
+/// The longest the warm build stays paused at a time, and how long it then runs at least.
+const MAX_PAUSE: Duration = Duration::from_secs(10);
+const MIN_RUN: Duration = Duration::from_secs(3);
 
 /// What the daemon does (from the repository's settings).
 #[derive(Clone, Debug, PartialEq)]
@@ -519,6 +522,8 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
     let mut last_write = Instant::now() - Duration::from_secs(60);
     let mut last_written = String::new();
     let mut last_build_check = Instant::now() - Duration::from_secs(60);
+    let mut paused_since: Option<Instant> = None;
+    let mut run_until: Option<Instant> = None;
     loop {
         if dedup::STOP.load(Ordering::Relaxed) {
             return Ok("signal".into());
@@ -534,6 +539,10 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         }
         if let Some(wt) = w.as_mut() {
             if let Some((r, full)) = wt.step(Duration::from_millis(500))? {
+                if std::env::var_os("AIVS_DEDUP_VERBOSE").is_some() {
+                    let (p, rt, b) = wt.backlog();
+                    dedupwatch::log(&format!("pass: dup {} shared {} cand {} replaced {} skipped {:?} groups {:?}; backlog pending {p} retry {rt} blocked {b} caught_up {}", r.duplicates, r.already_shared, r.candidates, r.replaced, r.skipped_files.iter().map(|s| (s.path.file_name().map(|n| n.to_string_lossy().into_owned()), s.reason.clone())).collect::<Vec<_>>(), r.groups.iter().map(|g| (g.source.file_name().map(|n| n.to_string_lossy().into_owned()), g.replace.len())).collect::<Vec<_>>(), wt.caught_up()));
+                }
                 if full || r.replaced > 0 || r.duplicates > 0 {
                     dedupwatch::log(&format!("{}{}", if full { "full rescan: " } else { "" }, dedupwatch::summary(&r)));
                 }
@@ -543,12 +552,15 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
             std::thread::sleep(Duration::from_millis(500));
         }
         // Warm only while nobody builds: pause it while a build tool runs in a workspace or the
-        // checkout (checked every 2 s), or files there changed within WARM_RESUME.
+        // checkout (checked every 2 s), or files there changed within WARM_RESUME. A pause lasts at
+        // most MAX_PAUSE, then the warm build runs for at least MIN_RUN: a paused cargo may hold a
+        // lock (the package cache, a build directory) that the very builds it waits for need.
         let mut paused = sh.st.lock().unwrap().warm_paused;
         if sh.st.lock().unwrap().warming.is_some() {
             let files = w.as_ref().is_some_and(|wt| wt.active_within(WARM_RESUME));
+            let mut want = None;
             if files {
-                paused = cargowrap::pause_warm_child(true);
+                want = Some(true);
             } else if last_build_check.elapsed() >= Duration::from_secs(2) {
                 last_build_check = Instant::now();
                 let dirs = w.as_ref().map(|wt| wt.work_roots()).unwrap_or_else(|| {
@@ -557,10 +569,24 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
                     v
                 });
                 let own = [fs::canonicalize(home.join("tmp")).unwrap_or_else(|_| home.join("tmp"))];
-                paused = cargowrap::pause_warm_child(crate::sys::build_running_in(&dirs, &own));
+                want = Some(crate::sys::build_running_in(&dirs, &own));
+            }
+            if paused_since.is_some_and(|t| t.elapsed() >= MAX_PAUSE) {
+                run_until = Some(Instant::now() + MIN_RUN);
+            }
+            if run_until.is_some_and(|t| Instant::now() < t) {
+                want = Some(false);
+            }
+            if let Some(want) = want {
+                paused = cargowrap::pause_warm_child(want);
             }
         } else {
             paused = cargowrap::pause_warm_child(false);
+        }
+        match (paused, paused_since) {
+            (true, None) => paused_since = Some(Instant::now()),
+            (false, Some(_)) => paused_since = None,
+            _ => {}
         }
         let mut st = sh.st.lock().unwrap();
         if paused != st.warm_paused {
@@ -582,7 +608,10 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         } else {
             st.dedup_caught_up = true;
         }
-        let caught_up = st.dedup_caught_up && st.warm_checked && st.warming.is_none();
+        // Not at the instant a warm build finishes: its files (a new root, renamed into place) reach
+        // the watcher with the FSEvents latency, and only then are they pending.
+        let warm_settled = st.warms.values().all(|w| now_ms().saturating_sub(w.finished_ms) >= 1500);
+        let caught_up = st.dedup_caught_up && st.warm_checked && st.warming.is_none() && warm_settled;
         if caught_up && !st.caught_up {
             st.caught_up_since_ms = Some(now_ms());
             dedupwatch::log(&format!("caught up (replaced {} files, reclaimed ~{} so far)", st.totals.replaced, crate::ops::human(st.totals.bytes_reclaimed)));

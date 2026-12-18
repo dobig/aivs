@@ -17,7 +17,7 @@ check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1))
 jq_() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 freekb() { sync; sleep 1; df -k "$W" | awk 'NR==2 {print $4}'; }
 meta() { stat -f '%p %m %z %u %g' "$1"; }
-R=$W/repo; WS=$R/.jj/aivs/workspaces
+R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces
 mkdir -p "$R/src" "$R/target" && cd "$R"
 git init -q && echo 'fn main() {}' > src/main.rs && echo /target/ > .gitignore
 git add -A && git -c user.name=t -c user.email=t@t commit -qm init
@@ -60,6 +60,8 @@ free0=$(freekb)
 t0=$(python3 -c 'import time; print(time.time())')
 check "dedup" "jj aivs dedup --quiet-period 0 > $W/dedup.out"
 t1=$(python3 -c 'import time; print(time.time())')
+# The replaced copies wait in the quarantine for the grace period (10 min): end it now.
+check "replaced copies in quarantine, then deleted by a sweep with grace 0" "[ \$(ls $H/.aivs-dedup-quarantine | grep -cv journal) = 2 ] && jj aivs dedup --quiet-period 0 --grace 0 >/dev/null && [ \$(ls $H/.aivs-dedup-quarantine | grep -cv journal) = 0 ]"
 free1=$(freekb)
 cat "$W/dedup.out"
 reclaimed=$(( (free1 - free0) / 1024 ))

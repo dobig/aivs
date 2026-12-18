@@ -939,17 +939,22 @@ wrote into an unlinked inode, and the write was lost from the path. Two safeguar
    or makes process inspection `blind` (as for processes of other users). Unset, it costs nothing.
 
 What is guaranteed now: a write through any file descriptor or mapping of a process that libproc can
-inspect (all processes of the user) ends up at the path, whatever its timing: before the swap it is
-seen by the checks right after it, during the holder enumeration it is seen by the check after it,
-later the writer is a holder (swapped back) or the sweep restores it. Metadata changes (chmod,
+inspect (all processes of the user) is never lost: before the swap it is seen by the checks right
+after it, during the holder enumeration by the check after it, later the writer is a holder
+(swapped back) or the sweep restores it; only if the path was written too in that moment are both
+kept as a conflict (below). Metadata changes (chmod,
 chgrp, xattrs, ACLs, flags) count the same. A replaced file is never deleted while held or changed,
 never before the grace period, and never lost by a crash.
 
 What remains:
-* *Conflicts instead of one file*: a write through a descriptor opened before the swap, landing in
-  the ~0.1 s between the swap and the swap back (one holder enumeration), *and* a write to the path
-  in the same interval: both versions are kept and reported (never lost, but no longer one file).
-  The file must have been unchanged for the quiet period first.
+* *Conflicts instead of one file*: a process that opens or maps the file in the instant before its
+  swap (after the batch's look at holders, i.e. within milliseconds), writes through that
+  descriptor or mapping *and* then writes to the path again, all before the holder check after the
+  swap (tens of milliseconds; up to ~0.5 s for the daemon at background priority on a loaded
+  machine): both versions are kept and reported (never lost, but no longer one file). The file must
+  have been unchanged for the quiet period (30 s) first. The stress oracle, which does exactly this
+  on purpose with a 0.2 s quiet period and widened windows, sees about one such conflict per 5–10
+  minutes; the content of every path still matched in every run since the fixes below.
 * *Processes that can't be inspected* (other users' processes without root; access through
   `/.vol/<dev>/<ino>` or file descriptors passed between processes in a way the enumeration
   misses): their writes are still caught by the sweep's hash (restored, or a conflict) as long as
@@ -999,12 +1004,14 @@ with the right metadata and that nothing is left behind:
     batch path (writers, mappings, readers, undetected writes, conflicts and `--recover`, metadata
     before and after the swap, removed workspaces, editor saves, journal recovery).
 
-The stress oracle found three real bugs before it passed: the swap back of a file changed right
+The stress oracle found five real bugs before it passed: the swap back of a file changed right
 around its swap waited for the whole batch and the holder enumeration (~1.5 s under load), so a
 write to the path in the meantime made a conflict; a restore enumerated holders *before* its swap
 (~0.15 s), so a write to the path then went into quarantine under a stale baseline and could later
-be overwritten; and the baseline of a quarantined file was taken after the swap (a change already
-in it was invisible to quick sweeps).
+be overwritten; the baseline of a quarantined file was taken after the swap (a change already
+in it was invisible to quick sweeps); a look at holders right before the swaps that skipped
+mappings (for speed) missed a mapping made since the pass started; and checking each file right
+after its own swap delayed the following swaps, and the holder check, by seconds under load.
 
 **Cost** (`bench/dedup-cost.sh`, one pass replacing 2,000 duplicate files of 4 KiB–16 MiB, 5.7 GB,
 hashes cached; M3 Ultra, load 7–10 from other jobs): before the safeguards 3.0 s wall, 2.1 s CPU
@@ -1437,7 +1444,9 @@ it. The daemon detaches (`setsid`, cwd `/`, so it never makes a workspace look b
 SIGTERM/SIGINT and by itself once the aivs home or the repository is gone (it never recreates
 them), and the next command starts it again after a crash or a reboot. No launchd agent is
 installed. `jj aivs status` and `jj workspace list --aivs` show it; `<home>/maint.json` holds its
-state for scripts (`caught_up`, `pending`, `retry`, `blocked`, totals, warm state per base), and
+state for scripts (`caught_up`, `pending`, `retry`, `blocked`, totals, warm state per base,
+`quarantine_files`/`quarantine_bytes`/`quarantine_conflicts`; `caught_up` is not reported in the
+1.5 s after a warm build finishes, before its files reach the watcher), and
 `<home>/maint.log` its log (cargo's output of a warm in `<home>/warm-<base>.log`).
 
 **Priority.** The daemon puts itself in the Darwin background band (`setpriority(PRIO_DARWIN_PROCESS,
@@ -1446,7 +1455,9 @@ disk I/O) plus `nice 19` and `setiopolicy_np(IOPOL_THROTTLE)`. The cargo build o
 that (its rustc processes run in the background band too), runs in its own process group, and is
 **paused** (SIGSTOP) while a build tool (`cargo`, `rustc`, a linker or C compiler, a build script)
 runs with its working directory in a workspace or the checkout, or while files there change; it
-continues (SIGCONT) when they have been quiet for 5 s. So a warm uses only idle time. (Pausing on
+continues (SIGCONT) when they have been quiet for 5 s. So a warm uses only idle time. A pause lasts
+at most 10 s, then the warm build runs for at least 3 s: a paused cargo can hold a lock (cargo's
+package cache) that the very builds it yields to wait for, which deadlocked a test run once. (Pausing on
 file activity alone was not enough: a long single-crate compile writes nothing for tens of seconds.)
 
 **Dedup** (`aivs.auto.dedup`, default on): the watcher of `jj aivs dedup --watch` over the bases,

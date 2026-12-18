@@ -407,7 +407,7 @@ impl Watcher {
 
     /// (changes waiting, files to retry, of which blocked by an open file or busy workspace)
     pub fn backlog(&self) -> (usize, usize, usize) {
-        let blocked = self.retry.values().filter(|r| matches!(r.as_str(), "open" | "busy_workspace")).count();
+        let blocked = self.retry.values().filter(|r| matches!(r.as_str(), "open" | "open_for_writing" | "busy_workspace")).count();
         (self.pending.len(), self.retry.len(), blocked)
     }
 
@@ -564,5 +564,5 @@ pub fn watch(home: &Path, mnt: &Path, checkout: Option<&Path>, opts: &Opts) -> R
 }
 
 fn retryable(reason: &str) -> bool {
-    matches!(reason, "open" | "busy_workspace" | "quiet_period" | "changed")
+    matches!(reason, "open" | "open_for_writing" | "busy_workspace" | "quiet_period" | "changed" | "stopped")
 }
