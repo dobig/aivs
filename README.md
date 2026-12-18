@@ -79,7 +79,7 @@ worktrees). The differences:
   warm build's outputs are cloned instead of compiled: each workspace's clean build of this repository
   adds 0.3 GB instead of 2.7 GB, and takes 62 s instead of 80 s on a busy machine (the rest is the
   workspace's own crate and running build scripts). Only bases imported from your own checkout
-  (`init`, `import`) can be warmed; agent workspaces and their snapshots are never donors, so an agent
+  (`init`, or `import --trust`; never a directory inside an aivs workspace, however it is named) can be warmed; agent workspaces and their snapshots are never donors, so an agent
   can't plant code that other workspaces run. `aivs.cargo.reuse-from-workspaces = true` also reuses
   between workspaces, for setups where every workspace trusts every other one. Crates that embed
   their workspace's paths (`env!("OUT_DIR")`) are never reused. Off switches: `aivs.cargo.reuse =
