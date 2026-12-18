@@ -88,6 +88,43 @@ pub fn clone_tree(src: &Path, dst: &Path, exclude_root: &[&str]) -> io::Result<u
     Ok(n)
 }
 
+/// Clone the directory tree `src` to `dst` (must not exist), everything included. macOS:
+/// one clonefile(2) of the directory, which clones the whole tree in the kernel, preserving
+/// modes and timestamps. Elsewhere: `clone_tree`.
+pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        clone_file(src, dst)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        clone_tree(src, dst, &[]).map(|_| ())
+    }
+}
+
+/// `rm -rf`, also through read-only directories (build outputs, Go module caches).
+pub fn remove_tree(p: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(p) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            fn chmod_dirs(p: &Path) {
+                if let Ok(md) = fs::symlink_metadata(p) {
+                    if md.is_dir() {
+                        let _ = fs::set_permissions(p, fs::Permissions::from_mode(md.permissions().mode() | 0o700));
+                        if let Ok(rd) = fs::read_dir(p) {
+                            for e in rd.flatten() {
+                                chmod_dirs(&e.path());
+                            }
+                        }
+                    }
+                }
+            }
+            chmod_dirs(p);
+            fs::remove_dir_all(p)
+        }
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

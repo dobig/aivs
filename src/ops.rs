@@ -1,7 +1,8 @@
 //! aivs operations (store, daemon, workspaces), independent of the jj CLI.
 
 use crate::store::{self, Hash, Place, Store};
-use crate::{base, fs, nsrun, reflink, tree, ws};
+use crate::fsopts as fs;
+use crate::{base, nsrun, reflink, tree, ws};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,11 +15,130 @@ pub fn default_home() -> PathBuf {
 }
 
 pub fn setxattr(path: &Path, name: &str, val: &str) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    let n = std::ffi::CString::new(name).unwrap();
-    let r = unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), val.as_ptr() as *const _, val.len(), 0) };
-    if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    crate::sys::setxattr(path, name, val.as_bytes())
+}
+
+/// How aivs workspaces are materialized (`aivs.backend` in the repo config, chosen at `jj aivs init`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// FUSE daemon over a content-addressed store: O(1) creation, dirty set, stable path.
+    Fuse,
+    /// Plain directories cloned with reflinks (APFS clonefile, FICLONE): no daemon, O(files)
+    /// creation, space shared copy-on-write by the filesystem.
+    Reflink,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Fuse => "fuse",
+            Backend::Reflink => "reflink",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Backend> {
+        match s {
+            "fuse" => Some(Backend::Fuse),
+            "reflink" => Some(Backend::Reflink),
+            _ => None,
+        }
+    }
+
+    /// For repos without `aivs.backend` (all repos from before the setting existed): FUSE where
+    /// this binary has it, else reflink.
+    pub fn default_for_build() -> Backend {
+        if fuse_built() { Backend::Fuse } else { Backend::Reflink }
+    }
+}
+
+/// Whether this binary has the FUSE daemon (Linux, or macOS with `--features macfuse`).
+pub fn fuse_built() -> bool {
+    cfg!(aivs_fuse)
+}
+
+/// Reflink backend: the base's files, a CoW clone of the imported checkout.
+pub fn base_tree_dir(home: &Path, name: &str) -> PathBuf {
+    home.join("bases").join(format!("{name}.tree"))
+}
+
+/// Reflink backend: import `dir` (minus .jj/.git) as base `name` by cloning it. `trusted`: `dir` is
+/// the user's own checkout (base.rs `BaseHeader::trusted`).
+pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, auto: bool, trusted: bool) -> Result<()> {
+    let dir = std::fs::canonicalize(dir)?;
+    std::fs::create_dir_all(home.join("bases"))?;
+    let dst = base_tree_dir(home, name);
+    if dst.exists() {
+        bail!("{} already exists", dst.display());
+    }
+    // Warm builds of an earlier base of this name (removed without `base rm`) are not this base's.
+    let warm = crate::cargowrap::warm_dir(home, name);
+    if warm.exists() {
+        reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
+    }
+    let t = Instant::now();
+    if let Err(e) = reflink::clone_tree(&dir, &dst, &[".jj", ".git"]) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(e).with_context(|| format!("reflink-clone {} (does this filesystem support reflinks? `jj aivs reflink-probe`)", dir.display()));
+    }
+    if let Some(m) = &jj {
+        std::fs::copy(&m.tree_state, base::tree_state_path(home, name)).context("copy jj tree_state")?;
+    }
+    base::write_header(
+        home,
+        &base::BaseHeader {
+            name: name.to_string(),
+            root: String::new(),
+            source_dir: dir.to_string_lossy().to_string(),
+            jj_rev: jj.map(|m| m.rev),
+            created: ws::now_ts().0,
+            auto,
+            trusted,
+        },
+    )?;
+    println!("imported base '{name}' (reflink clone at {}) in {:.2?}", dst.display(), t.elapsed());
+    Ok(())
+}
+
+/// Reflink backend: workspace `<mnt>/<wsn>` = a clone of base `basename`'s files.
+pub fn reflink_new_ws(home: &Path, mnt: &Path, wsn: &str, basename: &str) -> Result<Duration> {
+    let t = Instant::now();
+    let src = base_tree_dir(home, basename);
+    if !src.is_dir() {
+        bail!("base {basename} has no files at {} (not a reflink base?)", src.display());
+    }
+    std::fs::create_dir_all(mnt)?;
+    let dst = mnt.join(wsn);
+    if let Err(e) = reflink::clone_dir(&src, &dst) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(e).with_context(|| format!("clone base {basename} to {}", dst.display()));
+    }
+    std::fs::create_dir_all(home.join("ws"))?;
+    ws::write_ws_header(home, &ws::WsHeader { name: wsn.to_string(), base: Some(basename.to_string()), root: String::new(), saved: ws::now_ts().0 })?;
+    Ok(t.elapsed())
+}
+
+/// Reflink backend: delete workspace `<mnt>/<wsn>` (blocks shared with no other clone are freed).
+pub fn reflink_rm_ws(home: &Path, mnt: &Path, wsn: &str) -> Result<()> {
+    let dir = mnt.join(wsn);
+    if dir.exists() {
+        reflink::remove_tree(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    }
+    let _ = std::fs::remove_file(ws::ws_header_path(home, wsn));
+    // Replaced files of that workspace waiting in the dedup quarantine go with it.
+    #[cfg(target_os = "macos")]
+    crate::quarantine::discard_root(home, &format!("ws:{wsn}"));
+    Ok(())
+}
+
+/// Reflink backend: freeze workspace `wsn` into base `bname` (a clone of its files, minus .jj/.git).
+pub fn reflink_snapshot(home: &Path, mnt: &Path, wsn: &str, bname: &str, jj: Option<JjMeta>) -> Result<Duration> {
+    let t = Instant::now();
+    let src = mnt.join(wsn);
+    if !src.is_dir() {
+        bail!("no workspace {wsn} at {}", src.display());
+    }
+    reflink_import(home, bname, &src, jj, false, false)?; // an agent workspace: untrusted
+    Ok(t.elapsed())
 }
 
 /// Metadata of a jj checkout that a base is imported from.
@@ -30,7 +150,7 @@ pub struct JjMeta {
 }
 
 /// Import `dir` (minus .jj/.git) into the store as base `name`.
-pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjMeta>, auto: bool) -> Result<()> {
+pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjMeta>, auto: bool, trusted: bool) -> Result<()> {
     let dir = std::fs::canonicalize(dir)?;
     let store = Store::open(&home.join("store"))?;
     let _lock = fs::import_lock(&store, true)?;
@@ -49,6 +169,7 @@ pub fn import(home: &Path, name: &str, dir: &Path, consume: bool, jj: Option<JjM
             jj_rev: jj.map(|m| m.rev),
             created: ws::now_ts().0,
             auto,
+            trusted,
         },
     )?;
     println!(
@@ -66,7 +187,11 @@ pub fn mount(home: &Path, mnt: &Path, opts: fs::Opts) -> Result<()> {
     let _running = flock(&home.join("daemon.lock"), false)?
         .with_context(|| format!("another aivs daemon is already running for {}", home.display()))?;
     eprintln!("aivs: mounting {} with {opts:?}", mnt.display());
-    fs::mount(home, mnt, opts)?;
+    #[cfg(aivs_fuse)]
+    crate::fs::mount(home, mnt, opts)?;
+    #[cfg(not(aivs_fuse))]
+    bail!("this aivs binary was built without FUSE support (macOS: rebuild with `--features macfuse`; {opts:?})");
+    #[allow(unreachable_code)]
     Ok(())
 }
 
@@ -104,13 +229,7 @@ pub fn mount_opts(flags: &HashMap<String, String>) -> fs::Opts {
 
 /// Is `mnt` an aivs FUSE mount (in this mount namespace)?
 pub fn is_mounted(mnt: &Path) -> bool {
-    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else { return false };
-    let want = mnt.to_string_lossy().replace(' ', "\\040");
-    mi.lines().any(|l| {
-        let f: Vec<&str> = l.split(' ').collect();
-        let sep = f.iter().position(|x| *x == "-");
-        f.get(4) == Some(&want.as_str()) && sep.and_then(|i| f.get(i + 1)) == Some(&"fuse.aivs")
-    })
+    crate::sys::is_aivs_mount(mnt)
 }
 
 /// Make sure a daemon serves `home` at `mnt`, starting one in the background if needed.
@@ -181,14 +300,7 @@ fn flock(path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
 }
 
 pub fn umount(mnt: &Path) -> Result<()> {
-    for prog in ["fusermount3", "fusermount"] {
-        match std::process::Command::new(prog).arg("-u").arg(mnt).status() {
-            Ok(s) if s.success() => return Ok(()),
-            Ok(s) => bail!("{prog} -u {} failed ({s})", mnt.display()),
-            Err(_) => continue,
-        }
-    }
-    bail!("neither fusermount3 nor fusermount found")
+    crate::sys::fuse_umount(mnt)
 }
 
 /// Create a (raw) aivs workspace `<mnt>/<ws>` bound to base `base`.
@@ -256,6 +368,8 @@ pub fn enter_exec(e: Enter) -> Result<()> {
     let quiet = std::env::var_os("AIVS_QUIET").is_some();
     let mode = match want {
         "pid" => "pid",
+        // No namespaces outside Linux: pid mode is the mode there, not a fallback worth a warning.
+        "auto" if !cfg!(target_os = "linux") => "pid",
         "ns" | "auto" => match nsrun::enter(&src, &stable) {
             Ok(()) => "ns",
             Err(err) if want == "ns" => bail!("namespace mode failed: {err}. {}", nsrun::hint(&err)),
@@ -357,8 +471,23 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
         bail!("base {name} is used by workspace(s) {}", users.join(", "));
     }
     std::fs::remove_file(base::base_path(home, name)).with_context(|| format!("no base {name}"))?;
+    let tree = base_tree_dir(home, name);
+    if tree.exists() {
+        reflink::remove_tree(&tree).with_context(|| format!("remove {}", tree.display()))?;
+    }
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
     let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
+    let warm = crate::cargowrap::warm_dir(home, name);
+    if warm.exists() {
+        reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::quarantine::discard_root(home, &format!("base:{name}"));
+        if let Some(w) = warm.file_name() {
+            crate::quarantine::discard_root(home, &format!("base:{}", w.to_string_lossy()));
+        }
+    }
     Ok(())
 }
 

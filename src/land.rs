@@ -152,7 +152,7 @@ pub async fn cmd_land(ui: &mut Ui, helper: &CommandHelper, a: LandArgs) -> Resul
     let ws_path: Option<PathBuf> = wch.repo().loader().workspace_store().get_workspace_path(&ws).ok().flatten();
     let aivs_name: Option<String> = loc.as_ref().and_then(|l| jjext::aivs_name_of(wch.repo(), l, &ws));
     if let (Some(l), Some(_)) = (&loc, &aivs_name) {
-        crate::ops::ensure_daemon(&l.home, &l.mnt, &l.daemon_args).map_err(|e| user_error(format!("{e:#}")))?;
+        l.ensure_ready().map_err(|e| user_error(format!("{e:#}")))?;
     }
     // 1. Snapshot the workspace being landed (the current one was snapshotted above).
     if !is_current {

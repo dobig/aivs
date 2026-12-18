@@ -11,6 +11,9 @@
 //!   `flush`                             -> `ok` (pending commits queued so far, then save all)
 //!   errors                              -> `err <message>`
 
+#![cfg_attr(not(aivs_fuse), allow(unused_imports))]
+
+#[cfg(aivs_fuse)]
 use crate::fs::Shared;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -28,6 +31,7 @@ pub fn sock_path(home: &Path) -> PathBuf {
     PathBuf::from(format!("/tmp/aivs-{}-{}.sock", unsafe { libc::getuid() }, &h[..16]))
 }
 
+#[cfg(aivs_fuse)]
 pub fn serve(sh: &Arc<Shared>) -> io::Result<()> {
     let path = sock_path(&sh.home);
     let _ = std::fs::remove_file(&path);
@@ -45,10 +49,12 @@ pub fn serve(sh: &Arc<Shared>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(aivs_fuse)]
 pub fn cleanup(home: &Path) {
     let _ = std::fs::remove_file(sock_path(home));
 }
 
+#[cfg(aivs_fuse)]
 fn handle(sh: &Shared, c: UnixStream) -> io::Result<()> {
     c.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut line = String::new();

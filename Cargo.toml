@@ -7,8 +7,9 @@ edition = "2024"
 anyhow = "1.0.105"
 blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
 crossbeam-channel = "0.5.17"
-fuser = { version = "0.19.0", default-features = false }
 libc = "0.2.191"
+memchr = "2.8.4"
+memmap2 = "0.9.12"
 parking_lot = "0.13.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -22,6 +23,14 @@ async-trait = "0.1.89"
 futures = "0.3.32"
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
 
+# FUSE: always on Linux (pure-Rust mount via fusermount). On macOS optional (`--features macfuse`,
+# needs macFUSE: libfuse via pkg-config); without it aivs workspaces use the reflink backend only.
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.19.0", default-features = false }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+fuser = { version = "0.19.0", default-features = false, optional = true }
+
 [dev-dependencies]
 fastcdc = "5.0.0"
 
@@ -32,3 +41,5 @@ lto = "thin"
 [features]
 # Only for running jj's own CLI test suite against this binary (test signing/secret backends).
 test-fakes = ["jj-lib/testing"]
+# macOS: build the FUSE backend against macFUSE (no effect on Linux, where FUSE is always built).
+macfuse = ["dep:fuser"]

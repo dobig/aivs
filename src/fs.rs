@@ -59,47 +59,7 @@ macro_rules! trace {
     ($($a:tt)*) => { if *TRACE { eprintln!($($a)*); } };
 }
 
-/// How the kernel may cache directory listings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirCache {
-    /// Every opendir/readdir goes to the daemon.
-    Off,
-    /// Listings of directories opened through a per-workspace path (`<mnt>/<ws>/...`, which is
-    /// also what ns mode's bind mount shows) are cached (FOPEN_CACHE_DIR + FOPEN_KEEP_CACHE);
-    /// one OPENDIR round trip per opendir remains. Never for the pid-mode stable path, whose
-    /// directory inodes are shared by all workspaces. Changes made through the stable path or
-    /// by the daemon invalidate the per-workspace directory inode.
-    PerWs,
-    /// OPENDIR is answered with ENOSYS: the kernel then neither sends OPENDIR/RELEASEDIR nor
-    /// asks for listings it has cached (it drops them itself on changes it makes, and the daemon
-    /// invalidates the rest). Directory listing costs what it costs on a local filesystem. The
-    /// pid-mode stable path cannot be correct then (its directory inodes would carry one
-    /// workspace's cached listing to another), so pid mode is refused; ns mode is unaffected.
-    Full,
-}
-
-#[derive(Clone, Debug)]
-pub struct Opts {
-    pub ttl: Duration,
-    pub threads: usize,
-    pub hash_threads: usize,
-    pub passthrough: bool,
-    pub writeback: bool,
-    /// Automatic gc period (0 = off).
-    pub gc_interval: Duration,
-    /// Name of the stable entry at the mount root (empty = disabled).
-    pub stable_name: String,
-    /// Entry TTL of stable-path *directory* dentries. 0 (default) = strict: every path walk asks
-    /// the daemon, so a workspace never acts on another workspace's cached directory entry (e.g.
-    /// creating a file where another workspace has a directory). > 0 is faster but can return
-    /// EISDIR/ENOENT in such type-divergent cases until the entry expires.
-    pub stable_dir_ttl: Duration,
-    /// Kernel caching of directory listings, see `DirCache`.
-    pub dir_cache: DirCache,
-    /// Entry TTL of negative lookups (ENOENT) under a per-workspace path (0 = not cached; 60 s by
-    /// default). Names created through the stable path or by the daemon are invalidated.
-    pub neg_ttl: Duration,
-}
+pub use crate::fsopts::{import_lock, DirCache, Opts};
 
 pub struct Ws {
     pub slot: usize,
@@ -273,14 +233,17 @@ fn set_file_mtime(path: &Path, s: i64, ns: u32) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// (ppid, starttime) of a process/thread from /proc/<pid>/stat.
-pub fn proc_stat(pid: u32) -> Option<(u32, u64)> {
-    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &s[s.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split(' ').collect();
-    // after "comm": state(0) ppid(1) ... starttime is field 22 overall => index 19 here
-    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
-}
+pub use crate::sys::proc_stat;
+
+// renameat2 flags; macOS (renamex_np) calls them RENAME_SWAP / RENAME_EXCL.
+#[cfg(target_os = "linux")]
+const RENAME_EXCHANGE: RenameFlags = RenameFlags::RENAME_EXCHANGE;
+#[cfg(target_os = "linux")]
+const RENAME_NOREPLACE: RenameFlags = RenameFlags::RENAME_NOREPLACE;
+#[cfg(target_os = "macos")]
+const RENAME_EXCHANGE: RenameFlags = RenameFlags::RENAME_SWAP;
+#[cfg(target_os = "macos")]
+const RENAME_NOREPLACE: RenameFlags = RenameFlags::RENAME_EXCL;
 
 impl Shared {
     pub fn new(home: &Path, opts: Opts) -> io::Result<Arc<Shared>> {
@@ -724,7 +687,7 @@ impl Shared {
         let src = st.base.as_ref().map(|b| b.header.source_dir.clone()).unwrap_or_default();
         base::write_header(
             &self.home,
-            &base::BaseHeader { name: base_name.into(), root: crate::store::hex(&root), source_dir: src, jj_rev, created: now_ts().0, auto: false },
+            &base::BaseHeader { name: base_name.into(), root: crate::store::hex(&root), source_dir: src, jj_rev, created: now_ts().0, auto: false, trusted: false },
         )?;
         self.bases.lock().remove(base_name);
         Ok(())
@@ -768,12 +731,8 @@ impl Shared {
 
     fn resolve_pid(&self, pid: u32) -> Option<usize> {
         let name = |n: &str| self.table.read().by_name.get(n).copied();
-        if let Ok(env) = fs::read(format!("/proc/{pid}/environ")) {
-            for kv in env.split(|&b| b == 0) {
-                if let Some(v) = kv.strip_prefix(b"AIVS_WORKSPACE=") {
-                    return name(&String::from_utf8_lossy(v));
-                }
-            }
+        if let Some(v) = crate::sys::proc_env(pid, "AIVS_WORKSPACE") {
+            return name(&String::from_utf8_lossy(&v));
         }
         let sessions = self.sessions.lock().clone();
         if sessions.is_empty() {
@@ -1198,27 +1157,6 @@ impl Shared {
     }
 }
 
-/// Shared (import) / exclusive (gc) lock on the store, so gc never sweeps objects an offline
-/// `aivs import` has written but not yet published in a base header.
-pub fn import_lock(store: &Store, shared: bool) -> io::Result<Option<File>> {
-    import_lock_at(&store.root, shared)
-}
-
-/// `import_lock` for a store root (without opening the store).
-pub fn import_lock_at(root: &Path, shared: bool) -> io::Result<Option<File>> {
-    use std::os::fd::AsRawFd;
-    let f = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("import.lock"))?;
-    let op = if shared { libc::LOCK_SH } else { libc::LOCK_EX | libc::LOCK_NB };
-    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Ok(None);
-        }
-        return Err(e);
-    }
-    Ok(Some(f))
-}
-
 macro_rules! tryr {
     ($reply:expr, $e:expr) => {
         match $e {
@@ -1518,7 +1456,7 @@ impl Filesystem for AivsFs {
         reply: ReplyEntry,
     ) {
         let _g = OpStat::new(4);
-        if mode & libc::S_IFMT != libc::S_IFREG {
+        if mode & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
             return reply.error(Errno::EPERM);
         }
         let sh = &self.0;
@@ -1683,7 +1621,7 @@ impl Filesystem for AivsFs {
         if ws.slot != ws2.slot {
             return reply.error(Errno::EXDEV);
         }
-        if flags.contains(RenameFlags::RENAME_EXCHANGE) {
+        if flags.contains(RENAME_EXCHANGE) {
             return reply.error(Errno::EINVAL);
         }
         let name = name.to_string_lossy();
@@ -1697,7 +1635,7 @@ impl Filesystem for AivsFs {
             if dst == src {
                 return reply.ok();
             }
-            if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+            if flags.contains(RENAME_NOREPLACE) {
                 return reply.error(Errno::EEXIST);
             }
             let dst_kind = st.get(dst).map(|r| r.kind()).unwrap_or(KIND_FILE);
@@ -2094,7 +2032,8 @@ impl Filesystem for AivsFs {
         if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
             return reply.statfs(0, 0, 0, 0, 0, 4096, 255, 4096);
         }
-        reply.statfs(s.f_blocks, s.f_bfree, s.f_bavail, s.f_files, s.f_ffree, s.f_bsize as u32, 255, s.f_frsize as u32);
+        #[allow(clippy::unnecessary_cast)]
+        reply.statfs(s.f_blocks as u64, s.f_bfree as u64, s.f_bavail as u64, s.f_files as u64, s.f_ffree as u64, s.f_bsize as u32, 255, s.f_frsize as u32);
     }
 
     fn setxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, value: &[u8], _flags: i32, _pos: u32, reply: ReplyEmpty) {
@@ -2224,15 +2163,82 @@ pub fn mount(home: &Path, mnt: &Path, opts: Opts) -> io::Result<()> {
     let mut cfg = Config::default();
     // No DefaultPermissions: the kernel would otherwise fetch attributes for every path component
     // (stable-path directories have attribute TTL 0). Single-user mount; open() checks write bits.
-    cfg.mount_options = vec![MountOption::FSName("aivs".into()), MountOption::Subtype("aivs".into()), MountOption::NoAtime];
-    cfg.n_threads = Some(opts.threads.max(1));
-    cfg.clone_fd = opts.threads > 1;
+    #[cfg(target_os = "linux")]
+    {
+        cfg.mount_options = vec![MountOption::FSName("aivs".into()), MountOption::Subtype("aivs".into()), MountOption::NoAtime];
+        cfg.n_threads = Some(opts.threads.max(1));
+        cfg.clone_fd = opts.threads > 1;
+    }
+    // macFUSE: no subtype; no AppleDouble `._*` files or `.DS_Store` writes from Finder, not
+    // shown in Finder's sidebar. fuser serves a macFUSE session from one thread only.
+    #[cfg(target_os = "macos")]
+    let session = {
+        let _ = opts.threads; // --threads has no effect here
+        cfg.n_threads = Some(1);
+        let mut o = vec!["fsname=aivs", "noatime", "volname=aivs", "noappledouble", "nobrowse"].into_iter().map(String::from).collect::<Vec<_>>();
+        // Extra macFUSE mount options, comma-separated.
+        if let Ok(extra) = std::env::var("AIVS_MACFUSE_OPTS") {
+            o.extend(extra.split(',').filter(|x| !x.is_empty()).map(String::from));
+        }
+        let fd = macfuse::mount(mnt, &o)?;
+        Session::from_fd(AivsFs(sh.clone()), fd, SessionACL::Owner, cfg)?
+    };
+    #[cfg(not(target_os = "macos"))]
     let session = Session::new(AivsFs(sh.clone()), mnt, &cfg)?;
     let _ = sh.notifier.set(session.notifier());
     crate::ctl::serve(&sh)?;
     let r = session.run();
     crate::ctl::cleanup(&sh.home);
     r
+}
+
+/// macFUSE 5's libfuse has `fuse_mount_compat25` (what fuser's own mount calls) only as a stub
+/// that returns -1. Mount with `fuse_mount` instead and give fuser the device fd. Only the
+/// kernel-extension backend has one (`/dev/macfuseN`); FSKit mounts have no fd (-1).
+/// Untested: the kernel extension was not loaded on the machine this was written on.
+#[cfg(target_os = "macos")]
+mod macfuse {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct FuseArgs {
+        argc: c_int,
+        argv: *mut *mut c_char,
+        allocated: c_int,
+    }
+
+    unsafe extern "C" {
+        fn fuse_mount(mountpoint: *const c_char, args: *mut FuseArgs) -> *mut c_void;
+        fn fuse_chan_fd(ch: *mut c_void) -> c_int;
+    }
+
+    pub fn mount(mnt: &Path, opts: &[String]) -> io::Result<OwnedFd> {
+        let mp = CString::new(mnt.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let mut owned: Vec<CString> = vec![CString::new("aivs").unwrap()];
+        for o in opts {
+            owned.push(CString::new("-o").unwrap());
+            owned.push(CString::new(o.as_str()).map_err(io::Error::other)?);
+        }
+        let mut argv: Vec<*mut c_char> = owned.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+        let mut args = FuseArgs { argc: argv.len() as c_int, argv: argv.as_mut_ptr(), allocated: 0 };
+        // SAFETY: valid C strings that outlive the call; libfuse copies what it keeps. The channel
+        // is never freed: its fd is handed to fuser for the life of the process.
+        let ch = unsafe { fuse_mount(mp.as_ptr(), &mut args) };
+        let fd = if ch.is_null() { -1 } else { unsafe { fuse_chan_fd(ch) } };
+        if fd < 0 {
+            return Err(io::Error::other(
+                "macFUSE could not mount (no FUSE device). aivs needs macFUSE's kernel extension (its FSKit \
+                 backend has no device fd): allow it in System Settings > Privacy & Security (Apple Silicon: \
+                 first enable Reduced Security in Recovery) and reboot, or use the reflink backend",
+            ));
+        }
+        // SAFETY: an fd owned by the leaked channel, now owned by the session.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 /// Used by tests: whether `ino` encodes a workspace-local own node.

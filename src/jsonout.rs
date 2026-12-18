@@ -32,7 +32,7 @@ use std::collections::HashMap;
 pub fn has_own_json(m: &ArgMatches) -> bool {
     match m.subcommand() {
         Some(("land", _)) => true,
-        Some(("aivs", a)) => matches!(a.subcommand(), Some(("overlap" | "land" | "run" | "shell", _))),
+        Some(("aivs", a)) => matches!(a.subcommand(), Some(("overlap" | "land" | "run" | "shell" | "dedup", _))),
         Some(("workspace", w)) => matches!(w.subcommand(), Some(("run" | "shell", _))),
         _ => false,
     }
@@ -387,7 +387,12 @@ async fn workspace_list(ui: &mut Ui, helper: &CommandHelper) -> Result<(), Comma
             "git_worktree": git,
         }));
     }
-    agent::print_json(ui, &finish_doc(json!({"workspaces": out})))
+    // Reflink (macOS): replaced files waiting in the dedup quarantine, and conflicts.
+    #[cfg(target_os = "macos")]
+    let q = loc.as_ref().and_then(|l| crate::quarantine::read_summary(&l.home)).map(|s| json!(s)).unwrap_or(Value::Null);
+    #[cfg(not(target_os = "macos"))]
+    let q = Value::Null;
+    agent::print_json(ui, &finish_doc(json!({"workspaces": out, "dedup_quarantine": q})))
 }
 
 // ---------------------------------------------------------------- bookmark list
