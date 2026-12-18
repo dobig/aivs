@@ -434,11 +434,7 @@ impl Index {
 
     /// Walk `dir` (a root or a directory inside one) and add its candidates. Stays on the
     /// device of `dir`, never enters `.jj`/`.git`, ignores symlinks and special files.
-    pub fn scan(&mut self, dir: &Path, min_size: u64) {
-        self.scan_skip(dir, min_size, &[]);
-    }
-
-    /// `scan`, not entering the directories `skip` (other roots inside this one).
+    /// Directories in `skip` (other roots inside this one) are not entered.
     pub fn scan_skip(&mut self, dir: &Path, min_size: u64, skip: &[PathBuf]) {
         let Ok(md) = fs::symlink_metadata(dir) else { return };
         if !md.is_dir() {
