@@ -27,6 +27,8 @@ dependencies = [
  "jj-cli",
  "jj-lib",
  "libc",
+ "memchr",
+ "memmap2",
  "mimalloc",
  "parking_lot 0.13.0",
  "serde",

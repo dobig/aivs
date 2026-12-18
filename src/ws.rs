@@ -669,7 +669,7 @@ mod tests {
         fs::create_dir_all(src.join("src")).unwrap();
         fs::write(src.join("src/a.txt"), "hello").unwrap();
         let (root, _) = crate::base::import(&store, &src, &[], false).unwrap();
-        let hdr = crate::base::BaseHeader { name: "b".into(), root: hex(&root), source_dir: String::new(), jj_rev: None, created: 7, auto: false };
+        let hdr = crate::base::BaseHeader { name: "b".into(), root: hex(&root), source_dir: String::new(), jj_rev: None, created: 7, auto: false, trusted: false };
         let base = Arc::new(Base::expand(&store, hdr).unwrap());
 
         // Two workspaces install the same "node_modules" tree independently.
