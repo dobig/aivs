@@ -1014,12 +1014,13 @@ mappings (for speed) missed a mapping made since the pass started; and checking 
 after its own swap delayed the following swaps, and the holder check, by seconds under load.
 
 **Cost** (`bench/dedup-cost.sh`, one pass replacing 2,000 duplicate files of 4 KiB–16 MiB, 5.7 GB,
-hashes cached; M3 Ultra, load 7–10 from other jobs): before the safeguards 3.0 s wall, 2.1 s CPU
-(660 files/s); with them 9.6 s wall, 7.4 s CPU (207 files/s): re-hashing the old files after their
-swap 3.1 s (once, from the page cache; a second time only if their ctime moved), 96 process
-enumerations 1.8 s (per batch of 64: descriptors before the swaps ~5 ms, descriptors after ~5 ms,
-descriptors and mappings ~60 ms), journal fsyncs 0.18 s, the rest metadata digests (xattrs, ACL).
-The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
+hashes cached; M3 Ultra, 3 rounds, load 1.5): before the safeguards 3.1–4.0 s wall, 2.1–2.7 s CPU
+(500–640 files/s); with them 9.1–9.8 s wall, 7.7–8.1 s CPU (204–220 files/s, about 3x): re-hashing
+each old file once after its swap 2.7 s (from the page cache; a second time only if its ctime
+moved), 96 process enumerations 2.8 s (per batch of 64: descriptors and mappings before the swaps
+and after them, ~60 ms each, descriptors alone in between, ~5 ms), journal fsyncs 0.16 s, the rest
+metadata digests (xattrs, ACL). Hashing to find duplicates, which a pass mostly spends its time on,
+is unchanged. The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
 
 Since the maintenance daemon (below) the roots also include the warm builds
 (`<home>/bases/*.warm`) and the user's own checkout (the jj workspace holding the repository, never its
