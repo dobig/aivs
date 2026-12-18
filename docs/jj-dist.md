@@ -771,7 +771,7 @@ macOS when the filesystem can clone, otherwise fuse; on Linux it means fuse. A r
 | workspace | `<home>/workspaces/<name>`: a plain directory, one `clonefile(2)` of the base directory (Linux: per-file FICLONE) | `<home>/mnt/<name>` on the FUSE mount |
 | creation | O(files), in the kernel | O(1) |
 | space | shared copy-on-write by APFS; a written file's blocks diverge | shared through the store |
-| daemon | none | yes (auto-started) |
+| daemon | maintenance daemon (dedup, warm), auto-started, background priority; nothing serves files | yes (auto-started), serves the mount |
 | `jj st` | jj's full scan (or Watchman with `fsmonitor.backend`); `tree_state` adopted from the base as in §1 | dirty set from the daemon |
 | `workspace run/shell` | in `<home>/workspaces/<name>`; **no stable path** | at `<mnt>/ws` (ns or pid mode) |
 | git worktree | yes; its index is built per clone (clones have their own inodes and ctimes) | yes; one index per base, hard-linked |
@@ -824,12 +824,13 @@ of one copy, so they share one set of blocks again. It never uses hard links, so
 file stay private (copy on write).
 
 ```
-jj aivs dedup [--dry-run] [--json] [--min-size 16K] [--quiet-period 30] [--include-busy] [--all]
-jj aivs dedup --watch [--quiet-period 30] [--min-size 16K]     # foreground; Ctrl-C stops
+jj aivs dedup [--dry-run] [--json] [--min-size 4K] [--quiet-period 30] [--grace 600] [--include-busy] [--all]
+jj aivs dedup --watch [--quiet-period 30] [--min-size 4K]      # foreground; Ctrl-C stops
+jj aivs dedup --recover [--restore ID]... [--discard ID]...    # the quarantine: list, resolve
 jj aivs gc [--no-dedup]                                         # reflink repos: runs dedup
 ```
 
-Defaults come from `aivs.dedup.min-size` and `aivs.dedup.quiet-period`. The output reports files
+Defaults come from `aivs.dedup.min-size`, `aivs.dedup.quiet-period` and `aivs.dedup.grace`. The output reports files
 scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files skipped, with reasons.
 `--dry-run` also lists the groups. `--json` is documented in docs/agent.md.
 
@@ -856,50 +857,199 @@ scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files ski
   process has its working directory (a `workspace run`/`shell`, an agent's shell or build). Files in
   those last three groups can still be the *source*. `--include-busy` drops the working-directory
   rule. The open-file rule always applies.
-* Sequence: `fclonefileat(src)` to `.aivs-dedup.<pid>.<n>` in `dst`'s directory, then check that
-  `dst` is still the inode, size, mtime and ctime that were hashed, then **compare clone and `dst`
-  byte for byte**. Then copy `dst`'s xattrs (exactly: the clone's own are removed first), ACL, uid/gid,
-  mode, atime and mtime, creation time and flags onto the clone, and check the result. Then re-stat
-  `dst` and `renamex_np(RENAME_SWAP)` the two atomically. Finally, check that the swapped-out old
-  file still has its hashed size and mtime (if not, swap back), and unlink it. Any failure leaves
-  `dst` unchanged and reports a reason.
+* Sequence (`dedup::replace_batch`, up to 64 files per batch; details and the safety argument
+  in **Safety** below): `fclonefileat(src)` into the quarantine directory
+  (`<home>/.aivs-dedup-quarantine/<id>`), check that `dst` is still the inode, size, mtime and ctime
+  that were hashed, **compare clone and `dst` byte for byte**, copy `dst`'s xattrs (exactly: the
+  clone's own are removed first), ACL, uid/gid, mode, atime and mtime, creation time and flags onto
+  the clone and check them; journal the batch (fsync); then per file re-check `dst` and
+  `renameatx_np(RENAME_SWAP)` the clone and `dst` (through directory fds). The old file is now in
+  quarantine; it is checked at once and again after one holder enumeration for the batch
+  (safeguard 1), and deleted only after the grace period (safeguard 2). Any failure leaves `dst`
+  unchanged and reports a reason.
 * What changes: the inode number and ctime of `dst`, and the mtime of its directory. jj's
   `tree_state` compares mtime and size, so `jj st` stays clean and fast. Git also compares inode and
   ctime, so `git status` re-reads the replaced tracked files once, finds them unchanged, prints the
   same output, and refreshes its index. Cargo compares mtimes, so builds stay fresh.
-* Concurrency: passes are serialized by `<home>/dedup.lock` (gc, manual run, watcher). SIGINT and
-  SIGTERM stop after the current replacement. A temporary clone left by a killed run is deleted by
-  the next pass once its pid is gone. It never matters for content: it is a clone, never the only
-  copy.
+* Concurrency: passes and quarantine sweeps are serialized by `<home>/dedup.lock` (gc, manual run,
+  watcher, `--recover`). SIGINT and SIGTERM stop after the current batch. A killed run is recovered
+  from the journal by the next pass or sweep (below). No temporary file is ever created next to a
+  user's file any more (earlier versions used `.aivs-dedup.<pid>.<n>` there and deleted such names
+  when their pid was gone; a user's own file of that name is now an ordinary file, never deleted).
+
+**Safety: what a process in the window can do, and what happens** (`src/dedup.rs`,
+`src/quarantine.rs`, `tests/reflink-dedup-safety.sh`)
+
+Before, a replacement checked the open files once per pass, swapped, compared the old file's size
+and mtime, and unlinked it at once: a process that opened `dst` after that check and before the swap
+wrote into an unlinked inode, and the write was lost from the path. Two safeguards close this.
+
+1. *After the swap* (safeguard 1). The old inode is now reachable only in the quarantine directory
+   and through file descriptors and mappings made before the swap; nobody can newly open it by its
+   path. Right after each swap its full metadata (size, mtime, mode, owner, flags, link count,
+   xattrs and ACL, digested) and its content hash are compared with what was checked: a write that
+   landed between the last check and the swap (also a same-size one with the mtime put back:
+   the rename changes the ctime, so only the hash can tell) is seen at once. Then one enumeration
+   for the batch (libproc: every vnode fd of every process with its open flags,
+   `PROC_PIDFDVNODEPATHINFO`, and every file mapping, `PROC_PIDREGIONPATHINFO2`) finds the holders;
+   then metadata and hash once more, to see writes by writers that were gone before the
+   enumeration. Changed, or held by a writer (an fd open for writing, or a mapping whose maximum
+   protection allows writing that is not copy-on-write: `VM_INHERIT_COPY` marks `MAP_PRIVATE`) →
+   the files are swapped back, if `dst` is still exactly the clone (same inode, metadata and ctime)
+   and nobody holds the clone (checked before the swap back and again after it). Read-only holders
+   (readers, `tail -f`, running executables, read-only or private mappings) don't stop a
+   replacement: they read identical bytes from the old inode, which stays in quarantine while they
+   hold it. A hard link made in the window raises the link count: swapped back, so the path and
+   the link stay one file.
+2. *Deferred deletion* (safeguard 2). The old file waits in quarantine. A sweep (the daemon every
+   2 s while the quarantine has entries; every `jj aivs dedup` before its pass) stats every entry;
+   once the grace period (`aivs.dedup.grace`, 600 s) is over it enumerates holders and deletes an
+   entry only if no process holds it (else the grace is extended and the log says so) and its
+   content hash and metadata are still the replaced ones. If it changed at any time (a writer that
+   safeguard 1 couldn't see, e.g. a process of another user): when `dst` is still exactly the clone,
+   the two are swapped back (the writer's data wins; the clone takes its place in quarantine for a
+   new grace period); when `dst` changed too, it is a **conflict**: nothing is overwritten, both
+   versions are kept, the log says so, and `jj aivs status`, `jj workspace list --aivs`,
+   `jj workspace list --json` (`dedup_quarantine`) and `maint.json` show it until
+   `jj aivs dedup --recover --restore ID` (exchange: the quarantined version goes to the path, what
+   was there takes its place in quarantine; again to swap back) or `--discard ID` resolves it.
+   Conflicts are never resolved automatically.
+3. *Journal and crashes.* `journal.jsonl` in the quarantine directory: every replacement is
+   recorded (`swapping`: both inodes, their metadata, the hash) and fsynced before its swap; later
+   states are appended (the last record of an id wins; compacted when mostly obsolete). After a
+   crash at any point the next pass or sweep finds: a file without a record (created, never
+   swapped: a clone) → deleted; a `swapping` record → the file in quarantine is the clone or the old
+   file, recognized by inode, and becomes a normal entry (ctimes unknown, so the hash decides);
+   a record whose file is the other side's inode (killed in the middle of a swap back) → sides
+   exchanged; a record without its file → dropped; files of another epoch (the journal was lost) →
+   orphans, listed, never deleted automatically. Paths are stored relative to their root (workspace,
+   base, warm build, checkout), so a moved repository keeps a valid journal.
+4. *Where.* The quarantine is `<home>/.aivs-dedup-quarantine` (inside `.jj`, so neither jj nor git
+   sees it; never a dedup root; a directory of that name is never entered by a scan). Clones are
+   made there and swapped across directories (same volume), so the old file never sits next to the
+   user's. A file on another volume than the aivs home is never replaced (`other_volume`; clones and
+   renames can't cross volumes, so nothing is ever copied or EXDEV-renamed): with the default layout
+   all roots are on one volume. Quarantined bytes still use space: the status shows how much; when
+   the volume has less than 2 GiB or 5 % free the grace period is cut to 60 s (holders and hashes
+   are still checked). `jj workspace forget` and `jj aivs base rm` drop the entries of the tree they
+   remove (or, while a pass holds the lock, the sweep does once they are unchanged).
+5. *Test hooks.* `AIVS_DEDUP_TEST_HOOK` pauses (`<stage>=wait:<dir>`), delays, or SIGKILLs a
+   replacement or a sweep at a named stage (`after_clone`, `before_check`, `before_swap`,
+   `after_swap`, `after_holder`, `sweep`, `before_restore`, `after_restore_swap`, `before_delete`),
+   or makes process inspection `blind` (as for processes of other users). Unset, it costs nothing.
+
+What is guaranteed now: a write through any file descriptor or mapping of a process that libproc can
+inspect (all processes of the user) is never lost: before the swap it is seen by the checks right
+after it, during the holder enumeration by the check after it, later the writer is a holder
+(swapped back) or the sweep restores it; only if the path was written too in that moment are both
+kept as a conflict (below). Metadata changes (chmod,
+chgrp, xattrs, ACLs, flags) count the same. A replaced file is never deleted while held or changed,
+never before the grace period, and never lost by a crash.
+
+What remains:
+* *Conflicts instead of one file*: a process that opens or maps the file in the instant before its
+  swap (after the batch's look at holders, i.e. within milliseconds), writes through that
+  descriptor or mapping *and* then writes to the path again, all before the holder check after the
+  swap (tens of milliseconds; up to ~0.5 s for the daemon at background priority on a loaded
+  machine): both versions are kept and reported (never lost, but no longer one file). The file must
+  have been unchanged for the quiet period (30 s) first. The stress oracle, which does exactly this
+  on purpose with a 0.2 s quiet period and widened windows, sees about one such conflict per 5–10
+  minutes; the content of every path still matched in every run since the fixes below.
+* *Processes that can't be inspected* (other users' processes without root; access through
+  `/.vol/<dev>/<ino>` or file descriptors passed between processes in a way the enumeration
+  misses): their writes are still caught by the sweep's hash (restored, or a conflict) as long as
+  they land before the grace period ends; a write that lands after the old file was deleted (the
+  writer kept an fd open longer than the grace period while staying invisible) is lost from the
+  path, as with any deleted file.
+* A shared mapping whose inheritance was changed to copy with `minherit` is taken for a private one.
+
+**Tests** (`tests/reflink-dedup-safety.sh`; `ONLY="1 2"` runs sections, `STRESS=1` the long stress):
+every window driven with the test hooks, each checking that the writer's data ends up at the path
+with the right metadata and that nothing is left behind:
+1. a writer opening `dst` right before the swap with `O_RDWR`, `O_WRONLY`, `O_APPEND`, `O_TRUNC`, or
+   a shared writable mapping, writing afterwards: swapped back, the write at the path;
+2. the same writer invisible (`blind`), and one opening the quarantined file after the holder check:
+   restored from quarantine by the next sweep;
+3. a same-size write with the mtime put back, after the swap (restored) and entirely inside the
+   window (seen by the hash right after the swap);
+4. a shared writable mapping made in the window, fd closed, written later;
+5. readers (fd, read-only mapping, `tail -f`, a running executable): replaced, read the same bytes,
+   kept in quarantine while they run, deleted after;
+6. a hard link made in the window: swapped back, path and link one file;
+7. chmod, chgrp, xattr set/removed, `nodump`, an ACL entry in the window, and the same through a
+   descriptor held from the window after the swap: the user's latest metadata at the path;
+8. `dst` moved away, deleted, replaced by an editor's save, a symlink or a directory, at two stages:
+   untouched, no clone or entry left;
+9. parent directory renamed or deleted, a workspace forgotten and a base removed mid-pass;
+10. a conflict (both versions changed): listed by `jj aivs status`, `jj workspace list --aivs`,
+    `jj workspace list --json`, `--recover`; `--restore` both ways, `--discard`;
+11. SIGKILL at every stage of a replacement and of a sweep (also of the daemon, restarted by the next
+    jj command): the right content, the restore done exactly once, nothing left;
+13. a full disk (200 MB APFS image filled with data, then metadata: `no_space`), the 60 s grace on a
+    nearly full volume, a read-only directory (`permission`), mode 0444, `uchg` (`flags`), a sticky
+    directory;
+14. a 255-byte name, NFC/NFD names, case, a user's `.aivs-dedup.123.4` file, a user's directory
+    named like the quarantine;
+15. a volume mounted inside a workspace, and a workspace root on another volume (`other_volume`);
+16. the daemon and manual passes racing while a workspace runs `git checkout` of 150 files back and
+    forth, an editor saves, 200 files are created and deleted in a loop, and jj snapshots;
+17. the stress oracle (`tests/dedup_stress.py`): 8 processes doing random operations on 48 files
+    (16 per workspace, contents from 6 templates, so mostly duplicates) — writes through descriptors
+    held up to 1.2 s (`O_RDWR`/`O_WRONLY`/`O_APPEND`/`O_TRUNC`), same-size writes with the mtime put
+    back, writes through shared mappings whose fd was closed, atomic saves, truncation, chmod, hard
+    links that come and go, rewrites to a template — against the daemon with a 0.2 s quiet period,
+    2 s grace and random delays of up to 25 ms before every swap; each path belongs to one process,
+    which knows what it must contain; after the daemon is idle and the quarantine empty, every
+    path's content and mode must match and no other file may exist. Plus `cargo test` units for the
+    batch path (writers, mappings, readers, undetected writes, conflicts and `--recover`, metadata
+    before and after the swap, removed workspaces, editor saves, journal recovery).
+
+The stress oracle found five real bugs before it passed: the swap back of a file changed right
+around its swap waited for the whole batch and the holder enumeration (~1.5 s under load), so a
+write to the path in the meantime made a conflict; a restore enumerated holders *before* its swap
+(~0.15 s), so a write to the path then went into quarantine under a stale baseline and could later
+be overwritten; the baseline of a quarantined file was taken after the swap (a change already
+in it was invisible to quick sweeps); a look at holders right before the swaps that skipped
+mappings (for speed) missed a mapping made since the pass started; and checking each file right
+after its own swap delayed the following swaps, and the holder check, by seconds under load.
+
+**Cost** (`bench/dedup-cost.sh`, one pass replacing 2,000 duplicate files of 4 KiB–16 MiB, 5.7 GB,
+hashes cached; M3 Ultra, 3 rounds, load 1.5): before the safeguards 3.1–4.0 s wall, 2.1–2.7 s CPU
+(500–640 files/s); with them 9.1–9.8 s wall, 7.7–8.1 s CPU (204–220 files/s, about 3x): re-hashing
+each old file once after its swap 2.7 s (from the page cache; a second time only if its ctime
+moved), 96 process enumerations 2.8 s (per batch of 64: descriptors and mappings before the swaps
+and after them, ~60 ms each, descriptors alone in between, ~5 ms), journal fsyncs 0.16 s, the rest
+metadata digests (xattrs, ACL). Hashing to find duplicates, which a pass mostly spends its time on,
+is unchanged. In the daemon flow (`bench/reflink-auto.sh default`, as in the table of the maintenance daemon
+below; load 4 at the start): caught up 405 s after the last build (353 s / 455 s before), the
+daemon's own CPU time 4 min 44 s (3 min 22 s before), 3,389 files replaced, none swapped back, no
+conflict; the quarantine peaked at 4.2 GB, still held when the daemon caught up (`df`: +6.7 GB then
+instead of +2.45 GB, until the grace period ends 10 minutes after each replacement). Builds,
+binaries, `jj st` and `git status` afterwards as before. The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
+
+Since the maintenance daemon (below) the roots also include the warm builds
+(`<home>/bases/*.warm`) and the user's own checkout (the jj workspace holding the repository, never its
+`.jj` or `.git`), and the default minimum size is 4 KiB, APFS's block size (a smaller file can't
+share less than one block).
 
 **`--watch`** (`src/dedupwatch.rs`): an FSEvents stream (CoreServices through FFI, file-level
 events, 0.5 s latency; no extra crate) on the aivs home and the workspace directory. Each path is
 debounced by the quiet period, then the normal pass runs on that path's size group only, using an
 in-memory index of candidates by size. An idle watcher costs nothing. Files skipped as open, busy or
 not yet quiet are retried. New and removed workspaces are picked up. Dropped events
-(`MustScanSubDirs`, `UserDropped`, `KernelDropped`) trigger a full rescan. To keep it running in the
-background:
-
-```
-nohup jj aivs dedup --watch > .jj/aivs/dedup-watch.log 2>&1 &      # stop: kill -INT <pid>
-```
-
-(or a launchd agent with `ProgramArguments = [jj, -R, <repo>, aivs, dedup, --watch]` and `KeepAlive`).
+(`MustScanSubDirs`, `UserDropped`, `KernelDropped`) trigger a full rescan. It prints `idle` when it
+has caught up. The maintenance daemon runs the same watcher in the background, so `--watch` is only
+needed with the daemon turned off.
 
 **Limits**
 
-* The space is used twice until a pass runs. Without `--watch`, that is until the next
-  `jj aivs dedup`/`gc`.
-* Open-fd risk, narrowed but not zero: a process that opens `dst` for writing *after* the open-file
-  check and before the swap (a window of milliseconds per file) writes into the old inode, which is
-  then unlinked, so that write is lost from the path. The mtime re-check after the swap catches writes
-  that land before the check. A file has to be quiet for the whole quiet period first. Writable
-  memory mappings are not inspected. Processes of other users can't be inspected without root.
+* The space is used twice until a pass runs: with the daemon, until the files have been quiet for
+  the quiet period (and the workspace idle, see below).
+* Writes in the window of a replacement: see **Safety** above (what is guaranteed, what remains).
 * Busy detection is by working directory, so it covers `jj workspace run/shell` and agents started in
   the workspace. A process that works in a workspace from elsewhere is caught only by the open-file
   check.
-* Small files (< `--min-size`) are skipped: each costs a clone, a compare and a rename to save at most
-  a few blocks.
+* Small files (< `--min-size`, default 4 KiB) are skipped: they can't share less than a block.
 * `bytes_reclaimed` is an estimate: it counts copies all of whose files were replaced. Blocks that
   are also shared with something outside the scan (the original checkout, or a file in another
   directory) are not freed.
@@ -951,7 +1101,7 @@ rustc 1.100.1; 5,275 files, 2.98 GB per `target/`; compared file by file)
 | binaries | build scripts 47 / 52; `aivs` 0 / 2 (2 × 168 MB) | the debug map (`OSO`) names objects by absolute path. The incremental crate's objects also get a new random suffix per compile session |
 | objects | 1,028 / 1,030 named the same; 256 (64 MB) named differently | names: the incremental session suffix. The 2 that differ are C objects from `cc` (mimalloc) |
 | incremental cache | 0 / 279 (121 MB) | session directories and file names are random per session; 53 % of the content is identical |
-| dep-info (`.d`) | 0 / 465 (2.5 MB) | absolute paths; almost all below dedup's 16 KiB minimum |
+| dep-info (`.d`) | 0 / 465 (2.5 MB) | absolute paths; almost all below dedup's minimum (16 KiB then, 4 KiB now) |
 | `.fingerprint`, `-C metadata`, file names | identical | cargo hashes path packages relative to the workspace root |
 
 **What works, and what doesn't**
@@ -1051,7 +1201,9 @@ rustc 1.100.1; 5,275 files, 2.98 GB per `target/`; compared file by file)
     records that, and only these commands set it. `jj aivs snapshot <ws>`, `jj workspace add --from` and bases made
     by an older aivs are untrusted.
   * `jj aivs warm [--base <name>] [--tests] [-- <cargo args>]` (or `jj aivs init --warm`) gives a
-    trusted base its dependency builds. It clones the base's files to `<home>/tmp/warm-<pid>/<name>`
+    trusted base its dependency builds. The maintenance daemon (below) does this by itself whenever a
+    trusted base with a `Cargo.toml` has no warm build or a stale one; the command is for doing it by
+    hand (or with other cargo arguments, which the daemon then keeps). It clones the base's files to `<home>/tmp/warm-<pid>/<name>`
     (without `target/`), runs `cargo build` (with `--tests` also `cargo test --no-run`) there through
     the wrapper, and keeps the unit directories that hold a record in `<home>/bases/<name>.warm/`,
     replacing the previous ones atomically. Its outputs always go to that clone's `target/`
@@ -1140,7 +1292,7 @@ Two workspaces with no `target/` in the base, `cargo build` in a1 then a2, then 
 
 What dedup can't share after remapping (per workspace): the `aivs` binary (168 MB, the incremental
 crate's binary; its two copies within a workspace do dedup), about 57 MB of incremental cache, and
-files below 16 KiB. By content, 86.6 % of `target/` is identical between the workspaces, against
+files below 16 KiB (the minimum then). By content, 86.6 % of `target/` is identical between the workspaces, against
 1.38 of 2.98 GB before.
 
 The base's `target/` built in the main checkout (42–48 s); then both workspaces make the same
@@ -1279,6 +1431,142 @@ workspace path"), and was never reused.
   write `<home>`, the toolchain or `$CARGO_HOME` (see Trust above).
 * Linux: the wrapper works for the reflink backend (btrfs/XFS), minus the Apple link arguments; not
   run there. The FUSE backend (stable path `<mnt>/ws`) doesn't need it and is unchanged.
+
+### Maintenance daemon: dedup and warm without commands
+
+With the reflink backend nothing serves the workspaces, so before this nothing shared the blocks of
+files written after a workspace was created unless someone ran `jj aivs dedup`, and a workspace
+reused dependency builds only after someone ran `jj aivs warm`. Now the default on macOS needs only
+`jj aivs init` and `jj workspace add`: a maintenance daemon (`src/maint.rs`) does both in the
+background.
+
+**Lifetime.** Every jj command in a repository with `aivs.backend = "reflink"` (and `jj aivs init`)
+makes sure that exactly one daemon runs for the aivs home, the same way as the FUSE daemon: one
+non-blocking `flock` on `<home>/maint.lock` tells whether one runs (the cost per command), starters
+serialize on `<home>/maint-start.lock` and check again, and a daemon that finds the lock held exits
+at once. A command whose settings (`aivs.auto.*`, `aivs.dedup.*`) or aivs binary differ from the
+running daemon's replaces it; with `aivs.auto.dedup = false` and `aivs.auto.warm = false` it stops
+it. The daemon detaches (`setsid`, cwd `/`, so it never makes a workspace look busy), stops on
+SIGTERM/SIGINT and by itself once the aivs home or the repository is gone (it never recreates
+them), and the next command starts it again after a crash or a reboot. No launchd agent is
+installed. `jj aivs status` and `jj workspace list --aivs` show it; `<home>/maint.json` holds its
+state for scripts (`caught_up`, `pending`, `retry`, `blocked`, totals, warm state per base,
+`quarantine_files`/`quarantine_bytes`/`quarantine_conflicts`; `caught_up` is not reported in the
+1.5 s after a warm build finishes, before its files reach the watcher), and
+`<home>/maint.log` its log (cargo's output of a warm in `<home>/warm-<base>.log`).
+
+**Priority.** The daemon puts itself in the Darwin background band (`setpriority(PRIO_DARWIN_PROCESS,
+0, PRIO_DARWIN_BG)`, what `taskpolicy -b` does: lowest CPU priority, efficiency cores, throttled
+disk I/O) plus `nice 19` and `setiopolicy_np(IOPOL_THROTTLE)`. The cargo build of a warm inherits
+that (its rustc processes run in the background band too), runs in its own process group, and is
+**paused** (SIGSTOP) while a build tool (`cargo`, `rustc`, a linker or C compiler, a build script)
+runs with its working directory in a workspace or the checkout, or while files there change; it
+continues (SIGCONT) when they have been quiet for 5 s. So a warm uses only idle time. A pause lasts
+at most 10 s, then the warm build runs for at least 3 s: a paused cargo can hold a lock (cargo's
+package cache) that the very builds it yields to wait for, which deadlocked a test run once. (Pausing on
+file activity alone was not enough: a long single-crate compile writes nothing for tens of seconds.)
+
+**Dedup** (`aivs.auto.dedup`, default on): the watcher of `jj aivs dedup --watch` over the bases,
+the warm builds, the workspaces and the user's checkout, with every safety check of a dedup pass
+(above: quiet period, byte comparison, metadata copied and checked, atomic swap, open files, hard
+links, flags, `.jj`/`.git` never touched). A full pass at the start, then each changed file once it
+has been quiet for `aivs.dedup.quiet-period` (30 s), a full rescan when FSEvents drops events and
+every `aivs.auto.rescan-interval` (1 h). A root that appears (a new workspace, a warm build renamed
+into place) is deduplicated as a whole. One difference from a manual pass: a workspace (or the
+checkout) where some process has its working directory is not "busy" once no file in it changed for
+the quiet period, so an agent idling in its shell, or the user's terminal in the checkout, doesn't
+keep it at two copies forever; while files change there, it stays busy (its files only serve as
+sources). `jj aivs dedup` still works next to the daemon: passes are serialized by
+`<home>/dedup.lock`, and it says when it waits for the daemon's pass.
+
+**Warm** (`aivs.auto.warm`, default on; needs `aivs.cargo.reuse`): every trusted base with a
+`Cargo.toml` is warmed (as `jj aivs warm`, same trust rules, same command it was last warmed with)
+when its warm build is missing or was made from other inputs: the base itself (re-imported), its
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain{,.toml}` and `.cargo/config{,.toml}`, `rustc -vV` in the
+base (so a toolchain update, checked every 10 min), and the wrapper's key version. The inputs are
+recorded in `<warm dir>/.aivs-warm.json` (also by a manual `jj aivs warm`). A failed warm is retried
+when the inputs change, or after an hour. Builds started before a warm finishes compile as usual;
+their dependency outputs are byte-identical to the warm build's (remapped), so dedup then shares
+them. Untrusted bases are never warmed.
+
+**What is guaranteed, and what is not**
+
+* Identical files of at least 4 KiB in the checkout, the bases, the warm builds and the workspaces
+  end up stored once, after they have been unchanged for the quiet period and their workspace is
+  not being written to (and, for a file the daemon missed, at the latest at the hourly rescan).
+  `tests/reflink-auto.sh` checks this with an independent F_LOG2PHYS_EXT scan.
+* Never shared: files below 4 KiB, files with several hard links (cargo hard-links the binaries of
+  workspace crates; rustc hard-links incremental work products), files open in a process when a pass
+  looks, `.jj` and `.git`, compressed/immutable/append-only files. Content that differs is not shared
+  either: the incremental caches and binaries of workspace crates differ per workspace (see the
+  limits of path-independent builds).
+* Residual risks are those of dedup (above, **Safety**: conflicts kept when a file is written
+  through an old descriptor and through its path within ~0.1 s of its replacement; processes that
+  can't be inspected and write after the grace period) and of reuse (a proc macro reading
+  undeclared inputs). The daemon adds no new kind: it runs the same passes, more often, and sweeps
+  the quarantine every 2 s while it has entries.
+* Linux: no daemon (dedup is macOS-only; the FUSE backend is unchanged).
+
+**Test** (`tests/reflink-auto.sh`, 30 checks; quiet period 2 s, nothing else configured): a project
+with two git dependencies, built in the main checkout; then only `jj aivs init`, `jj workspace add`
+×3, `cargo build` (two workspaces at once with the same dependency change and edit, one from
+`cargo clean`) and `jj st`. Once `maint.json` says caught up: the base was warmed automatically, the
+daemon replaced duplicates, every group of identical files (>= 4 KiB) across checkout, bases, warm
+build and workspaces shares one extent list (checked by `tests/shared_blocks.py` with
+`F_LOG2PHYS_EXT`, not by aivs), `jj st` and `git status` are unchanged, every rebuild is a no-op and
+the binaries print what they should, the main checkout's files are unchanged, and a new workspace
+reuses the warm build. Also: background priority (nice 19, background band), `jj aivs dedup` next to
+the daemon has nothing left to replace, a `kill -9`ed daemon is replaced by the next `jj st`, 8
+concurrent `jj st` with the daemon stopped start exactly one, `aivs.auto.dedup/warm = false` stop it
+and nothing starts it again, dedup-only, a settings change restarts it, and it stops when the
+repository is moved away. `tests/reflink-dedup.sh` now waits for the watcher's own `watching` and
+`idle` messages instead of fixed sleeps (its `--watch` checks failed under load before), and checks
+that a root renamed into place is deduplicated.
+
+**Measurements** (M3 Ultra, 28 cores, macOS 26, APFS; `bench/reflink-auto.sh <mode>`, this
+repository at `7dbe92f`, debug profile; other jobs shared the machine: load average 3–8 at the start
+of each run, up to 26 while a warm build ran, and other processes wrote to the volume, so `df` deltas
+are ±0.5 GB and times ±10 s; two rounds per mode). The main checkout's `target/` is built; then
+`jj aivs init`, `jj workspace add` a1 a2 a3, and: B, `cargo build` in all three at once (a no-op: 1.0–
+1.3 s each); C, at once, a1 and a2 make the same dependency change (a `serde_json` feature: 5
+packages including jj-lib and jj-cli) while a3 runs `cargo clean` and builds from scratch; D, one
+edit of the `aivs` crate in each (1.3–2.0 s). *default* = nothing configured; *daemon off* =
+`aivs.auto.dedup = aivs.auto.warm = false` (the behaviour before the daemon).
+
+| | default (daemon) | daemon off |
+|---|---|---|
+| C: a3 from clean / a1, a2 dependency change (at once) | 43.9 / 51.0 s; 39.4 / 44.0 s | 38.0 / 44.5 s; 50.4 / 55.7 s |
+| disk after the builds (`df`, all three) | +4.3 GB | +4.3 GB |
+| daemon caught up (dedup done, base warmed) | 353 s / 455 s after the last build | – |
+| disk then | **+2.45 GB, including the 2.4 GB warm build** | +4.3 GB (stays) |
+| files replaced by the daemon | 3,389 (~4.2 GB of duplicates) | – |
+| of the workspaces' 10.2 GB (logical), stored only once | **352 MiB** | 3,758 MiB |
+| E: a new workspace a4, `cargo clean` + build afterwards | 23.9 s / 37.4 s, **+0.3 GB** (reused from the warm build) | 34.7 s / 33.2 s, +2.7 GB |
+| afterwards: rebuilds, binaries, `jj st`, `git status` | no-op, run, only the edits | same |
+
+What the 352 MiB are (`bench/unshared.py`: files whose extent list no other file has): 184 MiB of
+hard-linked files (the incremental `aivs` binary, which cargo hard-links into `target/debug/`, and
+rustc's hard-linked incremental work products: never replaced; 61 MiB of them happen to be
+identical), 154 MiB of incremental cache (different per workspace), 12 MiB of dependency outputs
+that differ by content (one proc-macro dylib, `pest_derive`, 4.6 MiB; mimalloc's C objects, which
+`cc` builds without the remap; dep-info files and the wrapper's records, which name the workspace), 1.5 MiB of files
+below 4 KiB. Everything else, including a3's from-scratch build of 404 dependency units (it ran
+before the warm build finished, so it compiled them itself), shares blocks with one copy.
+
+How long: the warm build dominates. At background priority, paused while the workspaces built, it
+took 367 s and 462 s (74 s in the foreground). Dedup alone (`aivs.cargo.reuse = false`, so no warm)
+caught up 134 s after the last build: 30 s quiet period, then hashing about 5 GB at throttled I/O.
+The `df` timeline of a default run: +4.3 GB after C; +3.2 GB 40 s later (the workspaces' identical
+dependency changes shared); back up to +5.0 GB while the warm build wrote its 2.4 GB; +2.45 GB once
+it finished and dedup collapsed a3's copy onto it. The daemon's own CPU time over a run was 3 min 22 s
+(hashing and comparing), on efficiency cores.
+
+Impact on builds: with the warm build paused while a build tool runs in a workspace, phase C took
+44–51 s with the daemon and 45–56 s without, the same within this machine's noise. Before the pause
+existed (first round, warm build at background priority but running), C took 63.7 s against 48.0 s
+without the daemon: the background band alone was not enough on a 28-core machine running three
+builds. Lowering `--min-size` from 16 KiB to 4 KiB added 1,919 candidates (+12.5 %, 17 MiB) here and
+made a cached full pass 504 ms instead of 375 ms.
 
 ### macFUSE (optional): untested
 

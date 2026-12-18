@@ -60,7 +60,8 @@ ln -s "$here/target/release/aivs" "$W/bin/jj"
 export PATH=$W/bin:$PATH JJ_CONFIG=$W/jjconfig.toml AIVS_AGENT=0 CARGO_HOME=$W/cargo-home AIVS_RUSTC_DEBUG=1
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_INCREMENTAL DEP_VAL DEP_MODE
 export CARGO_TERM_COLOR=never
-printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n' > "$JJ_CONFIG"
+# The maintenance daemon is off here: the scenarios warm and dedup explicitly (tests/reflink-auto.sh covers it).
+printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n[aivs.auto]\ndedup = false\nwarm = false\n' > "$JJ_CONFIG"
 mkdir -p "$CARGO_HOME"
 printf '[source.crates-io]\nreplace-with = "vendored"\n[source.vendored]\ndirectory = "%s"\n' "$VENDOR" > "$CARGO_HOME/config.toml"
 pass=0; fail=0
@@ -480,5 +481,6 @@ check "verify" "cd $R && jj aivs verify"
 check "main checkout clean" "cd $R && jj st | grep -q 'no changes' && [ -z \"\$(git status --porcelain)\" ]"
 
 echo "reflink cargo concurrent: $pass passed, $fail failed ($((SECONDS - T0)) s; load: $(sysctl -n vm.loadavg 2>/dev/null))"
+pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 if [ $fail != 0 ]; then echo "logs: $W/logs"; elif [ -z "${KEEP:-}" ]; then rm -rf "$W"; fi
 [ $fail = 0 ]

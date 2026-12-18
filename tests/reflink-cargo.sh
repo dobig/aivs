@@ -13,7 +13,8 @@ rm -rf "$W"; mkdir -p "$W/bin"; W=$(cd "$W" && pwd -P)
 ln -s "$BIN" "$W/bin/jj"
 export PATH=$W/bin:$PATH JJ_CONFIG=$W/jjconfig.toml AIVS_AGENT=0 CARGO_HOME=$W/cargo-home AIVS_RUSTC_DEBUG=1
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_RUSTC_WRAPPER
-printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n' > "$JJ_CONFIG"
+# The maintenance daemon is off here: this suite checks reuse decisions step by step (tests/reflink-auto.sh covers it).
+printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n[aivs.auto]\ndedup = false\nwarm = false\n' > "$JJ_CONFIG"
 pass=0; fail=0
 check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 gitc() { git -c user.name=t -c user.email=t@t "$@"; }
@@ -295,5 +296,6 @@ check "main checkout still clean" "cd $R && jj st | grep -q 'no changes' && [ -z
 check "verify" "jj aivs verify"
 
 echo "reflink cargo: $pass passed, $fail failed"
+pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 [ -z "${KEEP:-}" ] && rm -rf "$W"
 [ $fail = 0 ]

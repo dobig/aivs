@@ -374,7 +374,7 @@ pub(crate) struct DedupArgs {
     /// Only report what would be replaced (groups, bytes reclaimable)
     #[arg(long)]
     dry_run: bool,
-    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 16K)
+    /// Ignore files smaller than this, e.g. 64K (default: `aivs.dedup.min-size`, else 4K)
     #[arg(long, value_name = "SIZE")]
     min_size: Option<String>,
     /// Leave files whose data or metadata changed within this many seconds alone
@@ -392,6 +392,21 @@ pub(crate) struct DedupArgs {
     /// List every replaced group (default: the 20 largest)
     #[arg(long)]
     all: bool,
+    /// Keep replaced files in quarantine at least this many seconds before deleting them
+    /// (default: `aivs.dedup.grace`, else 600)
+    #[arg(long, value_name = "SECONDS")]
+    grace: Option<f64>,
+    /// List the quarantine (replaced files waiting for their grace period, conflicts, orphans);
+    /// with --restore/--discard, resolve entries. Nothing else is done.
+    #[arg(long)]
+    recover: bool,
+    /// With --recover: put the quarantined version of entry ID back at its path (what is at the
+    /// path takes its place in quarantine; nothing is overwritten)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    restore: Vec<String>,
+    /// With --recover: delete the quarantined file of entry ID (or an orphan's name)
+    #[arg(long, value_name = "ID", requires = "recover")]
+    discard: Vec<String>,
     #[command(flatten)]
     loc: LocArgs,
 }
@@ -563,6 +578,19 @@ pub(crate) fn repo_path(helper: &CommandHelper) -> Option<PathBuf> {
     helper.workspace_loader().ok().map(|l| l.repo_path().to_path_buf())
 }
 
+/// The user's own checkout: the jj workspace that holds the repository (`<checkout>/.jj/repo`),
+/// unless it is an aivs workspace. Every aivs workspace's `.jj/repo` points there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub(crate) fn checkout_of(helper: &CommandHelper) -> Option<PathBuf> {
+    let repo = repo_path(helper)?;
+    let c = repo.parent()?.parent()?.to_path_buf();
+    let wc = c.join(".jj/working_copy");
+    if !wc.is_dir() || std::fs::read_to_string(wc.join("type")).is_ok_and(|t| t.trim() == wc::NAME) {
+        return None;
+    }
+    Some(c)
+}
+
 pub(crate) fn enabled(helper: &CommandHelper) -> bool {
     helper.settings().get_bool("aivs.enabled").unwrap_or(false)
 }
@@ -668,6 +696,9 @@ async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_
     }
     if r.is_ok() && enabled(helper) {
         auto_prune(ui, helper).await;
+    }
+    if enabled(helper) {
+        auto_maint(ui, helper);
     }
     match r {
         Err(e) if agent::json_errors() => Err(agent::report_error(e, helper)),
@@ -801,6 +832,92 @@ pub(crate) async fn recover_stale(ui: &mut Ui, helper: &CommandHelper) -> Result
         "ms": t0.elapsed().as_millis() as u64,
     }));
     Ok(())
+}
+
+/// Reflink (macOS): the maintenance daemon's settings (`aivs.auto.*`, `aivs.dedup.*`, maint.rs).
+#[cfg(target_os = "macos")]
+pub(crate) fn maint_config(helper: &CommandHelper, loc: &Loc) -> crate::maint::Config {
+    let s = helper.settings();
+    let quiet = s
+        .get::<f64>("aivs.dedup.quiet-period")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.quiet-period").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::dedup::DEFAULT_QUIET, std::time::Duration::from_secs_f64);
+    let min_size = s
+        .get_string("aivs.dedup.min-size")
+        .ok()
+        .and_then(|m| oplog::parse_size(&m))
+        .or_else(|| s.get_int("aivs.dedup.min-size").ok().map(|v| v.max(1) as u64))
+        .unwrap_or(crate::dedup::DEFAULT_MIN_SIZE)
+        .max(1);
+    let rescan = s.get_int("aivs.auto.rescan-interval").ok().map_or(3600, |v| v.max(60) as u64);
+    let grace = dedup_grace(s);
+    crate::maint::Config {
+        dedup: s.get_bool("aivs.auto.dedup").unwrap_or(true),
+        warm: loc.cargo.reuse && s.get_bool("aivs.auto.warm").unwrap_or(true),
+        quiet,
+        min_size,
+        rescan: std::time::Duration::from_secs(rescan),
+        grace,
+    }
+}
+
+/// `aivs.dedup.grace` (seconds), else 600.
+#[cfg(target_os = "macos")]
+fn dedup_grace(s: &jj_lib::settings::UserSettings) -> std::time::Duration {
+    s.get::<f64>("aivs.dedup.grace")
+        .ok()
+        .or_else(|| s.get_int("aivs.dedup.grace").ok().map(|v| v as f64))
+        .filter(|q| *q >= 0.0 && q.is_finite())
+        .map_or(crate::quarantine::DEFAULT_GRACE, std::time::Duration::from_secs_f64)
+}
+
+/// After any command in a reflink repository: make sure its maintenance daemon runs (or is
+/// stopped, if `aivs.auto.*` turned it off). Costs one `flock` attempt when it runs.
+fn auto_maint(ui: &Ui, helper: &CommandHelper) {
+    if helper.settings().get_string("aivs.backend").ok().as_deref() != Some("reflink") {
+        return;
+    }
+    // `jj config set` (also run by `jj aivs init` while it sets the repository up).
+    if helper.matches().subcommand_name() == Some("config") {
+        return;
+    }
+    if let Ok(loc) = loc(helper, &LocArgs::default()) {
+        ensure_maint(ui, helper, &loc);
+    }
+}
+
+/// Start (or restart, or stop) the maintenance daemon for `loc` as the settings say. Failures are
+/// warnings: they never fail the command.
+pub(crate) fn ensure_maint(ui: &Ui, helper: &CommandHelper, loc: &Loc) {
+    #[cfg(target_os = "macos")]
+    {
+        if loc.backend != ops::Backend::Reflink {
+            return;
+        }
+        let Some(repo) = repo_path(helper) else { return };
+        let checkout = checkout_of(helper);
+        let cfg = maint_config(helper, loc);
+        let p = crate::maint::Paths { home: &loc.home, mnt: &loc.mnt, repo: &repo, checkout: checkout.as_deref() };
+        match crate::maint::ensure(&p, &cfg) {
+            Ok(crate::maint::Ensured::Started(pid) | crate::maint::Ensured::Restarted(pid)) if !agent::agent() => {
+                let what: Vec<&str> = [(cfg.dedup, "dedup"), (cfg.warm, "warm")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                let _ = writeln!(
+                    ui.status(),
+                    "Started the aivs maintenance daemon (pid {pid}: {}, background priority; log {})",
+                    what.join(" + "),
+                    loc.home.join(crate::maint::LOG).display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = writeln!(ui.warning_default(), "aivs maintenance daemon: {e:#}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (ui, helper, loc);
 }
 
 /// Size policy of the operation log (`aivs.op-log.*`, see oplog.rs).
@@ -1524,14 +1641,33 @@ async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, 
 async fn workspace_list_aivs(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
     let loc = loc(helper, &LocArgs::default())?;
     let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-    print_status(ui, &loc, wsc.as_ref())
+    #[cfg(target_os = "macos")]
+    let m = Some(maint_config(helper, &loc));
+    #[cfg(not(target_os = "macos"))]
+    let m: Option<MaintCfg> = None;
+    print_status(ui, &loc, wsc.as_ref(), m.as_ref())
 }
 
-fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>) -> Result<(), CommandError> {
+#[cfg(target_os = "macos")]
+type MaintCfg = crate::maint::Config;
+#[cfg(not(target_os = "macos"))]
+type MaintCfg = ();
+
+fn print_status(ui: &mut Ui, loc: &Loc, wsc: Option<&WorkspaceCommandHelper>, maint: Option<&MaintCfg>) -> Result<(), CommandError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = maint;
     let mut out = ui.stdout();
     writeln!(out, "home:   {}", loc.home.display())?;
     if loc.backend == ops::Backend::Reflink {
-        writeln!(out, "backend: reflink (no daemon); workspaces in {}", loc.mnt.display())?;
+        writeln!(out, "backend: reflink; workspaces in {}", loc.mnt.display())?;
+        #[cfg(target_os = "macos")]
+        if let Some(c) = maint {
+            writeln!(out, "daemon: {}", crate::maint::describe(&loc.home, c))?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = crate::quarantine::describe(&loc.home) {
+            writeln!(out, "dedup quarantine: {d}")?;
+        }
     }
     let (mounted, daemon) = match loc.backend {
         ops::Backend::Fuse => (ops::is_mounted(&loc.mnt), ctl::ping(&loc.home)),
@@ -1737,6 +1873,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     writeln!(ui.warning_default(), "--warm applies to the reflink backend only")?;
                 }
             }
+            // Reflink: dedup and warm from now on, in the background (maint.rs).
+            ensure_maint(ui, helper, &loc);
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
         AivsCmd::Import { base: bname, dir, consume, no_jj, trust, jj: _, loc: la } => {
@@ -1821,7 +1959,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
         AivsCmd::Status { loc: la } => {
             let loc = loc(helper, &la)?;
             let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
-            print_status(ui, &loc, wsc.as_ref())?;
+            #[cfg(target_os = "macos")]
+            let m = Some(maint_config(helper, &loc));
+            #[cfg(not(target_os = "macos"))]
+            let m: Option<MaintCfg> = None;
+            print_status(ui, &loc, wsc.as_ref(), m.as_ref())?;
         }
         AivsCmd::New { ws: w, base: b, loc: la } => {
             let loc = loc(helper, &la)?;
@@ -2031,6 +2173,11 @@ fn dedup_opts(helper: &CommandHelper, a: &DedupArgs) -> Result<crate::dedup::Opt
         }
         o.quiet = std::time::Duration::from_secs_f64(q);
     }
+    o.grace = match a.grace {
+        Some(g) if g >= 0.0 && g.is_finite() => std::time::Duration::from_secs_f64(g),
+        Some(g) => return Err(user_error(format!("bad grace period {g}"))),
+        None => dedup_grace(s),
+    };
     Ok(o)
 }
 
@@ -2048,24 +2195,84 @@ fn dedup_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs, from
     #[cfg(target_os = "macos")]
     {
         let opts = dedup_opts(helper, a)?;
+        if a.recover {
+            return recover_cmd(ui, helper, loc, a);
+        }
         crate::dedup::install_signal_handlers();
         if a.watch {
             if a.dry_run {
                 return Err(user_error("--watch and --dry-run don't go together"));
             }
             ui.finalize_pager();
-            return crate::dedupwatch::watch(&loc.home, &loc.mnt, &opts).map_err(ae);
+            return crate::dedupwatch::watch(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae);
         }
-        let r = crate::dedup::run(&loc.home, &loc.mnt, &opts).map_err(ae)?;
+        let r = crate::dedup::run(&loc.home, &loc.mnt, checkout_of(helper).as_deref(), &opts).map_err(ae)?;
         if agent::json() && !from_gc {
             let mut v = serde_json::to_value(&r).map_err(|e| user_error(e.to_string()))?;
             v["min_size"] = opts.min_size.into();
             v["quiet_period"] = opts.quiet.as_secs_f64().into();
+            v["grace"] = opts.grace.as_secs_f64().into();
             return agent::print_json(ui, &v);
         }
         print_dedup_report(ui, &r, &opts, a.all)?;
         Ok(())
     }
+}
+
+/// `jj aivs dedup --recover [--restore ID]... [--discard ID]...`
+#[cfg(target_os = "macos")]
+fn recover_cmd(ui: &mut Ui, helper: &CommandHelper, loc: &Loc, a: &DedupArgs) -> Result<(), CommandError> {
+    let _l = crate::dedup::lock(&loc.home).map_err(ae)?;
+    let checkout = checkout_of(helper);
+    let roots = crate::dedup::roots(&loc.home, &loc.mnt, checkout.as_deref());
+    let mut q = crate::quarantine::Quarantine::open(&loc.home).map_err(ae)?;
+    let ctx = crate::quarantine::Ctx { home: &loc.home, mnt: &loc.mnt, roots: &roots };
+    let mut done = vec![];
+    for id in &a.restore {
+        done.push(q.restore_cmd(id, &ctx).map_err(ae)?);
+    }
+    for id in &a.discard {
+        done.push(q.discard(id).map_err(ae)?);
+    }
+    let entries: Vec<&crate::quarantine::Entry> = q.entries.values().collect();
+    if agent::json() {
+        let v = serde_json::json!({
+            "done": done,
+            "entries": entries.iter().map(|e| serde_json::json!({
+                "id": e.id, "path": e.dst, "quarantined": q.path(&e.id), "state": e.state, "size": e.q.meta.size,
+                "since_ms": e.since_ms, "note": e.note,
+            })).collect::<Vec<_>>(),
+            "orphans": q.orphans.iter().map(|o| q.path(o)).collect::<Vec<_>>(),
+            "summary": q.summary(),
+        });
+        return agent::print_json(ui, &v);
+    }
+    let mut out = ui.stdout();
+    for d in &done {
+        writeln!(out, "{d}")?;
+    }
+    if entries.is_empty() && q.orphans.is_empty() {
+        writeln!(out, "The dedup quarantine ({}) is empty.", q.dir.display())?;
+        return Ok(());
+    }
+    let now = crate::quarantine::now_ms();
+    for e in &entries {
+        writeln!(
+            out,
+            "{} {:<8} {} ({}, {} s ago){}",
+            e.id,
+            e.state,
+            e.dst.display(),
+            ops::human(e.q.meta.size),
+            now.saturating_sub(e.since_ms) / 1000,
+            if e.note.is_empty() { String::new() } else { format!(": {}", e.note) }
+        )?;
+    }
+    for o in &q.orphans {
+        writeln!(out, "{o} orphan   {} (no journal record: origin unknown)", q.path(o).display())?;
+    }
+    writeln!(out, "Quarantined files are in {}. `--restore ID` puts one back at its path (what is there takes its place), `--discard ID` deletes it.", q.dir.display())?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2110,6 +2317,23 @@ fn print_dedup_report(ui: &mut Ui, r: &crate::dedup::Report, o: &crate::dedup::O
             "Busy (a process has its working directory there){}: {}",
             if o.include_busy { "" } else { "; their files were used as sources only (--include-busy)" },
             r.busy_workspaces.join(", ")
+        )?;
+    }
+    if r.swapped_back > 0 {
+        writeln!(out, "Put back right after the swap (changed, or open for writing): {}", r.swapped_back)?;
+    }
+    for l in &r.log {
+        writeln!(out, "Quarantine: {l}")?;
+    }
+    let q = &r.quarantine;
+    if q.files > 0 || !q.orphans.is_empty() {
+        writeln!(
+            out,
+            "Quarantine: {} replaced files ({}) kept for the grace period ({:.0} s){}",
+            q.files,
+            h(q.bytes),
+            o.grace.as_secs_f64(),
+            if q.conflicts > 0 { format!("; {} CONFLICTS: `jj aivs dedup --recover`", q.conflicts) } else { String::new() }
         )?;
     }
     writeln!(

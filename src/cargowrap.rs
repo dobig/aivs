@@ -1278,6 +1278,50 @@ pub fn rustc_version_in(dir: &Path) -> String {
 }
 
 
+/// The state recorded with base `base`'s warm build, if any.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn read_warm_state(home: &Path, base: &str) -> Option<WarmState> {
+    serde_json::from_slice(&fs::read(warm_dir(home, base).join(WARM_STATE)).ok()?).ok()
+}
+
+/// Process group of the cargo build a background warm runs (0: none): the daemon stops it
+/// when it stops.
+static WARM_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+static WARM_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop the cargo build of a background warm, if one runs (its whole process group).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn kill_warm_child() {
+    let g = WARM_CHILD.load(std::sync::atomic::Ordering::Relaxed);
+    if g > 0 {
+        // SAFETY: plain kills of a process group we created (continued, so it can exit).
+        unsafe {
+            libc::kill(-g, libc::SIGTERM);
+            libc::kill(-g, libc::SIGCONT);
+        }
+    }
+}
+
+/// Pause (SIGSTOP) or resume (SIGCONT) the cargo build of a background warm, if one runs: the
+/// daemon pauses it while workspaces are being built, so it never competes with them. Returns
+/// whether a warm build is paused now.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the maintenance daemon is macOS-only
+pub fn pause_warm_child(pause: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = WARM_CHILD.load(Relaxed);
+    if g <= 0 {
+        WARM_PAUSED.store(false, Relaxed);
+        return false;
+    }
+    if WARM_PAUSED.load(Relaxed) != pause {
+        // SAFETY: plain kill of a process group we created.
+        unsafe { libc::kill(-g, if pause { libc::SIGSTOP } else { libc::SIGCONT }) };
+        WARM_PAUSED.store(pause, Relaxed);
+    }
+    pause
+}
+
 pub struct Warm<'a> {
     pub home: &'a Path,
     pub base: &'a str,
@@ -1297,6 +1341,9 @@ pub struct Warm<'a> {
     pub state: Option<&'a str>,
 }
 
+/// `<home>/warm.pgid`: the process group of a background warm's cargo build while it runs.
+pub const WARM_PGID: &str = "warm.pgid";
+
 /// In a warm directory: what it was built from (maint.rs reads it to decide whether to warm again).
 pub const WARM_STATE: &str = ".aivs-warm.json";
 
@@ -1306,6 +1353,9 @@ pub const WARM_STATE: &str = ".aivs-warm.json";
 /// serialized); temporary trees of interrupted warms are removed first.
 pub fn warm_locked(w: &Warm) -> io::Result<(usize, Duration)> {
     let t = Instant::now();
+    if !w.home.is_dir() {
+        return Err(io::Error::other(format!("{} is gone", w.home.display())));
+    }
     sweep_stale_warm_tmp(w.home);
     let tmp = w.home.join("tmp").join(format!("warm-{}", std::process::id()));
     if tmp.exists() {
@@ -1322,7 +1372,6 @@ pub fn warm_locked(w: &Warm) -> io::Result<(usize, Duration)> {
 /// None if another warm runs.
 pub fn warm_lock(home: &Path, wait: bool) -> io::Result<Option<fs::File>> {
     use std::os::fd::AsRawFd as _;
-    fs::create_dir_all(home)?;
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("warm.lock"))?;
     let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
     // SAFETY: flock on an fd we own.
@@ -1393,14 +1442,31 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_BUILD_BUILD_DIR");
-        if w.background {
-            // SAFETY: only async-signal-safe calls between fork and exec.
-            unsafe { c.pre_exec(|| { crate::sys::background_self(); Ok(()) }) };
-        }
         if let Some(log) = w.log {
             c.stdout(log.try_clone()?).stderr(log.try_clone()?).stdin(Stdio::null());
         }
-        let st = c.status()?;
+        let st = if w.background {
+            // Its own process group (stopped with the daemon), at background priority.
+            c.process_group(0);
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                c.pre_exec(|| {
+                    crate::sys::background_self();
+                    Ok(())
+                })
+            };
+            let mut child = c.spawn()?;
+            WARM_PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+            WARM_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+            // A daemon killed with SIGKILL can't continue a paused build: the next one ends it (maint.rs).
+            let _ = fs::write(w.home.join(WARM_PGID), child.id().to_string());
+            let r = child.wait();
+            WARM_CHILD.store(0, std::sync::atomic::Ordering::Relaxed);
+            let _ = fs::remove_file(w.home.join(WARM_PGID));
+            r?
+        } else {
+            c.status()?
+        };
         if !st.success() {
             return Err(io::Error::other(format!("cargo {} failed ({st})", args.join(" "))));
         }

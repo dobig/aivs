@@ -57,5 +57,6 @@ check "land" "(cd $WS/a3 && echo l > l.txt && jj commit -m l) && jj land a3 && [
 check "verify after" "jj aivs verify"
 
 echo "reflink backend: $pass passed, $fail failed"
+pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 [ -z "${KEEP:-}" ] && rm -rf "$W"
 [ $fail = 0 ]
