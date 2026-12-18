@@ -402,3 +402,67 @@ pub fn import(
 pub fn root_hex(h: &Hash) -> String {
     hex(h)
 }
+
+/// Why directory `dir` can't be the user's own checkout (so a base imported from it must not be
+/// trusted), or None. It is one when `dir` or any directory above it is one of `aivs_dirs` (this
+/// repository's workspace directory and aivs home), an aivs workspace (`.jj/working_copy/type`
+/// = `aivs`, of any repository), a directory of reflink workspaces (it holds aivs' cargo wrapper,
+/// `.cargo/aivs-rustc`) or an aivs home (`bases/*.base`, or `.jj/aivs`). Directories are
+/// compared by (st_dev, st_ino), not by path: an alias such as the firmlink
+/// `/System/Volumes/Data/...`, a symlink, a bind mount or another letter case names the same
+/// directory.
+pub fn aivs_owned(dir: &Path, aivs_dirs: &[&Path]) -> Option<String> {
+    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let ids: Vec<((u64, u64), &Path)> = aivs_dirs.iter().filter_map(|d| Some((id(d)?, *d))).collect();
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for a in dir.ancestors() {
+        let Some(aid) = id(a) else { continue };
+        if let Some((_, d)) = ids.iter().find(|(i, _)| *i == aid) {
+            return Some(format!("{} is {} (aivs)", a.display(), d.display()));
+        }
+        if fs::read_to_string(a.join(".jj/working_copy/type")).is_ok_and(|t| t.trim() == "aivs") {
+            return Some(format!("{} is an aivs workspace", a.display()));
+        }
+        if a.join(".cargo/aivs-rustc").is_file() {
+            return Some(format!("{} holds aivs reflink workspaces", a.display()));
+        }
+        let has_base = || fs::read_dir(a.join("bases")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".base")));
+        let home_like = has_base()
+            || (a.file_name().is_some_and(|n| n == "aivs") && a.parent().and_then(Path::file_name).is_some_and(|n| n == ".jj"));
+        if home_like {
+            return Some(format!("{} is an aivs home", a.display()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    #[test]
+    fn aivs_owned_by_identity_not_path() {
+        let d = std::env::temp_dir().join(format!("aivs-owned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (home, ws, mine) = (d.join("r/.jj/aivs"), d.join("w"), d.join("mine"));
+        fs::create_dir_all(ws.join("a1/src")).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        assert!(aivs_owned(&mine, &[&home, &ws]).is_none());
+        assert!(aivs_owned(&ws.join("a1/src"), &[&home, &ws]).is_some());
+        assert!(aivs_owned(&home.join("bases"), &[&ws]).is_some(), "home found by its name");
+        // Through a symlink alias.
+        std::os::unix::fs::symlink(&ws, d.join("alias")).unwrap();
+        assert!(aivs_owned(&d.join("alias/a1"), &[&home, &ws]).is_some());
+        // Another repository's aivs workspace (no shared path with ours).
+        fs::create_dir_all(mine.join("x/.jj/working_copy")).unwrap();
+        fs::write(mine.join("x/.jj/working_copy/type"), "aivs").unwrap();
+        assert!(aivs_owned(&mine.join("x"), &[&home, &ws]).is_some());
+        // The firmlink spelling of a path on the data volume (macOS).
+        let fl = PathBuf::from(format!("/System/Volumes/Data{}", fs::canonicalize(&ws).unwrap().display()));
+        if fl.is_dir() {
+            assert!(aivs_owned(&fl.join("a1"), &[&home, &ws]).is_some());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

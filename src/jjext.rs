@@ -233,6 +233,12 @@ enum AivsCmd {
         /// Don't record jj metadata even if DIR is a jj workspace
         #[arg(long)]
         no_jj: bool,
+        /// Mark the base trusted: DIR is your own checkout, so workspaces may reuse the dependency
+        /// builds of `jj aivs warm` (docs/jj-dist.md §12). Refused for directories in aivs
+        /// workspaces or an aivs home. Without it the base is untrusted (only `jj aivs init` trusts
+        /// implicitly)
+        #[arg(long)]
+        trust: bool,
         #[arg(long, hide = true)]
         jj: bool,
         #[command(flatten)]
@@ -1652,7 +1658,11 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
                     // The checkout `jj aivs init` runs in (never an aivs workspace): the user's own.
-                    loc.import(&bname, &root, consume, Some(meta), true).map_err(ae)?;
+                    let owned = base::aivs_owned(&root, &[&loc.mnt, &loc.home]);
+                    if let Some(why) = &owned {
+                        writeln!(ui.warning_default(), "Base {bname} is untrusted: {why}")?;
+                    }
+                    loc.import(&bname, &root, consume, Some(meta), owned.is_none()).map_err(ae)?;
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
@@ -1721,7 +1731,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             }
             writeln!(ui.hint_default(), "Create agent workspaces with `jj workspace add <name>`.")?;
         }
-        AivsCmd::Import { base: bname, dir, consume, no_jj, jj: _, loc: la } => {
+        AivsCmd::Import { base: bname, dir, consume, no_jj, trust, jj: _, loc: la } => {
             let loc = loc(helper, &la)?;
             if base::base_path(&loc.home, &bname).exists() {
                 return Err(user_error(format!("Base {bname} already exists")).hinted("Pick a new name, or `jj aivs base rm` it first."));
@@ -1736,13 +1746,21 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             } else {
                 None
             };
-            // Trusted unless the directory is (in) an aivs workspace or the aivs home.
-            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            let home = std::fs::canonicalize(&loc.home).unwrap_or_else(|_| loc.home.clone());
-            let trusted = !canon.starts_with(&loc.mnt) && !canon.starts_with(&home);
+            // Trusted only on request (`--trust`), and never for a directory in an aivs workspace
+            // or home (compared by device and inode: aliases don't hide it).
+            let owned = base::aivs_owned(&dir, &[&loc.mnt, &loc.home]);
+            if let (true, Some(why)) = (trust, &owned) {
+                return Err(user_error(format!("Not trusting {}: {why}", dir.display()))
+                    .hinted("Agents write aivs workspaces: a base made from one is never trusted. Import it without --trust."));
+            }
+            let trusted = trust && owned.is_none();
             loc.import(&bname, &dir, consume, meta, trusted).map_err(ae)?;
             if !trusted {
-                writeln!(ui.status(), "Base {bname} is untrusted (made from an aivs workspace): other workspaces don't reuse its builds")?;
+                writeln!(
+                    ui.status(),
+                    "Base {bname} is untrusted: workspaces don't reuse its dependency builds{}",
+                    if owned.is_some() { " (made from an aivs workspace)" } else { "; pass --trust if it is your own checkout" }
+                )?;
             }
         }
         AivsCmd::Mount { dir, foreground, threads, hash_threads, ttl, gc_interval, stable_name, stable_dir_ttl, dir_cache, neg_ttl, passthrough, no_writeback, loc: la } => {
