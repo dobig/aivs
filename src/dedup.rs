@@ -29,23 +29,27 @@
 //!    quarantine.rs) → check `dst` is still the inode/size/mtime/ctime that was hashed → compare the
 //!    clone and `dst` byte for byte → copy `dst`'s xattrs, ACL, owner, mode, atime/mtime, creation
 //!    time and flags onto the clone and check them;
-//! 2. journal every prepared replacement (`swapping`) and fsync the journal;
+//! 2. journal every prepared replacement (`swapping`) and fsync the journal; enumerate who holds
+//!    the files now (the pass's own look may be minutes old) and leave the ones open for writing;
 //! 3. per file: re-check `dst`, then `renameatx_np(RENAME_SWAP)` the clone and `dst` (directory
 //!    fds, so a renamed parent can't redirect it). The old inode is now in quarantine, never
 //!    unlinked here. If what came out of `dst` is not the inode we checked (renamed away, replaced
 //!    by an editor's save, a symlink, a directory), swap back;
-//! 4. **safeguard 1**: compare the old inode's full metadata (size, mtime, mode, owner, flags,
-//!    xattrs, ACL, link count) with what was checked; enumerate once for the whole batch which
-//!    processes hold the old inodes (fds, and mappings, `sys::proc_holders`). Changed, or held by a
-//!    writer (fd open for writing, shared writable mapping) → swap back (if `dst` is still our
-//!    clone). Readers are harmless: they read the same bytes, from the old inode, which stays in
-//!    quarantine while they hold it;
+//! 4. **safeguard 1**: enumerate once for the whole batch which processes hold the old inodes
+//!    (fds, and mappings, `sys::proc_holders`), then compare each old inode's full metadata (size,
+//!    mtime, mode, owner, flags, xattrs, ACL, link count) and its content hash with what was
+//!    checked. After the swap the old inode is reachable only in quarantine and through fds and
+//!    mappings made before the swap, so the enumeration sees every writer that can still write,
+//!    and the hash after it sees every write that a writer gone before it made. Changed, or held
+//!    by a writer (fd open for writing, shared writable mapping) → swap back (if `dst` is still
+//!    our clone and nobody holds it). Readers are harmless: they read the same bytes, from the old
+//!    inode, which stays in quarantine while they hold it;
 //! 5. **safeguard 2**: the old inode waits in quarantine for the grace period and until nobody
 //!    holds it; it is deleted only if its content hash and metadata are still the replaced ones.
 //!    If it changed and `dst` didn't, it is swapped back (the writer's data wins); if both changed,
-//!    it is kept as a conflict (`jj aivs dedup --recover`). A swap renames, which changes the ctime
-//!    of both inodes, so a write that lands between the last check and the swap (even a same-size
-//!    one with its mtime restored) is caught by that hash, not by step 4.
+//!    it is kept as a conflict (`jj aivs dedup --recover`). (A swap renames, which changes the
+//!    ctime of both inodes; so the ctime can't show a write that landed just before the swap: the
+//!    hashes of steps 4 and 5 do, even for a same-size write with its mtime restored.)
 //!
 //! What remains (docs/jj-dist.md §12): processes we can't inspect (other users without root)
 //! holding the old inode when the grace period ends, and then writing after it was deleted.
@@ -748,6 +752,7 @@ impl<'a> Pass<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Skip(pub &'static str);
 
+#[cfg(test)]
 fn cstr(p: &Path) -> CString {
     CString::new(p.as_os_str().as_bytes()).expect("path without NUL")
 }
@@ -982,10 +987,22 @@ pub fn replace_batch(q: &mut Quarantine, roots: &[Root], jobs: &[&Job], report: 
         let _ = q.sync();
         return res;
     }
+    // A fresh look at who holds the files to replace (the pass's look may be minutes old): a file
+    // open for writing now is left alone (`open`), so few writers are left to meet a swap.
+    let pre_set: HashSet<(u32, u64)> = ready.iter().map(|p| (p.entry.dev as u32, p.entry.d.ino)).collect();
+    let pre = holders(&pre_set);
     // Step 3: swap.
     let mut swapped = vec![];
     for p in ready {
         let j = jobs[p.job];
+        if pre.open.get(&(p.entry.dev as u32, p.entry.d.ino)).is_some_and(|a| a.write) {
+            if q.stat(&p.id).map(|s| s.ino).ok() == Some(p.entry.q.ino) {
+                let _ = q.unlink(&p.id);
+                q.done(&p.entry, "aborted");
+            }
+            res[p.job] = Err(Skip("open"));
+            continue;
+        }
         let abort = |q: &mut Quarantine, p: &Prepared| {
             // Not swapped: the file in quarantine is still our clone.
             if q.stat(&p.id).map(|s| s.ino).ok() == Some(p.entry.q.ino) {
@@ -1002,12 +1019,14 @@ pub fn replace_batch(q: &mut Quarantine, roots: &[Root], jobs: &[&Job], report: 
                 continue;
             }
         }
+        hook::at("before_swap", &j.dst, &q.path(&p.id));
         if let Err(e) = q.swap(&p.id, &p.dirf, &p.name) {
             abort(q, &p);
             res[p.job] = Err(Skip(errno_reason(&e, "error")));
             continue;
         }
         hook::at("after_swap", &j.dst, &q.path(&p.id));
+        hook::trace(&mut q.log, || format!("swapped {} (old {} -> quarantine {}, clone {})", j.dst.display(), p.entry.d.ino, p.id, p.entry.q.ino));
         let qs = q.stat(&p.id).ok();
         if qs.map(|s| s.ino) != Some(p.entry.d.ino) {
             // Something else was at `dst` by the time of the swap (renamed in, an editor's save,
@@ -1035,39 +1054,86 @@ pub fn replace_batch(q: &mut Quarantine, roots: &[Root], jobs: &[&Job], report: 
             res[p.job] = Err(Skip("changed"));
             continue;
         }
-        // Safeguard 1, part one: the old file's full metadata, as checked (its ctime changed with
-        // the rename; content changes are caught by the hash before deletion).
-        let om = crate::quarantine::meta_of(&p.d).ok();
-        let changed = om.as_ref().map(|(m, _)| *m != p.entry.d.meta).unwrap_or(true);
+        // Safeguard 1, part one, at once (before the next file: the shorter the time the path
+        // has the clone while the old file is being written, the smaller the chance of a
+        // conflict): the old file's full metadata and content, as checked. (Its ctime changed
+        // with the rename, so it can't tell.)
         let cs = crate::quarantine::stat_at(&p.dirf, &p.name).ok();
         let mut e = p.entry.clone();
-        // From now on q is the old file, d the clone at `dst`.
+        // From now on q is the old file (baseline: as checked), d the clone at `dst`.
         std::mem::swap(&mut e.q, &mut e.d);
         e.q.ctime = qs.map(|s| s.ctime);
-        if let Some((m, _)) = &om {
-            e.q.meta = m.clone();
-        }
         e.d.ctime = cs.filter(|s| s.ino == e.d.ino).map(|s| s.ctime);
         e.state = "held".into();
         e.since_ms = crate::quarantine::now_ms();
-        swapped.push((p, e, changed));
-    }
-    // Safeguard 1, part two: who holds the old inodes now (one enumeration for the batch).
-    let set: HashSet<(u32, u64)> = swapped.iter().map(|(_, e, _)| (e.dev as u32, e.q.ino)).collect();
-    let holders = if swapped.is_empty() || hook::blind() { sys::ProcFiles::default() } else { sys::proc_holders(&set) };
-    for (p, mut e, changed) in swapped {
-        let j = jobs[p.job];
-        hook::at("after_holder", &j.dst, &q.path(&p.id));
-        let writer = holders.open.get(&(e.dev as u32, e.q.ino)).is_some_and(|a| a.write);
-        if changed || writer {
+        let changed = crate::quarantine::meta_of(&p.d).map(|(m, _)| m != e.q.meta).unwrap_or(true)
+            || crate::quarantine::hash_fd(&p.d).ok().as_deref() != Some(j.hash.as_str());
+        if changed {
             q.record(&e);
-            match q.restore(&mut e, &j.dst, None) {
+            match q.restore(&mut e, &j.dst, None, &holders) {
+                crate::quarantine::Restore::Restored => report.swapped_back += 1,
+                crate::quarantine::Restore::Conflict => q.log.push(format!("conflict: {} (`jj aivs dedup --recover`)", e.note)),
+                _ => {}
+            }
+            // Otherwise `dst` changed or is held too: the sweep decides (restore or conflict).
+            res[p.job] = Err(Skip("changed"));
+            continue;
+        }
+        swapped.push((p, e));
+    }
+    // Safeguard 1, part two: who holds the old inodes now (one enumeration for the batch); then
+    // the content and metadata again. The old file is only reachable in quarantine (and through
+    // fds and mappings made before the swap, which the enumeration saw), so a write it missed (by
+    // a writer gone before it) is visible now.
+    let set: HashSet<(u32, u64)> = swapped.iter().map(|(_, e)| (e.dev as u32, e.q.ino)).collect();
+    // File descriptors first (fast): their writers are put back before the slower look at
+    // mappings, shortening the time the path has the clone while the old file is written.
+    let fds = if swapped.is_empty() || hook::blind() { sys::ProcFiles::default() } else { sys::proc_fd_holders(&set) };
+    let mut rest = vec![];
+    for (p, mut e) in swapped {
+        let j = jobs[p.job];
+        if fds.open.get(&(e.dev as u32, e.q.ino)).is_some_and(|a| a.write) {
+            hook::trace(&mut q.log, || format!("fd writer holds {} ({})", j.dst.display(), e.q.ino));
+            q.record(&e);
+            match q.restore(&mut e, &j.dst, None, &holders) {
                 crate::quarantine::Restore::Restored => {
                     report.swapped_back += 1;
-                    res[p.job] = Err(Skip(if changed { "changed" } else { "open_for_writing" }));
+                    res[p.job] = Err(Skip("open_for_writing"));
                 }
-                // `dst` changed too, or the swap failed: the old file stays in quarantine and the
-                // sweep decides (restore, conflict or delete).
+                crate::quarantine::Restore::Conflict => {
+                    q.log.push(format!("conflict: {} (`jj aivs dedup --recover`)", e.note));
+                    res[p.job] = Err(Skip("changed"));
+                }
+                _ => res[p.job] = Err(Skip("changed")),
+            }
+            continue;
+        }
+        rest.push((p, e));
+    }
+    let swapped = rest;
+    let set: HashSet<(u32, u64)> = swapped.iter().map(|(_, e)| (e.dev as u32, e.q.ino)).collect();
+    let found = if swapped.is_empty() { sys::ProcFiles::default() } else { holders(&set) };
+    for (p, mut e) in swapped {
+        let j = jobs[p.job];
+        hook::at("after_holder", &j.dst, &q.path(&p.id));
+        let writer = found.open.get(&(e.dev as u32, e.q.ino)).is_some_and(|a| a.write);
+        hook::trace(&mut q.log, || format!("holders of {} ({}): {:?}", j.dst.display(), e.q.ino, found.open.get(&(e.dev as u32, e.q.ino))));
+        let changed = writer
+            || crate::quarantine::meta_of(&p.d).map(|(m, _)| m != e.q.meta).unwrap_or(true)
+            || crate::quarantine::hash_fd(&p.d).ok().as_deref() != Some(j.hash.as_str());
+        if changed {
+            q.record(&e);
+            match q.restore(&mut e, &j.dst, None, &holders) {
+                crate::quarantine::Restore::Restored => {
+                    report.swapped_back += 1;
+                    res[p.job] = Err(Skip(if writer { "open_for_writing" } else { "changed" }));
+                }
+                crate::quarantine::Restore::Conflict => {
+                    q.log.push(format!("conflict: {} (`jj aivs dedup --recover`)", e.note));
+                    res[p.job] = Err(Skip("changed"));
+                }
+                // `dst` changed or is held too, or the swap failed: the old file stays in
+                // quarantine and the sweep decides (restore, conflict or delete).
                 _ => res[p.job] = Err(Skip("changed")),
             }
             continue;
@@ -1088,12 +1154,17 @@ pub fn replace_batch(q: &mut Quarantine, roots: &[Root], jobs: &[&Job], report: 
 /// * `<stage>=wait:<dir>`: write `<dir>/<stage>.reached` (`dst`, newline, quarantine path), wait
 ///   for `<dir>/<stage>.go` (at most 120 s), remove both, continue;
 /// * `<stage>=kill[:<n>]`: SIGKILL this process the n-th time (default 1st) the stage is reached;
-/// * `random=<ms>` (with `seed=<n>`): sleep a random 0..ms at every stage;
+/// * `random=<ms>` (with `seed=<n>`): sleep a random 0..ms at the stages before a swap
+///   (`after_clone`, `before_check`, `before_swap`) and in sweeps (`sweep`, `before_delete`),
+///   widening the windows where other processes act. Not after a swap: how quickly a changed or
+///   written file is put back is what the safeguards are measured by (`<stage>=sleep:` widens
+///   those on purpose);
 /// * `blind`: process inspection sees nothing (as for processes of other users).
 ///
 /// Stages: `after_clone`, `before_check` (before the last check before the swap), `after_swap`,
-/// `after_holder` (after the holder check, per file), `sweep` (per quarantine entry),
-/// `before_restore`, `before_delete`.
+/// `before_swap` (after that check, right before the swap), `after_holder` (after the holder check,
+/// per file), `sweep` (per quarantine entry), `before_restore`, `after_restore_swap`,
+/// `before_delete`.
 pub mod hook {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -1146,6 +1217,19 @@ pub mod hook {
         .as_ref()
     }
 
+    /// Any test hook set (traces go to the log then).
+    pub fn active() -> bool {
+        get().is_some()
+    }
+
+    /// A trace line with the time of the event (only with a test hook set).
+    pub fn trace(log: &mut Vec<String>, msg: impl FnOnce() -> String) {
+        if active() {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            log.push(format!("trace {}.{:03} {}", t.as_secs(), t.subsec_millis(), msg()));
+        }
+    }
+
     /// Process inspection disabled (`blind`).
     pub fn blind() -> bool {
         get().is_some_and(|h| h.blind)
@@ -1153,7 +1237,7 @@ pub mod hook {
 
     pub fn at(stage: &str, dst: &Path, qpath: &Path) {
         let Some(h) = get() else { return };
-        if h.random_ms > 0 {
+        if h.random_ms > 0 && matches!(stage, "after_clone" | "before_check" | "before_swap" | "sweep" | "before_delete") {
             // xorshift
             let mut x = h.seed.load(Ordering::Relaxed);
             x ^= x << 13;
@@ -1455,16 +1539,19 @@ mod tests {
     }
 
     #[test]
-    fn writer_in_the_window_is_swapped_back() {
-        // Safeguard 1: a process that opened `dst` for writing before the swap.
+    fn writer_before_the_batch_is_left_alone() {
+        // A process that opened `dst` for writing after the pass looked, before the batch: the
+        // batch's own holder check leaves it alone. (A writer that opens it after that check, in
+        // the window right before the swap, is swapped back: tests/reflink-dedup-safety.sh
+        // drives that window with AIVS_DEDUP_TEST_HOOK.)
         for (tag, how) in [("w-rdwr", "exec 3<>\"$1\""), ("w-append", "exec 3>>\"$1\""), ("w-wronly", "exec 3<>\"$1\" 4>>\"$1\"")] {
             let Some((home, mnt, a, b, big)) = two(tag, 40_000) else { return };
             let st = lstat(&b).unwrap();
             let mut ch = sh(&format!("{how}; sleep 1; printf WRITTEN >&3; exec sleep 30"), &[&b]);
             let (r, rep) = replace1(&home, &mnt, &a, &b, &st);
-            assert_eq!(r, Err(Skip("open_for_writing")), "{tag}");
-            assert_eq!(rep.swapped_back, 1);
-            assert_eq!(lstat(&b).unwrap().ino, st.ino, "{tag}: the original inode is back at the path");
+            assert_eq!(r, Err(Skip("open")), "{tag}");
+            assert_eq!(rep.swapped_back, 0);
+            assert_eq!(lstat(&b).unwrap().ino, st.ino, "{tag}: the original inode stays at the path");
             std::thread::sleep(Duration::from_millis(1500));
             let got = fs::read(&b).unwrap();
             if tag == "w-append" {
@@ -1475,9 +1562,7 @@ mod tests {
             }
             ch.kill().unwrap();
             ch.wait().unwrap();
-            // The clone (briefly at the path) waits out its grace period, then goes.
-            let s = sweep_now(&home, &mnt, Duration::ZERO);
-            assert_eq!(s.deleted, 1, "{tag}: {s:?}");
+            // Nothing was quarantined.
             assert!(Quarantine::open(&home).unwrap().entries.is_empty());
             fs::remove_dir_all(&home).unwrap();
         }
@@ -1502,7 +1587,7 @@ mod tests {
         };
         // MAP_SHARED = 1, MAP_PRIVATE = 2, PROT_READ = 1, PROT_WRITE = 2
         let mut ch = spawn(py(1, true, 3));
-        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("open_for_writing")));
+        assert_eq!(replace1(&home, &mnt, &a, &b, &st).0, Err(Skip("open")));
         ch.kill().unwrap();
         ch.wait().unwrap();
         sweep_now(&home, &mnt, Duration::ZERO);

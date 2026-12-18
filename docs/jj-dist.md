@@ -824,12 +824,13 @@ of one copy, so they share one set of blocks again. It never uses hard links, so
 file stay private (copy on write).
 
 ```
-jj aivs dedup [--dry-run] [--json] [--min-size 4K] [--quiet-period 30] [--include-busy] [--all]
+jj aivs dedup [--dry-run] [--json] [--min-size 4K] [--quiet-period 30] [--grace 600] [--include-busy] [--all]
 jj aivs dedup --watch [--quiet-period 30] [--min-size 4K]      # foreground; Ctrl-C stops
+jj aivs dedup --recover [--restore ID]... [--discard ID]...    # the quarantine: list, resolve
 jj aivs gc [--no-dedup]                                         # reflink repos: runs dedup
 ```
 
-Defaults come from `aivs.dedup.min-size` and `aivs.dedup.quiet-period`. The output reports files
+Defaults come from `aivs.dedup.min-size`, `aivs.dedup.quiet-period` and `aivs.dedup.grace`. The output reports files
 scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files skipped, with reasons.
 `--dry-run` also lists the groups. `--json` is documented in docs/agent.md.
 
@@ -856,21 +857,106 @@ scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files ski
   process has its working directory (a `workspace run`/`shell`, an agent's shell or build). Files in
   those last three groups can still be the *source*. `--include-busy` drops the working-directory
   rule. The open-file rule always applies.
-* Sequence: `fclonefileat(src)` to `.aivs-dedup.<pid>.<n>` in `dst`'s directory, then check that
-  `dst` is still the inode, size, mtime and ctime that were hashed, then **compare clone and `dst`
-  byte for byte**. Then copy `dst`'s xattrs (exactly: the clone's own are removed first), ACL, uid/gid,
-  mode, atime and mtime, creation time and flags onto the clone, and check the result. Then re-stat
-  `dst` and `renamex_np(RENAME_SWAP)` the two atomically. Finally, check that the swapped-out old
-  file still has its hashed size and mtime (if not, swap back), and unlink it. Any failure leaves
-  `dst` unchanged and reports a reason.
+* Sequence (`dedup::replace_batch`, up to 64 files per batch; details and the safety argument
+  in **Safety** below): `fclonefileat(src)` into the quarantine directory
+  (`<home>/.aivs-dedup-quarantine/<id>`), check that `dst` is still the inode, size, mtime and ctime
+  that were hashed, **compare clone and `dst` byte for byte**, copy `dst`'s xattrs (exactly: the
+  clone's own are removed first), ACL, uid/gid, mode, atime and mtime, creation time and flags onto
+  the clone and check them; journal the batch (fsync); then per file re-check `dst` and
+  `renameatx_np(RENAME_SWAP)` the clone and `dst` (through directory fds). The old file is now in
+  quarantine; it is checked at once and again after one holder enumeration for the batch
+  (safeguard 1), and deleted only after the grace period (safeguard 2). Any failure leaves `dst`
+  unchanged and reports a reason.
 * What changes: the inode number and ctime of `dst`, and the mtime of its directory. jj's
   `tree_state` compares mtime and size, so `jj st` stays clean and fast. Git also compares inode and
   ctime, so `git status` re-reads the replaced tracked files once, finds them unchanged, prints the
   same output, and refreshes its index. Cargo compares mtimes, so builds stay fresh.
-* Concurrency: passes are serialized by `<home>/dedup.lock` (gc, manual run, watcher). SIGINT and
-  SIGTERM stop after the current replacement. A temporary clone left by a killed run is deleted by
-  the next pass once its pid is gone. It never matters for content: it is a clone, never the only
-  copy.
+* Concurrency: passes and quarantine sweeps are serialized by `<home>/dedup.lock` (gc, manual run,
+  watcher, `--recover`). SIGINT and SIGTERM stop after the current batch. A killed run is recovered
+  from the journal by the next pass or sweep (below). No temporary file is ever created next to a
+  user's file any more (earlier versions used `.aivs-dedup.<pid>.<n>` there and deleted such names
+  when their pid was gone; a user's own file of that name is now an ordinary file, never deleted).
+
+**Safety: what a process in the window can do, and what happens** (`src/dedup.rs`,
+`src/quarantine.rs`, `tests/reflink-dedup-safety.sh`)
+
+Before, a replacement checked the open files once per pass, swapped, compared the old file's size
+and mtime, and unlinked it at once: a process that opened `dst` after that check and before the swap
+wrote into an unlinked inode, and the write was lost from the path. Two safeguards close this.
+
+1. *After the swap* (safeguard 1). The old inode is now reachable only in the quarantine directory
+   and through file descriptors and mappings made before the swap; nobody can newly open it by its
+   path. Right after each swap its full metadata (size, mtime, mode, owner, flags, link count,
+   xattrs and ACL, digested) and its content hash are compared with what was checked: a write that
+   landed between the last check and the swap (also a same-size one with the mtime put back:
+   the rename changes the ctime, so only the hash can tell) is seen at once. Then one enumeration
+   for the batch (libproc: every vnode fd of every process with its open flags,
+   `PROC_PIDFDVNODEPATHINFO`, and every file mapping, `PROC_PIDREGIONPATHINFO2`) finds the holders;
+   then metadata and hash once more, to see writes by writers that were gone before the
+   enumeration. Changed, or held by a writer (an fd open for writing, or a mapping whose maximum
+   protection allows writing that is not copy-on-write: `VM_INHERIT_COPY` marks `MAP_PRIVATE`) →
+   the files are swapped back, if `dst` is still exactly the clone (same inode, metadata and ctime)
+   and nobody holds the clone (checked before the swap back and again after it). Read-only holders
+   (readers, `tail -f`, running executables, read-only or private mappings) don't stop a
+   replacement: they read identical bytes from the old inode, which stays in quarantine while they
+   hold it. A hard link made in the window raises the link count: swapped back, so the path and
+   the link stay one file.
+2. *Deferred deletion* (safeguard 2). The old file waits in quarantine. A sweep (the daemon every
+   2 s while the quarantine has entries; every `jj aivs dedup` before its pass) stats every entry;
+   once the grace period (`aivs.dedup.grace`, 600 s) is over it enumerates holders and deletes an
+   entry only if no process holds it (else the grace is extended and the log says so) and its
+   content hash and metadata are still the replaced ones. If it changed at any time (a writer that
+   safeguard 1 couldn't see, e.g. a process of another user): when `dst` is still exactly the clone,
+   the two are swapped back (the writer's data wins; the clone takes its place in quarantine for a
+   new grace period); when `dst` changed too, it is a **conflict**: nothing is overwritten, both
+   versions are kept, the log says so, and `jj aivs status`, `jj workspace list --aivs`,
+   `jj workspace list --json` (`dedup_quarantine`) and `maint.json` show it until
+   `jj aivs dedup --recover --restore ID` (exchange: the quarantined version goes to the path, what
+   was there takes its place in quarantine; again to swap back) or `--discard ID` resolves it.
+   Conflicts are never resolved automatically.
+3. *Journal and crashes.* `journal.jsonl` in the quarantine directory: every replacement is
+   recorded (`swapping`: both inodes, their metadata, the hash) and fsynced before its swap; later
+   states are appended (the last record of an id wins; compacted when mostly obsolete). After a
+   crash at any point the next pass or sweep finds: a file without a record (created, never
+   swapped: a clone) → deleted; a `swapping` record → the file in quarantine is the clone or the old
+   file, recognized by inode, and becomes a normal entry (ctimes unknown, so the hash decides);
+   a record whose file is the other side's inode (killed in the middle of a swap back) → sides
+   exchanged; a record without its file → dropped; files of another epoch (the journal was lost) →
+   orphans, listed, never deleted automatically. Paths are stored relative to their root (workspace,
+   base, warm build, checkout), so a moved repository keeps a valid journal.
+4. *Where.* The quarantine is `<home>/.aivs-dedup-quarantine` (inside `.jj`, so neither jj nor git
+   sees it; never a dedup root; a directory of that name is never entered by a scan). Clones are
+   made there and swapped across directories (same volume), so the old file never sits next to the
+   user's. A file on another volume than the aivs home is never replaced (`other_volume`; clones and
+   renames can't cross volumes, so nothing is ever copied or EXDEV-renamed): with the default layout
+   all roots are on one volume. Quarantined bytes still use space: the status shows how much; when
+   the volume has less than 2 GiB or 5 % free the grace period is cut to 60 s (holders and hashes
+   are still checked). `jj workspace forget` and `jj aivs base rm` drop the entries of the tree they
+   remove (or, while a pass holds the lock, the sweep does once they are unchanged).
+5. *Test hooks.* `AIVS_DEDUP_TEST_HOOK` pauses (`<stage>=wait:<dir>`), delays, or SIGKILLs a
+   replacement or a sweep at a named stage (`after_clone`, `before_check`, `before_swap`,
+   `after_swap`, `after_holder`, `sweep`, `before_restore`, `after_restore_swap`, `before_delete`),
+   or makes process inspection `blind` (as for processes of other users). Unset, it costs nothing.
+
+What is guaranteed now: a write through any file descriptor or mapping of a process that libproc can
+inspect (all processes of the user) ends up at the path, whatever its timing: before the swap it is
+seen by the checks right after it, during the holder enumeration it is seen by the check after it,
+later the writer is a holder (swapped back) or the sweep restores it. Metadata changes (chmod,
+chgrp, xattrs, ACLs, flags) count the same. A replaced file is never deleted while held or changed,
+never before the grace period, and never lost by a crash.
+
+What remains:
+* *Conflicts instead of one file*: a write through a descriptor opened before the swap, landing in
+  the ~0.1 s between the swap and the swap back (one holder enumeration), *and* a write to the path
+  in the same interval: both versions are kept and reported (never lost, but no longer one file).
+  The file must have been unchanged for the quiet period first.
+* *Processes that can't be inspected* (other users' processes without root; access through
+  `/.vol/<dev>/<ino>` or file descriptors passed between processes in a way the enumeration
+  misses): their writes are still caught by the sweep's hash (restored, or a conflict) as long as
+  they land before the grace period ends; a write that lands after the old file was deleted (the
+  writer kept an fd open longer than the grace period while staying invisible) is lost from the
+  path, as with any deleted file.
+* A shared mapping whose inheritance was changed to copy with `minherit` is taken for a private one.
 
 Since the maintenance daemon (below) the roots also include the warm builds
 (`<home>/bases/*.warm`) and the user's own checkout (the jj workspace holding the repository, never its
@@ -890,11 +976,7 @@ needed with the daemon turned off.
 
 * The space is used twice until a pass runs: with the daemon, until the files have been quiet for
   the quiet period (and the workspace idle, see below).
-* Open-fd risk, narrowed but not zero: a process that opens `dst` for writing *after* the open-file
-  check and before the swap (a window of milliseconds per file) writes into the old inode, which is
-  then unlinked, so that write is lost from the path. The mtime re-check after the swap catches writes
-  that land before the check. A file has to be quiet for the whole quiet period first. Writable
-  memory mappings are not inspected. Processes of other users can't be inspected without root.
+* Writes in the window of a replacement: see **Safety** above (what is guaranteed, what remains).
 * Busy detection is by working directory, so it covers `jj workspace run/shell` and agents started in
   the workspace. A process that works in a workspace from elsewhere is caught only by the open-file
   check.
@@ -1345,10 +1427,11 @@ them. Untrusted bases are never warmed.
   looks, `.jj` and `.git`, compressed/immutable/append-only files. Content that differs is not shared
   either: the incremental caches and binaries of workspace crates differ per workspace (see the
   limits of path-independent builds).
-* Residual risks are those of dedup (above: a writer that opens a file in the milliseconds between
-  the open-file check and the swap, writable mappings, processes of other users) and of reuse (a
-  proc macro reading undeclared inputs). The daemon adds no new kind: it runs the same passes, more
-  often.
+* Residual risks are those of dedup (above, **Safety**: conflicts kept when a file is written
+  through an old descriptor and through its path within ~0.1 s of its replacement; processes that
+  can't be inspected and write after the grace period) and of reuse (a proc macro reading
+  undeclared inputs). The daemon adds no new kind: it runs the same passes, more often, and sweeps
+  the quarantine every 2 s while it has entries.
 * Linux: no daemon (dedup is macOS-only; the FUSE backend is unchanged).
 
 **Test** (`tests/reflink-auto.sh`, 30 checks; quiet period 2 s, nothing else configured): a project

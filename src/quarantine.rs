@@ -168,12 +168,26 @@ pub fn swap_at(a_dir: &File, a: &CStr, b_dir: &File, b: &CStr) -> io::Result<()>
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-fn hash_fd(f: &File) -> io::Result<String> {
+/// BLAKE3 of an open file's content, read from offset 0 (pread: the fd's offset is not moved).
+pub fn hash_fd(f: &File) -> io::Result<String> {
+    use std::os::unix::fs::FileExt as _;
     let mut h = blake3::Hasher::new();
-    let mut r = f;
-    io::copy(&mut r, &mut h)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    loop {
+        let n = match f.read_at(&mut buf, off) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        h.update(&buf[..n]);
+        off += n as u64;
+    }
     Ok(h.finalize().to_hex().to_string())
 }
+
+pub type Holders<'a> = &'a dyn Fn(&HashSet<(u32, u64)>) -> crate::sys::ProcFiles;
 
 // ---------------------------------------------------------------- journal
 
@@ -266,6 +280,9 @@ struct Header {
     journal: String,
     v: u32,
     epoch: String,
+    /// Ids below this were used (kept across compaction: ids are never reused).
+    #[serde(default)]
+    next: u64,
 }
 
 /// What a sweep did.
@@ -282,19 +299,10 @@ pub struct SweepReport {
     pub stale_clones: u64,
 }
 
-impl SweepReport {
-    pub fn add(&mut self, o: &SweepReport) {
-        self.deleted += o.deleted;
-        self.deleted_bytes += o.deleted_bytes;
-        self.restored += o.restored;
-        self.new_conflicts += o.new_conflicts;
-        self.extended += o.extended;
-        self.stale_clones += o.stale_clones;
-    }
-}
-
 pub enum Restore {
     Restored,
+    /// Both changed (recorded as a conflict).
+    Conflict,
     /// The path no longer has the file we left there.
     DstChanged,
     Failed(io::Error),
@@ -315,6 +323,8 @@ pub struct Quarantine {
     /// Entries already logged as extended (log once).
     pub extended_logged: HashSet<String>,
     pub log: Vec<String>,
+    /// A record that could not be written since the last `sync` (reported by it).
+    write_failed: Option<io::Error>,
 }
 
 fn cname(s: &str) -> CString {
@@ -336,6 +346,7 @@ impl Quarantine {
         let mut entries = BTreeMap::new();
         let mut epoch = None;
         let mut lines = 0;
+        let mut next = 0u64;
         if let Ok(b) = fs::read(&jp) {
             for l in b.split(|&c| c == b'\n') {
                 if l.is_empty() {
@@ -345,6 +356,7 @@ impl Quarantine {
                     if let Ok(h) = serde_json::from_slice::<Header>(l) {
                         if h.journal == HEADER {
                             epoch = Some(h.epoch);
+                            next = h.next;
                         }
                     }
                     continue;
@@ -352,6 +364,9 @@ impl Quarantine {
                 // A torn last line (crash while appending) is ignored: its swap never happened.
                 if let Ok(e) = serde_json::from_slice::<Entry>(l) {
                     lines += 1;
+                    if let Some(n) = e.id.rsplit_once('-').and_then(|(_, n)| n.parse::<u64>().ok()) {
+                        next = next.max(n + 1);
+                    }
                     if e.state == "done" {
                         entries.remove(&e.id);
                     } else {
@@ -365,7 +380,7 @@ impl Quarantine {
         let journal = if fresh {
             let tmp = dir.join(format!("{JOURNAL}.tmp"));
             let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
-            f.write_all(serde_json::to_string(&Header { journal: HEADER.into(), v: 1, epoch: epoch.clone() })?.as_bytes())?;
+            f.write_all(serde_json::to_string(&Header { journal: HEADER.into(), v: 1, epoch: epoch.clone(), next: 0 })?.as_bytes())?;
             f.write_all(b"\n")?;
             f.sync_all()?;
             fs::rename(&tmp, &jp)?;
@@ -374,7 +389,8 @@ impl Quarantine {
         } else {
             fs::OpenOptions::new().append(true).open(&jp)?
         };
-        let mut q = Quarantine { dir, dirf, dev, journal, epoch, n: 0, lines, entries, orphans: vec![], extended_logged: HashSet::new(), log: vec![] };
+        let mut q = Quarantine { dir, dirf, dev, journal, epoch, n: 0, lines, entries, orphans: vec![], extended_logged: HashSet::new(), log: vec![], write_failed: None };
+        q.n = next;
         q.scan_files();
         Ok(q)
     }
@@ -445,6 +461,7 @@ impl Quarantine {
             s.push('\n');
             if let Err(err) = self.journal.write_all(s.as_bytes()) {
                 self.log.push(format!("quarantine journal write failed: {err}"));
+                self.write_failed.get_or_insert(err);
             }
             self.lines += 1;
         }
@@ -463,7 +480,12 @@ impl Quarantine {
         self.record(&d);
     }
 
+    /// Make the records so far durable. An error if one of them could not be written (then no
+    /// swap may rely on them).
     pub fn sync(&mut self) -> io::Result<()> {
+        if let Some(e) = self.write_failed.take() {
+            return Err(e);
+        }
         self.journal.sync_data()?;
         if self.lines > 1000 && self.lines > 4 * self.entries.len() {
             self.compact()?;
@@ -475,7 +497,7 @@ impl Quarantine {
     fn compact(&mut self) -> io::Result<()> {
         let tmp = self.dir.join(format!("{JOURNAL}.tmp"));
         let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
-        let mut b = serde_json::to_vec(&Header { journal: HEADER.into(), v: 1, epoch: self.epoch.clone() }).map_err(io::Error::other)?;
+        let mut b = serde_json::to_vec(&Header { journal: HEADER.into(), v: 1, epoch: self.epoch.clone(), next: self.n }).map_err(io::Error::other)?;
         b.push(b'\n');
         for e in self.entries.values() {
             b.extend(serde_json::to_vec(e).map_err(io::Error::other)?);
@@ -514,18 +536,32 @@ impl Quarantine {
     /// Put the quarantined file of `e` back at `dst` if `dst` is still the file we left there
     /// (the sides are exchanged: the other file is now the quarantined one, with a new grace
     /// period). `qhash`: the quarantined file's current hash, if known.
-    pub fn restore(&mut self, e: &mut Entry, dst: &Path, qhash: Option<String>) -> Restore {
+    ///
+    /// After the swap the file that was at `dst` is reachable only here: if it changed in the
+    /// instant before the swap, or a process holds it for writing, both are kept (`Conflict`).
+    pub fn restore(&mut self, e: &mut Entry, dst: &Path, qhash: Option<String>, holders: Holders) -> Restore {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else { return Restore::DstChanged };
         let Ok(dirf) = open_dir(parent) else { return Restore::DstChanged };
         let name = CString::new(name.as_bytes()).unwrap();
-        let (ok, _, _, dhash) = self.same(Some(&dirf), &name, &e.d, false);
+        let (ok, dst0, _, dhash) = self.same(Some(&dirf), &name, &e.d, false);
         if !ok {
+            return Restore::DstChanged;
+        }
+        let key = HashSet::from([(e.dev as u32, e.d.ino)]);
+        // A last look right before the swap (any write or metadata change moves the ctime). Who
+        // holds the file at `dst` is checked after the swap, when it is reachable only here: a
+        // check before would make the swap later, and every millisecond the path has the wrong
+        // file is one where a write to the path makes a conflict.
+        let c0 = dst0.map(|s| s.ctime);
+        if stat_at(&dirf, &name).map(|s| (s.ino, Some(s.ctime))).ok() != Some((e.d.ino, c0)) {
             return Restore::DstChanged;
         }
         dedup::hook::at("before_restore", dst, &self.path(&e.id));
         if let Err(err) = self.swap(&e.id, &dirf, &name) {
             return Restore::Failed(err);
         }
+        dedup::hook::at("after_restore_swap", dst, &self.path(&e.id));
+        dedup::hook::trace(&mut self.log, || format!("restore swapped {} (quarantine {} <-> {})", dst.display(), e.q.ino, e.d.ino));
         let qs = self.stat(&e.id);
         if qs.as_ref().map(|s| s.ino).ok() != Some(e.d.ino) {
             // Something else was put at the path in the meantime: undo.
@@ -545,6 +581,26 @@ impl Quarantine {
         }
         let qs = qs.unwrap();
         let now_dst = open_at(Some(&dirf), &name).and_then(|f| meta_of(&f));
+        // What we just moved into quarantine must be what we checked (a write in the instant
+        // between the last look and the swap, or a writer that opened it just before) — else both
+        // changed: keep both.
+        let want = e.d.hash.clone().or(dhash.clone());
+        let moved = self.open_file(&e.id).and_then(|f| Ok((meta_of(&f)?, hash_fd(&f)?)));
+        let intact = matches!(&moved, Ok(((m, _), h)) if *m == e.d.meta && want.as_deref().is_none_or(|w| w == h.as_str()));
+        if !intact || holders(&key).open.get(&(e.dev as u32, e.d.ino)).is_some_and(|a| a.write) {
+            let old_q = e.q.clone();
+            if let Ok(((m, st), h)) = moved {
+                e.q = Side { ino: st.ino, meta: m, ctime: Some(st.ctime), hash: Some(h) };
+            }
+            e.d = match &now_dst {
+                Ok((m, st)) => Side { ino: st.ino, meta: m.clone(), ctime: Some(st.ctime), hash: qhash },
+                Err(_) => Side { ctime: None, hash: None, ..old_q },
+            };
+            e.state = "conflict".into();
+            e.note = format!("{} was written to while the replaced file, also changed, was being put back; the version at the path is the replaced file's", dst.display());
+            self.record(e);
+            return Restore::Conflict;
+        }
         let old_q = e.q.clone();
         let mut newq = e.d.clone();
         newq.ctime = Some(qs.ctime);
@@ -565,7 +621,7 @@ impl Quarantine {
 
     /// Re-check every entry: restore, delete or extend (module docs). `grace`: before the low-disk
     /// adjustment. `holders`: enumerates which of the given inodes processes hold (read, write).
-    pub fn sweep(&mut self, ctx: &Ctx, grace: Duration, holders: &dyn Fn(&HashSet<(u32, u64)>) -> crate::sys::ProcFiles) -> SweepReport {
+    pub fn sweep(&mut self, ctx: &Ctx, grace: Duration, holders: Holders) -> SweepReport {
         let mut rep = SweepReport::default();
         let grace = effective_grace(&self.dir, grace);
         let now = now_ms();
@@ -627,7 +683,7 @@ impl Quarantine {
             let writer = access.is_some_and(|a| a.write);
             if !same || writer {
                 match ctx.resolve(&e) {
-                    Where::Path(p) => match self.restore(&mut e, &p, qhash) {
+                    Where::Path(p) => match self.restore(&mut e, &p, qhash.clone(), holders) {
                         Restore::Restored => {
                             rep.restored += 1;
                             self.log.push(format!(
@@ -636,10 +692,14 @@ impl Quarantine {
                                 if same { "a process held the replaced file open for writing" } else { "the replaced file was written to" }
                             ));
                         }
+                        Restore::Conflict => {
+                            rep.new_conflicts += 1;
+                            self.log.push(format!("conflict: {} (`jj aivs dedup --recover`)", e.note));
+                        }
                         Restore::DstChanged if !same => {
                             if e.state != "conflict" {
                                 e.state = "conflict".into();
-                                e.note = format!("both {} and the replaced file in quarantine changed", p.display());
+                                e.note = format!("both {} and the replaced file in quarantine changed ({})", p.display(), describe_change(&e.q, st.as_ref(), qhash.as_deref()));
                                 self.record(&e);
                                 rep.new_conflicts += 1;
                                 self.log.push(format!("conflict: {} (`jj aivs dedup --recover`)", e.note));
@@ -779,6 +839,34 @@ impl DevExt for fs::Metadata {
     fn dev_(&self) -> u64 {
         std::os::unix::fs::MetadataExt::dev(self)
     }
+}
+
+/// What changed in a quarantined file, for conflict notes.
+fn describe_change(want: &Side, st: Option<&Stat>, hash: Option<&str>) -> String {
+    let Some(st) = st else { return "gone or not a regular file".into() };
+    let mut v = vec![];
+    if st.ino != want.ino {
+        v.push("another inode".to_string());
+    }
+    if st.size != want.meta.size {
+        v.push(format!("size {} -> {}", want.meta.size, st.size));
+    }
+    if st.mtime != want.meta.mtime {
+        v.push("mtime".into());
+    }
+    if st.mode != want.meta.mode {
+        v.push(format!("mode {:o} -> {:o}", want.meta.mode & 0o7777, st.mode & 0o7777));
+    }
+    if st.nlink != want.meta.nlink {
+        v.push(format!("links {} -> {}", want.meta.nlink, st.nlink));
+    }
+    if hash.is_some() && hash != want.hash.as_deref() {
+        v.push("content".into());
+    }
+    if v.is_empty() {
+        v.push("metadata (xattrs, ACL or flags)".into());
+    }
+    v.join(", ")
 }
 
 /// The grace period, shortened to `LOW_DISK_GRACE` when the volume is nearly full.

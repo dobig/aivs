@@ -69,7 +69,10 @@ differences:
   one copy, across the main checkout, the bases, the warm build and every workspace, once they have
   been unchanged for 30 s (never a hard link; mode, owner, mtime, xattrs and flags kept, so `jj st`,
   `git status` and cargo see no change; never files open in a process, `.jj`/`.git`, or files in a
-  workspace while it is being written to). And it **warms** the base: it builds the base's cargo
+  workspace while it is being written to). A replaced file is never deleted at once: it waits in a
+  quarantine (`.jj/aivs/.aivs-dedup-quarantine`) for 10 min (`aivs.dedup.grace`) and while any
+  process holds it, and goes back to its path if someone wrote to it meanwhile; if both it and the
+  path changed, both are kept and `jj aivs status` says so (`jj aivs dedup --recover`). And it **warms** the base: it builds the base's cargo
   dependencies once (below), again when `Cargo.lock`, the toolchain or the base change. `jj aivs status`
   (or `jj workspace list --aivs`) shows what it does (log: `.jj/aivs/maint.log`). Off switches:
   `aivs.auto.dedup = false`, `aivs.auto.warm = false`. `jj aivs dedup` still runs a pass by hand

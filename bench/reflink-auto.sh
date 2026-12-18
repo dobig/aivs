@@ -43,11 +43,13 @@ printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n' > "$JJ_CO
 cp -c -R -p "$SEED" "$W/repo" && rm -f "$W/repo/.built"
 R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces; LOG=$W/bench.log
 say() { echo "$mode: $*" | tee -a "$LOG"; }
-# df sampler: elapsed s, free KiB, load
+# df sampler: elapsed s, free KiB, load, KiB held in the dedup quarantine (replaced files waiting for
+# their grace period, from maint.json)
+qkib() { python3 -c "import json; print(json.load(open('$H/maint.json')).get('quarantine_bytes', 0) // 1024)" 2>/dev/null || echo 0; }
 T0=$(now)
-( while :; do echo "$(el $T0) $(freek) $(load)" >> "$W/df.txt"; sleep 2; done ) & sampler=$!
+( while :; do echo "$(el $T0) $(freek) $(load) $(qkib)" >> "$W/df.txt"; sleep 2; done ) & sampler=$!
 trap 'kill $sampler 2>/dev/null' EXIT
-mark() { echo "$(el $T0) $(freek) $(load) # $*" >> "$W/df.txt"; }
+mark() { echo "$(el $T0) $(freek) $(load) $(qkib) # $*" >> "$W/df.txt"; }
 f_start=$(freek)
 usage() { echo "+$(( (f_start - $(freek)) / 1024 )) MiB"; }
 cd "$R"
@@ -92,6 +94,7 @@ if [ "$mode" != daemon-off ]; then
   mark caught-up
   say "daemon caught up $(el $t0) s after the last build; disk $(usage); replaced $(st 'd["totals"]["replaced"]') files, reclaimed ~$(st 'round(d["totals"]["bytes_reclaimed"]/2**20)') MiB (estimate); warm: $(st 'd["warms"].get("main", {})')"
   dp=$(st 'd["pid"]'); say "daemon CPU time so far: $(ps -o time= -p $dp | tr -d ' ') (its own; the warm cargo build is a child: see warm-main.log)"
+  say "dedup quarantine: peak $(awk '$4 > m {m = $4} END {print int(m/1024)}' "$W/df.txt") MiB held (replaced files in their grace period), now $(( $(qkib) / 1024 )) MiB; swapped back $(st 'd["totals"].get("swapped_back", 0)'), restored $(st 'd["totals"].get("quarantine_restored", 0)'), deleted $(st 'd["totals"].get("quarantine_deleted", 0)'), conflicts $(st 'd["totals"].get("quarantine_conflicts", 0)')"
 fi
 python3 -I "$SRC/bench/unshared.py" "$R" "$H" | sed "s/^/$mode: /" | tee -a "$LOG"
 jj workspace add a4 >/dev/null 2>&1; (cd "$WS/a4" && cargo clean -q)
@@ -103,4 +106,4 @@ done
 cd "$R"
 pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 kill $sampler 2>/dev/null
-say "df samples (elapsed s, free KiB, load) in $W/df.txt; logs in $W"
+say "df samples (elapsed s, free KiB, load, quarantine KiB) in $W/df.txt; logs in $W"

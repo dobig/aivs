@@ -274,6 +274,12 @@ pub fn proc_holders(only: &std::collections::HashSet<(u32, u64)>) -> ProcFiles {
     proc_scan(true, Some(only))
 }
 
+/// Like `proc_holders`, file descriptors only (no mappings): ~10x faster.
+#[cfg(target_os = "macos")]
+pub fn proc_fd_holders(only: &std::collections::HashSet<(u32, u64)>) -> ProcFiles {
+    proc_scan(false, Some(only))
+}
+
 #[cfg(target_os = "macos")]
 fn proc_scan(regions: bool, only: Option<&std::collections::HashSet<(u32, u64)>>) -> ProcFiles {
     use std::os::unix::ffi::OsStrExt as _;

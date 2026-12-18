@@ -151,8 +151,8 @@ impl Drop for Stream {
 }
 
 pub fn log(msg: &str) {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    println!("[{t}] {msg}");
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    println!("[{}.{:03}] {msg}", t.as_secs(), t.subsec_millis());
 }
 
 pub fn summary(r: &dedup::Report) -> String {
