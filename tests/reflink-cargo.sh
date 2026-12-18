@@ -30,9 +30,15 @@ EOF
 cat > "$D/build.rs" <<'EOF'
 fn main() {
     println!("cargo:rerun-if-env-changed=DEP_MODE");
+    println!("cargo:rerun-if-env-changed=DEP_EXTRA");
     let m = std::env::var("DEP_MODE").unwrap_or_else(|_| "plain".into());
     let out = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out}/gen.rs"), format!("pub fn mode() -> &'static str {{ \"{m}\" }}\n")).unwrap();
+    // A file in OUT_DIR that no dep-info names (as a proc macro might read one).
+    match std::env::var("DEP_EXTRA") {
+        Ok(x) => std::fs::write(format!("{out}/extra.txt"), x).unwrap(),
+        Err(_) => drop(std::fs::remove_file(format!("{out}/extra.txt"))),
+    }
 }
 EOF
 cat > "$D/src/lib.rs" <<'EOF'
@@ -218,7 +224,56 @@ check "a10 binary right (not the planted unit), odep its own" "[ \"\$(run a10)\"
 check "a10 dep rlib byte-identical to a8's" "cmp \$(deprlib a8) \$(deprlib a10)"
 check "a10: next cargo build is a no-op (twice), cargo test passes" "build a10 && ! grep -q Compiling $W/a10.log && build a10 && ! grep -q Compiling $W/a10.log && (cd $WS/a10 && cargo test -q 2>&1 | grep -q '1 passed')"
 check "warm again: reuses its previous build" "jj aivs warm > $W/warm2.log 2>&1 && grep -q 'reused from $BASES/main.warm' $W/warm2.log && ls $BASES/main.warm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json"
-check "base rm removes the warm build" "jj aivs import wtmp > /dev/null 2>&1 && jj aivs warm --base wtmp >/dev/null 2>&1 && [ -d $BASES/wtmp.warm ] && jj aivs base rm wtmp && [ ! -e $BASES/wtmp.warm ]"
+check "base rm removes the warm build" "jj aivs import wtmp --trust > /dev/null 2>&1 && jj aivs warm --base wtmp >/dev/null 2>&1 && [ -d $BASES/wtmp.warm ] && jj aivs base rm wtmp && [ ! -e $BASES/wtmp.warm ]"
+
+# ---- Import trust (N1): only `--trust` trusts, and never a directory in an aivs workspace, also
+# when it is named through an alias (the firmlink /System/Volumes/Data/..., a symlink).
+check "import without --trust: untrusted" "jj aivs import imp1 --no-jj > $W/imp1.log 2>&1 && jj aivs base list | grep '^imp1' | grep -vq trusted && grep -q 'pass --trust' $W/imp1.log"
+check "import --trust of the main checkout: trusted" "jj aivs import imp2 --trust --no-jj && jj aivs base list | grep '^imp2' | grep -q trusted"
+ln -s "$WS" "$W/wsalias"
+for alias in "/System/Volumes/Data$WS/a10" "$W/wsalias/a10"; do
+  [ -d "$alias" ] || continue
+  check "import --trust refused for an agent workspace named $alias" "! jj aivs import imp3 '$alias' --trust --no-jj 2> $W/imp3.log && grep -q 'Not trusting' $W/imp3.log && ! jj aivs base list | grep -q '^imp3'"
+  check "import of $alias without --trust: untrusted" "jj aivs import imp4 '$alias' --no-jj > /dev/null 2>&1 && jj aivs base list | grep '^imp4' | grep -vq trusted && jj aivs base rm imp4"
+done
+check "warm refuses the untrusted import" "! jj aivs warm --base imp1 2>/dev/null"
+jj aivs base rm imp1 >/dev/null 2>&1; jj aivs base rm imp2 >/dev/null 2>&1
+
+# ---- warm (N3, N4): a build.target-dir from the user's cargo config doesn't send the outputs
+# elsewhere; a warm that records nothing fails and keeps the previous warm build; temporary trees
+# of interrupted warms are removed.
+printf '[build]\ntarget-dir = "%s"\n' "$W/elsewhere" > "$CARGO_HOME/config.toml"
+check "warm with build.target-dir in \$CARGO_HOME/config.toml still records units" "jj aivs warm > $W/warm3.log 2>&1 && grep -q 'Warmed base main: [1-9]' $W/warm3.log && [ ! -e $W/elsewhere ]"
+rm -f "$CARGO_HOME/config.toml"
+before=$(ls -R "$BASES/main.warm" | wc -l)
+check "a warm that records nothing fails, keeps the previous warm build" "! jj aivs warm -- --config 'build.build-dir=\"$W/elsewhere2\"' --target-dir $W/elsewhere2 2> $W/warm4.log && grep -q 'no dependency unit was recorded' $W/warm4.log && [ \"\$(ls -R $BASES/main.warm | wc -l)\" = '$before' ] && ls $BASES/main.warm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json"
+sleep 30 & deadpid=$!; kill $deadpid; wait $deadpid 2>/dev/null
+mkdir -p "$R/.jj/aivs/tmp/warm-$deadpid/main/target/debug" && head -c 100000 /dev/urandom > "$R/.jj/aivs/tmp/warm-$deadpid/main/target/debug/big"
+check "an interrupted warm's temporary tree is removed by the next warm" "jj aivs warm >/dev/null 2>&1 && [ ! -e $R/.jj/aivs/tmp/warm-$deadpid ]"
+
+# ---- Reuse key (N5): cargo's own settings and secrets don't stop reuse, and never reach a dump.
+(cd "$WS/a10" && cargo clean -q -p dep)
+check "CARGO_TERM_COLOR/CARGO_NET_*/CARGO_HTTP_*/a token in the environment: still reused from the warm base" "build a10 CARGO_TERM_COLOR=always CARGO_NET_RETRY=7 CARGO_HTTP_TIMEOUT=9 CARGO_REGISTRY_TOKEN=s3cr3t-tok && grep -q 'dep-[0-9a-f]*: reused from $BASES/main.warm (trusted)' $W/a10.log && [ \"\$(run a10)\" = '$PLAIN' ]"
+(cd "$WS/a10" && cargo clean -q -p dep)
+check "AIVS_RUSTC_DEBUG=key dump has no secret" "build a10 AIVS_RUSTC_DEBUG=key CARGO_REGISTRY_TOKEN=s3cr3t-tok && ls $WS/a10/target/debug/build/dep/*/out/.aivs-rustc-key.txt && ! grep -rq s3cr3t-tok $WS/a10/target"
+
+# ---- OUT_DIR (N6): the build script reran here and wrote a file no dep-info names: no reuse.
+check "a10 with DEP_EXTRA=1: OUT_DIR differs, dep compiled, not reused" "build a10 DEP_EXTRA=1 && grep -q 'dep-[0-9a-f]*: OUT_DIR contents differ' $W/a10.log && ! grep -q 'dep-[0-9a-f]*: reused' $W/a10.log && grep -q 'Compiling dep' $W/a10.log"
+check "a10 back to the base state: reused again" "build a10 && grep -q 'dep-[0-9a-f]*: reused from $BASES/main.warm' $W/a10.log && [ \"\$(run a10)\" = '$PLAIN' ]"
+
+# ---- A repository whose own .cargo/config.toml sets rustc-wrapper (N2): every workspace gets a
+# copy, which wins over aivs' config, so aivs' wrapper doesn't run there. The warning says so.
+R2=$W/repo2; mkdir -p "$R2/src" "$R2/.cargo"; cd "$R2"
+printf '[package]\nname = "solo"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+echo 'fn main() { println!("solo"); }' > src/main.rs
+printf '[build]\nrustc-wrapper = "/usr/bin/env"\n' > .cargo/config.toml
+echo /target/ > .gitignore
+git init -q && gitc add -A && gitc commit -qm init && jj git init --colocate >/dev/null 2>&1
+check "repo .cargo/config.toml rustc-wrapper: init warns that aivs' wrapper does not run" "jj aivs init --backend reflink > $W/r2init.log 2>&1 && grep -q 'config.toml sets build.rustc-wrapper = \"/usr/bin/env\".*does NOT run' $W/r2init.log"
+check "and workspace add warns too" "jj workspace add s1 2>&1 | grep -q 'does NOT run'"
+check "it is true: a build in s1 runs without aivs' wrapper (path-dependent)" "cd $R2/.jj/aivs/workspaces/s1 && cargo build -q && ./target/debug/solo | grep -q solo && grep -qa '$R2/.jj/aivs/workspaces/s1' target/debug/solo"
+check "warm of a repository without dependencies: fails, records nothing" "cd $R2 && ! jj aivs warm 2> $W/r2warm.log && grep -q 'no dependency unit was recorded' $W/r2warm.log && [ ! -e $R2/.jj/aivs/bases/main.warm ]"
+cd "$R"
 
 # ---- Warnings about wrappers the user configured.
 check "RUSTC_WRAPPER in the environment: warning names AIVS_RUSTC_WRAPPER" "RUSTC_WRAPPER=/bin/echo jj workspace add aw1 2>&1 | grep -q 'AIVS_RUSTC_WRAPPER=/bin/echo'"
