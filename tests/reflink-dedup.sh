@@ -10,7 +10,8 @@ export PATH=$HOME/.cargo/bin:$PATH
 rm -rf "$W"; mkdir -p "$W/bin"; W=$(cd "$W" && pwd -P)
 ln -s "$here/target/release/aivs" "$W/bin/jj"
 export PATH=$W/bin:$PATH JJ_CONFIG=$W/jjconfig.toml AIVS_AGENT=0
-printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n[snapshot]\nmax-new-file-size = "1GiB"\n' > "$JJ_CONFIG"
+# The maintenance daemon is off here: this suite checks `jj aivs dedup` itself (tests/reflink-auto.sh covers the daemon).
+printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n[snapshot]\nmax-new-file-size = "1GiB"\n[aivs.auto]\ndedup = false\nwarm = false\n' > "$JJ_CONFIG"
 pass=0; fail=0
 check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 jq_() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
@@ -35,7 +36,7 @@ for w in a1 a2; do
 done
 chmod 751 "$WS/a2/target/release/deps/libbig.rlib"
 xattr -w user.aivs.test kept "$WS/a2/data.bin"
-head -c 8000 /dev/urandom > "$W/small"; cp "$W/small" "$WS/a1/small.bin"; cp "$W/small" "$WS/a2/small.bin"
+head -c 3000 /dev/urandom > "$W/small"   # below the 4 KiB default minimum; cp "$W/small" "$WS/a1/small.bin"; cp "$W/small" "$WS/a2/small.bin"
 mkdir -p "$WS/a1/.jj/x" "$WS/a2/.jj/x"; cp "$W/edit" "$WS/a1/.jj/x/m"; cp "$W/edit" "$WS/a2/.jj/x/m"
 st1=$(cd "$WS/a1" && jj st); st2=$(cd "$WS/a2" && jj st)
 gs2=$(cd "$WS/a2" && git status --porcelain)
@@ -122,10 +123,14 @@ check "gc dedups" "jj --config aivs.dedup.quiet-period=0 aivs gc | grep -q 'Repl
 check "min-size option" "jj aivs dedup --min-size 1G --quiet-period 0 --json | jq_ 'd[\"candidates\"]' | grep -qx 0"
 
 # --watch: FSEvents, per-path debounce, then dedup.
+# Deterministic under load: wait for the watcher's own messages (its stream runs once it prints
+# `watching`; it prints `idle` once nothing is left to do), not for fixed times.
+waitfor() { local i; for i in $(seq 1 $(( $2 * 5 ))); do grep -q "$1" "$W/watch.out" && return 0; sleep 0.2; done; return 1; }
 jj aivs dedup --watch --quiet-period 2 > "$W/watch.out" 2>&1 & watcher=$!
-sleep 2
+check "watch started" "waitfor watching 120"
 cp "$W/edit" "$WS/a1/w.bin"; cp "$W/edit" "$WS/a2/w.bin"
-for i in $(seq 1 20); do sleep 1; grep -q 'replaced [1-9]' "$W/watch.out" && break; done
+waitfor 'replaced [1-9]' 180
+check "watch idle afterwards" "waitfor 'idle (replaced [1-9]' 180"
 kill -INT $watcher; wait $watcher
 cat "$W/watch.out"
 check "watch replaced the new duplicate" "grep -q 'replaced [1-9]' $W/watch.out"
@@ -135,5 +140,6 @@ check "after watch: nothing left" "[ \"\$(echo '$out' | jq_ 'd[\"duplicates\"]')
 check "verify" "jj aivs verify"
 
 echo "reflink dedup: $pass passed, $fail failed"
+pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 [ -z "${KEEP:-}" ] && rm -rf "$W"
 [ $fail = 0 ]
