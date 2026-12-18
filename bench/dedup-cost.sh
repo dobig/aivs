@@ -44,9 +44,9 @@ import json, sys
 d = json.load(open(sys.argv[1])); which, r = sys.argv[2], sys.argv[3]
 wall, user, sys_, kib = float(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6]), int(sys.argv[7])
 q = d.get("quarantine", {})
-print("%s round %s: replaced %d in %.2f s wall (pass %d ms), cpu %.2f s; %.0f files/s, %.0f MB/s; quarantine %d files, %.0f MiB; swapped back %d"
+print("%s round %s: replaced %d in %.2f s wall (pass %d ms), cpu %.2f s; %.0f files/s, %.0f MB/s; quarantine %d files, %.0f MiB; swapped back %d; safeguards %s"
       % (which, r, d["replaced"], wall, d["ms"], user + sys_, d["replaced"] / max(wall, 1e-3), kib / 1024 / max(wall, 1e-3),
-         q.get("files", 0), q.get("bytes", 0) / 2**20, d.get("swapped_back", 0)))
+         q.get("files", 0), q.get("bytes", 0) / 2**20, d.get("swapped_back", 0), d.get("safety_ms", "-")))
 EOF
     rm -rf "$R"
   done

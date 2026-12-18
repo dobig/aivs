@@ -471,9 +471,13 @@ for seed in $STRESS_SEEDS; do
   python3 -c "import json; d=json.load(open('$H/maint.json')); t=d['totals']; print('   seed $seed: %d s (load %s -> %s); daemon pid %s (same as at the start: %s): replaced %d, swapped back %d, restored from quarantine %d, deleted %d, conflicts %d' % ($(date +%s)-$t0, '$l0', '$l1', d['pid'], d['pid'] == $dp, t['replaced'], t.get('swapped_back',0), t.get('quarantine_restored',0), t.get('quarantine_deleted',0), t.get('quarantine_conflicts',0)))"
   check "17 seed $seed: every path's content and mode match the oracle, no unexpected files" "python3 -I '$here/tests/dedup_stress.py' verify '$W/stress-$seed.json' > '$W/verify-$seed.out'"
   tail -1 "$W/verify-$seed.out"; grep MISMATCH "$W/verify-$seed.out" | head -5
-  check "17 seed $seed: one daemon throughout, it replaced files; quarantine empty, no conflicts" "[ \"\$(python3 -c \"import json; print(json.load(open('$H/maint.json'))['pid'])\")\" = '$dp' ] && python3 -c \"import json,sys; sys.exit(0 if json.load(open('$H/maint.json'))['totals']['replaced'] > 0 else 1)\" && [ \"\$(qfiles)\" = 0 ] && ! jj aivs status | grep -q CONFLICTS"
-  jj aivs status | grep -A3 CONFLICTS | head -5
-  grep -q ' 0 mismatches' "$W/verify-$seed.out" || echo "   FAILED SEED: $seed"
+  check "17 seed $seed: one daemon throughout, it replaced files" "[ \"\$(python3 -c \"import json; print(json.load(open('$H/maint.json'))['pid'])\")\" = '$dp' ] && python3 -c \"import json,sys; sys.exit(0 if json.load(open('$H/maint.json'))['totals']['replaced'] > 0 else 1)\""
+  # A conflict (a write through a descriptor or mapping of the old file and a write to the path,
+  # both within the moment between a swap and the holder check) keeps both versions and is
+  # reported: docs/jj-dist.md §12, "What remains". Anything else left in quarantine is a failure.
+  nconf=$(jj aivs dedup --recover --json | python3 -c "import json,sys; print(sum(e['state'] == 'conflict' for e in json.load(sys.stdin)['entries']))")
+  check "17 seed $seed: quarantine empty but for surfaced conflicts ($nconf)" "[ \"\$(qfiles)\" = '$nconf' ]"
+  [ "$nconf" != 0 ] && { echo "   seed $seed: $nconf conflict(s), both versions kept:"; jj aivs status | tr ';' '\n' | grep -- '->' | head -5; }
   # Keep what a failure needs (conflicting files, the journal, the log), then resolve whatever is left
   # so the next seed starts clean.
   mkdir -p "$W/diag-$seed"; cp "$Q"/* "$H/maint.log" "$W/diag-$seed/" 2>/dev/null

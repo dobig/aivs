@@ -958,6 +958,62 @@ What remains:
   path, as with any deleted file.
 * A shared mapping whose inheritance was changed to copy with `minherit` is taken for a private one.
 
+**Tests** (`tests/reflink-dedup-safety.sh`; `ONLY="1 2"` runs sections, `STRESS=1` the long stress):
+every window driven with the test hooks, each checking that the writer's data ends up at the path
+with the right metadata and that nothing is left behind:
+1. a writer opening `dst` right before the swap with `O_RDWR`, `O_WRONLY`, `O_APPEND`, `O_TRUNC`, or
+   a shared writable mapping, writing afterwards: swapped back, the write at the path;
+2. the same writer invisible (`blind`), and one opening the quarantined file after the holder check:
+   restored from quarantine by the next sweep;
+3. a same-size write with the mtime put back, after the swap (restored) and entirely inside the
+   window (seen by the hash right after the swap);
+4. a shared writable mapping made in the window, fd closed, written later;
+5. readers (fd, read-only mapping, `tail -f`, a running executable): replaced, read the same bytes,
+   kept in quarantine while they run, deleted after;
+6. a hard link made in the window: swapped back, path and link one file;
+7. chmod, chgrp, xattr set/removed, `nodump`, an ACL entry in the window, and the same through a
+   descriptor held from the window after the swap: the user's latest metadata at the path;
+8. `dst` moved away, deleted, replaced by an editor's save, a symlink or a directory, at two stages:
+   untouched, no clone or entry left;
+9. parent directory renamed or deleted, a workspace forgotten and a base removed mid-pass;
+10. a conflict (both versions changed): listed by `jj aivs status`, `jj workspace list --aivs`,
+    `jj workspace list --json`, `--recover`; `--restore` both ways, `--discard`;
+11. SIGKILL at every stage of a replacement and of a sweep (also of the daemon, restarted by the next
+    jj command): the right content, the restore done exactly once, nothing left;
+13. a full disk (200 MB APFS image filled with data, then metadata: `no_space`), the 60 s grace on a
+    nearly full volume, a read-only directory (`permission`), mode 0444, `uchg` (`flags`), a sticky
+    directory;
+14. a 255-byte name, NFC/NFD names, case, a user's `.aivs-dedup.123.4` file, a user's directory
+    named like the quarantine;
+15. a volume mounted inside a workspace, and a workspace root on another volume (`other_volume`);
+16. the daemon and manual passes racing while a workspace runs `git checkout` of 150 files back and
+    forth, an editor saves, 200 files are created and deleted in a loop, and jj snapshots;
+17. the stress oracle (`tests/dedup_stress.py`): 8 processes doing random operations on 48 files
+    (16 per workspace, contents from 6 templates, so mostly duplicates) — writes through descriptors
+    held up to 1.2 s (`O_RDWR`/`O_WRONLY`/`O_APPEND`/`O_TRUNC`), same-size writes with the mtime put
+    back, writes through shared mappings whose fd was closed, atomic saves, truncation, chmod, hard
+    links that come and go, rewrites to a template — against the daemon with a 0.2 s quiet period,
+    2 s grace and random delays of up to 25 ms before every swap; each path belongs to one process,
+    which knows what it must contain; after the daemon is idle and the quarantine empty, every
+    path's content and mode must match and no other file may exist. Plus `cargo test` units for the
+    batch path (writers, mappings, readers, undetected writes, conflicts and `--recover`, metadata
+    before and after the swap, removed workspaces, editor saves, journal recovery).
+
+The stress oracle found three real bugs before it passed: the swap back of a file changed right
+around its swap waited for the whole batch and the holder enumeration (~1.5 s under load), so a
+write to the path in the meantime made a conflict; a restore enumerated holders *before* its swap
+(~0.15 s), so a write to the path then went into quarantine under a stale baseline and could later
+be overwritten; and the baseline of a quarantined file was taken after the swap (a change already
+in it was invisible to quick sweeps).
+
+**Cost** (`bench/dedup-cost.sh`, one pass replacing 2,000 duplicate files of 4 KiB–16 MiB, 5.7 GB,
+hashes cached; M3 Ultra, load 7–10 from other jobs): before the safeguards 3.0 s wall, 2.1 s CPU
+(660 files/s); with them 9.6 s wall, 7.4 s CPU (207 files/s): re-hashing the old files after their
+swap 3.1 s (once, from the page cache; a second time only if their ctime moved), 96 process
+enumerations 1.8 s (per batch of 64: descriptors before the swaps ~5 ms, descriptors after ~5 ms,
+descriptors and mappings ~60 ms), journal fsyncs 0.18 s, the rest metadata digests (xattrs, ACL).
+The replaced copies stay on disk for the grace period: here 5.7 GB for 10 minutes.
+
 Since the maintenance daemon (below) the roots also include the warm builds
 (`<home>/bases/*.warm`) and the user's own checkout (the jj workspace holding the repository, never its
 `.jj` or `.git`), and the default minimum size is 4 KiB, APFS's block size (a smaller file can't

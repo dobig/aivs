@@ -317,6 +317,7 @@ impl Watcher {
         self.q_logged = std::mem::take(&mut q.extended_logged);
         self.note_sweep(&r.sweep);
         self.totals.swapped_back += r.swapped_back;
+        self.totals.quarantine_conflicts += r.conflicts;
         for l in &r.log {
             log(l);
         }

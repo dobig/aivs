@@ -172,6 +172,16 @@ pub fn swap_at(a_dir: &File, a: &CStr, b_dir: &File, b: &CStr) -> io::Result<()>
 pub fn hash_fd(f: &File) -> io::Result<String> {
     use std::os::unix::fs::FileExt as _;
     let mut h = blake3::Hasher::new();
+    let size = f.metadata()?.len();
+    if size >= 64 << 10 {
+        // Mapped: no copy (one core: the daemon runs in the background band).
+        // SAFETY: a read-only mapping of a regular file; a concurrent write can only make the hash
+        // differ, which is what the callers look for.
+        if let Ok(m) = unsafe { memmap2::Mmap::map(f) } {
+            h.update(&m);
+            return Ok(h.finalize().to_hex().to_string());
+        }
+    }
     let mut buf = vec![0u8; 1 << 20];
     let mut off = 0u64;
     loop {
