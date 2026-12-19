@@ -57,6 +57,10 @@ symlinks before AppArmor attaches. A copy at another path would silently fall ba
 
 ## 3. Usage: from clone to N agent workspaces
 
+The paths below are the FUSE backend's (Linux). With the reflink backend (macOS, §12) a workspace is
+`<repo-parent>/<repo-name>.aivs/workspaces/<ws>`, and `workspace run/shell` run there (no stable path).
+`jj workspace root --name <ws>` prints the path in both cases.
+
 ```sh
 jj git clone https://example.com/proj.git proj && cd proj   # colocated (jj's default) or --no-colocate: both work
 cargo build                       # optional: build outputs in the checkout become part of the base
@@ -85,11 +89,14 @@ Defaults come from the repo config (`jj config set --repo …`, written by `jj a
 | `aivs.enabled` | `false` | `jj workspace add` creates aivs workspaces (else upstream behaviour) |
 | `aivs.home` | FUSE: `<repo>/.jj/aivs`; reflink: `<repo-parent>/<repo-name>.aivs` (or `$AIVS_HOME`) | store, bases, workspace headers, `daemon.log`, `ctl.sock`, `maint.json`, quarantine, trash |
 | `aivs.home-layout` | `sibling` (written by `jj aivs init`, reflink) | without `aivs.home`: `sibling` = `<repo-parent>/<repo-name>.aivs`, `jj` = `<repo>/.jj/aivs`; a reflink repo without the key keeps `.jj/aivs` if it exists (§12, layout) |
-| `aivs.mnt` | `<home>/mnt` (or `$AIVS_MNT`) | FUSE mount; workspace `X` is `<mnt>/X` |
+| `aivs.mnt` | FUSE: `<home>/mnt`; reflink: `<home>/workspaces` (or `$AIVS_MNT`) | FUSE mount, or the reflink workspace directory; workspace `X` is `<mnt>/X` |
 | `aivs.default-base` | `main` | base for `jj workspace add` |
 | `aivs.stable-name` | `ws` | stable path `<mnt>/<stable-name>` used by `workspace run/shell` |
 | `aivs.daemon-args` | — | extra `jj aivs mount` flags for the auto-started daemon (e.g. `["--threads", "8"]`) |
 | `aivs.dirty-set` | `true` | use the daemon's dirty set for snapshots (`false` = always a full scan, like `local`) |
+
+Every `aivs.*` setting (also the macOS daemon, dedup and cargo keys of §12 and the agent keys) is listed in
+the [configuration reference of the user guide](guide.md#configuration-reference).
 
 `jj aivs init` options: `--base NAME`, `--home/--mnt` (recorded in the repo config), `--no-base`, and
 `--move`: the checkout's files are moved into the store instead of copied (no second copy on disk). The
@@ -109,7 +116,7 @@ jj aivs snapshot prep built && jj workspace forget prep
 jj workspace add agent1 --base built     # starts with node_modules/ and dist/ present, 0 bytes copied
 ```
 
-Tool commands (`jj aivs --help`): `init import mount umount status new rm run shell snapshot gc verify du base`.
+Tool commands (`jj aivs --help`): `init warm import mount umount status new rm overlap land run shell snapshot gc op-prune dedup verify du base`.
 `jj aivs run/shell` = `jj workspace run/shell`. `aivs aivs run <ws> --mnt M -- cmd` (with `--mnt` or
 `$AIVS_MNT`) is a fast path that enters without loading any jj config (used by the tests).
 
@@ -305,7 +312,7 @@ its bookmarks on every command). Non-colocated repos work as before.
 
 ```sh
 jj git clone https://example.com/proj.git proj && cd proj     # colocated
-jj aivs init && jj workspace add agent1 && cd .jj/aivs/mnt/agent1
+jj aivs init && jj workspace add agent1 && cd "$(jj workspace root --name agent1)"   # FUSE: .jj/aivs/mnt/agent1
 git status            # clean, right after `workspace add`
 git switch -c fix-1 && $EDITOR src/x.rs && git commit -am fix    # pre-commit hooks run; jj sees the commit
 gh pr status          # gh resolves the repo from the shared remote config
@@ -925,8 +932,9 @@ wrote into an unlinked inode, and the write was lost from the path. Two safeguar
    exchanged; a record without its file → dropped; files of another epoch (the journal was lost) →
    orphans, listed, never deleted automatically. Paths are stored relative to their root (workspace,
    base, warm build, checkout), so a moved repository keeps a valid journal.
-4. *Where.* The quarantine is `<home>/.aivs-dedup-quarantine` (inside `.jj`, so neither jj nor git
-   sees it; never a dedup root; a directory of that name is never entered by a scan). Clones are
+4. *Where.* The quarantine is `<home>/.aivs-dedup-quarantine` (in the aivs home: `<repo>.aivs/` by default,
+   `.jj/aivs` in repositories set up before the field fixes; outside every workspace and the checkout's
+   tracked files, so neither jj nor git sees it; never a dedup root; a directory of that name is never entered by a scan). Clones are
    made there and swapped across directories (same volume), so the old file never sits next to the
    user's. A file on another volume than the aivs home is never replaced (`other_volume`; clones and
    renames can't cross volumes, so nothing is ever copied or EXDEV-renamed): with the default layout
@@ -1766,10 +1774,11 @@ earlier binary (home in `.jj/aivs`):
   made path-independent by the rustc wrapper (above), but caches keyed on absolute paths stay per
   workspace: rustc's incremental cache (the first edit in a new workspace recompiles each edited
   crate in full), `tsbuildinfo`, node tooling.
-* Workspace creation is O(files). In-kernel cloning costs about 15 µs per file here (a 255k-file
-  tree: 4 s; APFS serializes clones on a volume, so parallel clones don't help), plus re-linking the
-  base's hard-link groups and building the git index of the tracked files; see the field test above
-  for a 260k-file monorepo.
+* Workspace creation is O(files). In-kernel cloning costs about 15 µs per file for a flat synthetic
+  tree (255k files in 2.5k directories: 4.2 s) and about 50 µs per entry for a real monorepo with
+  many directories and symlinks (301k entries: 15–26 s per `jj workspace add`, field test above);
+  APFS serializes clones on a volume, so parallel clones don't help. Re-linking the base's
+  hard-link groups and building the git index of the tracked files come on top.
 * `jj st` scans the whole tree, at the same cost as upstream jj. Set `fsmonitor.backend = "watchman"` for
   big repos.
 * `aivs overlap` sees committed and snapshotted changes (and trunk's since the fork point), not

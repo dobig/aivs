@@ -320,6 +320,9 @@ done
 | `aivs.auto.warm` (bool) | reflink, macOS: the maintenance daemon warms trusted bases with a `Cargo.toml`; default true (needs `aivs.cargo.reuse`) |
 | `aivs.auto.rescan-interval` (seconds) | the daemon's periodic full dedup pass; default 3600 |
 
+The other settings (setup, operation log, cargo wrapper, FUSE) are in the
+[configuration reference of the user guide](guide.md#configuration-reference).
+
 Internal (set by aivs; do not set them yourself): `AIVS_AGENT_REEXEC`, `AIVS_INJECTED_JJ_EDITOR`,
 `AIVS_ORIG_JJ_EDITOR`.
 

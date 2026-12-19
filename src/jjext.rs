@@ -194,7 +194,7 @@ enum AivsCmd {
         #[arg(long)]
         no_base: bool,
         /// How workspaces are made: `fuse` (daemon + store; O(1) creation, dirty set, stable path) or
-        /// `reflink` (CoW clones of the base: APFS clonefile, btrfs/XFS FICLONE; no daemon).
+        /// `reflink` (CoW clones of the base: APFS clonefile, btrfs/XFS FICLONE; no FUSE daemon).
         /// `auto`: macOS → reflink if the filesystem supports it, else fuse; Linux → fuse.
         #[arg(long, default_value = "auto", value_parser = ["auto", "fuse", "reflink"])]
         backend: String,
@@ -569,7 +569,10 @@ impl Loc {
     /// Error for a FUSE-only command run on a reflink repo.
     fn fuse_only(&self, what: &str) -> Result<(), CommandError> {
         if self.backend == ops::Backend::Reflink {
-            return Err(user_error(format!("`{what}` does not apply to the reflink backend (no daemon, no store)")));
+            return Err(user_error(format!("`{what}` does not apply to the reflink backend (no FUSE mount, no store)")).hinted(
+                "The maintenance daemon (dedup, warm) follows settings: `jj config set --repo aivs.auto.dedup false` and \
+                 `jj config set --repo aivs.auto.warm false`; the next jj command in the repository then stops it.",
+            ));
         }
         Ok(())
     }
