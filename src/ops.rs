@@ -479,6 +479,7 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
         crate::trash::remove(home, &tree).with_context(|| format!("remove {}", tree.display()))?;
     }
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
+    let _ = std::fs::remove_file(base::fork_path(home, name));
     let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
     let warm = crate::cargowrap::warm_dir(home, name);
     if warm.exists() {

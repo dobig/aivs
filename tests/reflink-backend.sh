@@ -56,6 +56,34 @@ check "base rm refused while used" "! jj aivs base rm built"
 check "land" "(cd $WS/a3 && echo l > l.txt && jj commit -m l) && jj land a3 && [ ! -e $WS/a3 ]"
 check "verify after" "jj aivs verify"
 
+# ---- Default layout: the home next to the repository, no `.jj`/`.git` in any workspace path
+# (Tailwind v4's scanner stops honouring .gitignore below one: 2M files scanned instead of 2k).
+check "home is <repo>.aivs, recorded as aivs.home-layout = sibling" "[ -d $W/repo.aivs/bases ] && [ -f $W/repo.aivs/.aivs-home ] && [ \"\$(jj config get aivs.home-layout)\" = sibling ] && [ ! -e .jj/aivs ]"
+check "no workspace path has a .jj or .git component" "jj workspace add p1 >/dev/null 2>&1 && p=\$(jj workspace root --name p1) && [ \"\$p\" = $WS/p1 ] && ! echo \"\$p\" | tr / '\\n' | grep -qx -e .jj -e .git"
+check "the cargo config is above the workspaces only, not in the repository's parent" "[ -f $WS/.cargo/config.toml ] && [ ! -e $W/.cargo ] && [ ! -e $R/.cargo ]"
+check "jj aivs status names the home" "jj aivs status | grep -q $W/repo.aivs"
+# A repository set up before (home in .jj/aivs, no aivs.home-layout) keeps it.
+L=$W/legacy; mkdir -p "$L" && (cd "$L" && git init -q && echo a > a && git add a && git -c user.name=t -c user.email=t@t commit -qm a && jj git init --colocate >/dev/null 2>&1 && mkdir -p .jj/aivs)
+check "an existing .jj/aivs home is kept (no silent move)" "(cd $L && jj aivs init --backend reflink >/dev/null 2>&1 && [ -d .jj/aivs/bases/main.tree ] && [ ! -e $W/legacy.aivs ] && jj workspace add l1 >/dev/null 2>&1 && [ -d .jj/aivs/workspaces/l1 ])"
+# The sibling can't be created: a clear error that names --home.
+U=$W/ro/repo; mkdir -p "$U" && (cd "$U" && git init -q && echo a > a && git add a && git -c user.name=t -c user.email=t@t commit -qm a && jj git init --colocate >/dev/null 2>&1); chmod 555 "$W/ro"
+check "unwritable parent: init fails and suggests --home" "(cd $U && ! jj aivs init --backend reflink 2> $W/ro.err) && grep -q 'Cannot create the aivs home' $W/ro.err && grep -q -- '--home' $W/ro.err"
+check "--home elsewhere on the volume works" "(cd $U && jj aivs init --backend reflink --home $W/ro-home >/dev/null 2>&1 && jj workspace add r1 >/dev/null 2>&1 && [ -d $W/ro-home/workspaces/r1 ])"
+chmod 755 "$W/ro"
+# Optional: Tailwind's oxide scanner on a workspace (AIVS_TEST_OXIDE=<dir of an installed
+# @tailwindcss/oxide package>; nothing is installed): it must honour .gitignore there.
+if [ -n "${AIVS_TEST_OXIDE:-}" ] && command -v node >/dev/null; then
+  mkdir -p "$WS/p1/ignored" && for i in $(seq 200); do echo "<div class=\"p-$i\">" > "$WS/p1/ignored/f$i.html"; done; echo /ignored/ >> "$WS/p1/.gitignore"
+  cat > "$W/scan.mjs" <<'EOF'
+import { createRequire } from 'node:module';
+const req = createRequire(process.argv[2] + '/package.json');
+const { Scanner } = req(process.argv[2]);
+const s = new Scanner({ sources: [{ base: process.argv[3], pattern: '**/*', negated: false }] });
+s.scan(); console.log(s.files.length);
+EOF
+  check "oxide scanner honours .gitignore in a workspace" "[ \"\$(node $W/scan.mjs $AIVS_TEST_OXIDE $WS/p1)\" -lt 50 ]"
+fi
+
 echo "reflink backend: $pass passed, $fail failed"
 pkill -f "__aivs-maint --home $W/" 2>/dev/null; for i in $(seq 50); do pgrep -f "__aivs-maint --home $W/" >/dev/null || break; sleep 0.2; done
 [ -z "${KEEP:-}" ] && rm -rf "$W"

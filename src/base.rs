@@ -63,6 +63,18 @@ pub struct Base {
 
 /// Copy of the source checkout's jj `tree_state` (sparse patterns + stat cache) taken at import:
 /// the template for new workspaces, independent of what later happens to the checkout.
+/// Base imported from a working-copy commit with changes (`@` dirty at `jj aivs init`): the
+/// commit new workspaces fork from by default, `@-` (one line, a commit id). The base's files and
+/// tree_state are `@`'s; the first checkout of a new workspace writes `@-`'s versions of the
+/// changed files, so the main checkout's uncommitted changes never flow into workspaces.
+pub fn fork_path(home: &Path, name: &str) -> PathBuf {
+    home.join("bases").join(format!("{name}.fork"))
+}
+
+pub fn read_fork(home: &Path, name: &str) -> Option<String> {
+    fs::read_to_string(fork_path(home, name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn tree_state_path(home: &Path, name: &str) -> PathBuf {
     home.join("bases").join(format!("{name}.jj-tree-state"))
 }

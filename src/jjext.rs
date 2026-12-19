@@ -1181,7 +1181,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let revisions: Vec<RevisionArg> =
         am.try_get_many::<RevisionArg>("revisions").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
     let parent_ids: Vec<CommitId> = if revisions.is_empty() {
-        vec![base_commit_id.clone()]
+        vec![default_parent(&repo, &loc, &base_name, &base_commit_id).await]
     } else {
         old_wc.resolve_some_revsets(ui, &revisions).await?.into_iter().collect()
     };
@@ -1296,6 +1296,18 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     )?;
     writeln!(ui.hint_default(), "Enter it with `jj workspace run {aname} -- <cmd>` or `jj workspace shell {aname}`.")?;
     Ok(())
+}
+
+/// Where a new workspace of base `base` starts without `-r`: the base's commit, or, for a base
+/// imported from a working-copy commit with changes, that commit's parent (base.rs `fork_path`),
+/// so the main checkout's uncommitted changes don't flow into the workspaces.
+async fn default_parent(repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, loc: &Loc, base: &str, base_commit: &CommitId) -> CommitId {
+    if let Some(id) = base::read_fork(&loc.home, base).and_then(|f| CommitId::try_from_hex(&f)) {
+        if repo.store().get_commit_async(&id).await.is_ok() {
+            return id;
+        }
+    }
+    base_commit.clone()
 }
 
 /// `jj workspace add PREFIX --count N [--start K]`: N aivs workspaces PREFIX<K>.. in one jj
@@ -1461,11 +1473,14 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         am.try_get_many::<String>("message_paragraphs").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
     let description = join_message_paragraphs(&paragraphs);
     let mut tx = old_wc.start_transaction();
-    let tree = base_commit.tree();
+    let fork_id = default_parent(&repo, &loc, &base_name, &base_commit_id).await;
+    let parent_commit = if fork_id == base_commit_id { base_commit.clone() } else { repo.store().get_commit_async(&fork_id).await? };
+    let tree = parent_commit.tree();
+    let head_rev = fork_id.hex();
     let mut commits = Vec::with_capacity(names.len());
     for n in &names {
         let wn: WorkspaceNameBuf = n.as_str().into();
-        let mut builder = tx.repo_mut().new_commit(vec![base_commit_id.clone()], tree.clone()).detach();
+        let mut builder = tx.repo_mut().new_commit(vec![fork_id.clone()], tree.clone()).detach();
         if !description.is_empty() {
             builder.set_description(&description);
             let d = add_trailers(ui, &tx, &builder).await?;
@@ -1474,7 +1489,7 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         let c = builder.write(tx.repo_mut()).await?;
         tx.repo_mut().edit(wn.clone(), &c).await?;
         if git_backend.is_some() {
-            tx.repo_mut().set_git_head_target(&wn, RefTarget::normal(base_commit_id.clone()));
+            tx.repo_mut().set_git_head_target(&wn, RefTarget::normal(fork_id.clone()));
         }
         commits.push(c);
     }
@@ -1493,14 +1508,15 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
             let wsdir = loc.mnt.join(n);
             if loc.backend == ops::Backend::Reflink {
                 // Per clone (own inodes and ctimes), see Loc::worktree_index.
-                let own = match loc.worktree_index(&base_name, &gb.git_repo(), &rev, n) {
+                // After the checkout: the files are the parent's (`@-` of a dirty base).
+                let own = match loc.worktree_index(&base_name, &gb.git_repo(), &head_rev, n) {
                     Ok((p, _)) => Some(p),
                     Err(e) => {
                         writeln!(ui.warning_default(), "Could not prepare the git index of {n} ({e:#}); git will rebuild it")?;
                         None
                     }
                 };
-                let r = gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, own.as_deref());
+                let r = gitwt::create(gb.git_repo_path(), &wsdir, n, &head_rev, own.as_deref());
                 loc.drop_worktree_index(own.as_deref());
                 r.map_err(|e| ae(e.context("create the git worktree")))?;
             } else {
@@ -1559,27 +1575,36 @@ pub(crate) async fn snapshot_workspace_at(ui: &mut Ui, helper: &CommandHelper, p
     let mut h: WorkspaceCommandHelper = helper.for_workable_repo(ui, ws, repo)?;
     h.maybe_snapshot(ui).await?;
     let id = h.get_wc_commit_id().ok_or_else(|| user_error("workspace has no working-copy commit"))?.clone();
-    let rev = if for_base { base_commit_for(ui, h.repo(), &id).await? } else { id.hex() };
+    let rev = if for_base { base_commit_for(ui, h.repo(), &id).await?.0 } else { id.hex() };
     Ok((rev, h.workspace_root().join(".jj/working_copy/tree_state")))
 }
 
 /// The commit a base of working-copy commit `id` is recorded at: its parent when `@` has no
 /// changes (same tree), so new workspaces don't build on another workspace's mutable `@`.
-async fn base_commit_for(ui: &Ui, repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, id: &CommitId) -> Result<String, CommandError> {
+async fn base_commit_for(ui: &Ui, repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, id: &CommitId) -> Result<(String, Option<String>), CommandError> {
     let c = repo.store().get_commit_async(id).await?;
     if let [p] = c.parent_ids() {
         let pc = repo.store().get_commit_async(p).await?;
         if pc.tree_ids() == c.tree_ids() {
-            return Ok(p.hex());
+            return Ok((p.hex(), None));
         }
+        writeln!(
+            ui.warning_default(),
+            "The working-copy commit {} has uncommitted changes; new workspaces start from its parent {} \
+             (they don't get these changes; `jj workspace add -r {}` starts one on top of them).",
+            &id.hex()[..12],
+            &p.hex()[..12],
+            &id.hex()[..12]
+        )?;
+        return Ok((id.hex(), Some(p.hex())));
     }
     writeln!(
         ui.warning_default(),
-        "The working-copy commit {} has changes; new workspaces will be created on top of it.",
+        "The working-copy commit {} has changes and is a merge; new workspaces will be created on top of it.",
         &id.hex()[..12]
     )?;
     writeln!(ui.hint_default(), "Commit them first (`jj commit`) to start workspaces from an immutable point.")?;
-    Ok(id.hex())
+    Ok((id.hex(), None))
 }
 
 // ---------------------------------------------------------------- run / shell
@@ -1893,7 +1918,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     writeln!(ui.status(), "Base {bname} already exists; not re-importing")?;
                 } else {
                     let id = wsc.get_wc_commit_id().ok_or_else(|| user_error("no working-copy commit"))?.clone();
-                    let rev = base_commit_for(ui, wsc.repo(), &id).await?;
+                    let (rev, fork) = base_commit_for(ui, wsc.repo(), &id).await?;
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
                     // The checkout `jj aivs init` runs in (never an aivs workspace): the user's own.
@@ -1902,6 +1927,9 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                         writeln!(ui.warning_default(), "Base {bname} is untrusted: {why}")?;
                     }
                     loc.import(&bname, &root, consume, Some(meta), owned.is_none()).map_err(ae)?;
+                    if let Some(f) = &fork {
+                        std::fs::write(base::fork_path(&loc.home, &bname), format!("{f}\n"))?;
+                    }
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
