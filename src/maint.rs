@@ -535,8 +535,12 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         Ok(s) => s.clone(),
     };
     dedup::STOP.store(true, Ordering::Relaxed);
-    cargowrap::kill_warm_child();
     if let Some(t) = warm_thread {
+        // Until it is gone: a warm of several Cargo projects may be between two cargo runs.
+        while !t.is_finished() {
+            cargowrap::kill_warm_child();
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = t.join();
     }
     let _ = status_thread.join();

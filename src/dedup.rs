@@ -324,12 +324,27 @@ impl HashCache {
     }
 }
 
+/// BLAKE3 of the file. Big files are hashed 16 MiB at a time with a stop check in between (the
+/// daemon reads at throttled I/O priority: one 500 MB file took longer than a SIGTERM may wait).
 pub fn hash_file(p: &Path, size: u64) -> io::Result<String> {
     let mut h = blake3::Hasher::new();
-    if size >= 4 << 20 {
-        h.update_mmap_rayon(p)?;
-    } else {
-        h.update_mmap(p)?;
+    if size < 16 << 20 {
+        if size >= 4 << 20 {
+            h.update_mmap_rayon(p)?;
+        } else {
+            h.update_mmap(p)?;
+        }
+        return Ok(h.finalize().to_hex().to_string());
+    }
+    let f = File::open(p)?;
+    // SAFETY: a read-only private mapping; a concurrent change shows up as a different hash
+    // (the callers compare versions before and after).
+    let m = unsafe { memmap2::Mmap::map(&f)? };
+    for chunk in m.chunks(16 << 20) {
+        if interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        h.update_rayon(chunk);
     }
     Ok(h.finalize().to_hex().to_string())
 }
@@ -740,6 +755,9 @@ impl<'a> Pass<'a> {
                     h
                 }
                 None => {
+                    if interrupted() {
+                        return;
+                    }
                     let Ok(h) = hash_file(&m.path, size) else { continue };
                     self.report.hashed_files += 1;
                     self.report.hashed_bytes += size;
@@ -836,7 +854,10 @@ fn same_bytes(a: &File, b: &File) -> io::Result<bool> {
     let (mut a, mut b) = (a, b);
     let mut ba = vec![0u8; 1 << 20];
     let mut bb = vec![0u8; 1 << 20];
-    loop {
+    for k in 0u64.. {
+        if k % 16 == 15 && interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
         let n = read_full(&mut a, &mut ba)?;
         let m = read_full(&mut b, &mut bb)?;
         if n != m || ba[..n] != bb[..m] {
@@ -846,6 +867,7 @@ fn same_bytes(a: &File, b: &File) -> io::Result<bool> {
             return Ok(true);
         }
     }
+    unreachable!()
 }
 
 fn read_full(f: &mut &File, buf: &mut [u8]) -> io::Result<usize> {

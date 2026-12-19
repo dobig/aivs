@@ -130,27 +130,63 @@ pub fn clone_tree_fast(src: &Path, dst: &Path, exclude_root: &[&str]) -> io::Res
 /// Links to files outside the tree (pnpm's store) are not groups.
 pub fn hardlink_groups(root: &Path, exclude_root: &[&str]) -> Vec<Vec<String>> {
     use std::collections::HashMap;
-    let mut by_ino: HashMap<(u64, u64), Vec<String>> = HashMap::new();
-    let mut stack = vec![(root.to_path_buf(), true)];
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Found = Vec<((u64, u64), PathBuf)>;
     let dev = fs::symlink_metadata(root).map(|m| m.dev()).unwrap_or(0);
-    while let Some((d, top)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
+    // Walk `d` (depth `depth`): files with links are noted; directories at depth 2 become work
+    // items for the threads (a pnpm `node_modules/.pnpm` alone has thousands), shallower ones
+    // are walked here.
+    fn visit(d: &Path, depth: usize, top_ex: &[&str], dev: u64, found: &mut Found, items: Option<&mut Vec<PathBuf>>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        let mut items = items;
         for e in rd.flatten() {
-            let name = e.file_name();
-            if top && exclude_root.contains(&name.to_string_lossy().as_ref()) {
+            if depth == 0 && top_ex.contains(&e.file_name().to_string_lossy().as_ref()) {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                stack.push((e.path(), false));
+                match items.as_deref_mut() {
+                    Some(v) if depth >= 1 => v.push(e.path()),
+                    Some(v) => {
+                        visit(&e.path(), depth + 1, top_ex, dev, found, Some(v));
+                    }
+                    None => visit(&e.path(), depth + 1, top_ex, dev, found, None),
+                }
             } else if ft.is_file() {
-                let Ok(m) = e.metadata() else { continue };
-                if m.nlink() > 1 && m.dev() == dev {
-                    if let Ok(rel) = e.path().strip_prefix(root) {
-                        by_ino.entry((m.dev(), m.ino())).or_default().push(rel.to_string_lossy().into_owned());
+                if let Ok(m) = e.metadata() {
+                    if m.nlink() > 1 && m.dev() == dev {
+                        found.push(((m.dev(), m.ino()), e.path()));
                     }
                 }
             }
+        }
+    }
+    let mut found: Found = vec![];
+    let mut items: Vec<PathBuf> = vec![];
+    visit(root, 0, exclude_root, dev, &mut found, Some(&mut items));
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let parts: Vec<Found> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut f: Found = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(d) = items.get(i) else { break };
+                        visit(d, 3, &[], dev, &mut f, None);
+                    }
+                    f
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut by_ino: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+    for (k, p) in found.into_iter().chain(parts.into_iter().flatten()) {
+        if let Ok(rel) = p.strip_prefix(root) {
+            by_ino.entry(k).or_default().push(rel.to_string_lossy().into_owned());
         }
     }
     let mut v: Vec<Vec<String>> = by_ino.into_values().filter(|g| g.len() >= 2).collect();
@@ -242,6 +278,36 @@ pub fn remove_tree(p: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardlink_groups_inside_the_tree() {
+        let d = crate::sys::test_dir("hlgroups");
+        for p in ["a/b/c", "m/x", ".git/o", "n/.pnpm/p/q"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("m/x/src.js"), b"1").unwrap();
+        fs::hard_link(d.join("m/x/src.js"), d.join("n/.pnpm/p/q/src.js")).unwrap();
+        fs::hard_link(d.join("m/x/src.js"), d.join("a/b/c/deep.js")).unwrap();
+        fs::write(d.join("top.txt"), b"2").unwrap();
+        fs::hard_link(d.join("top.txt"), d.join("a/top2.txt")).unwrap();
+        fs::hard_link(d.join("top.txt"), d.join(".git/o/obj")).unwrap(); // excluded root
+        let outside = crate::sys::test_dir("hlgroups-out");
+        fs::write(outside.join("store"), b"3").unwrap();
+        fs::hard_link(outside.join("store"), d.join("n/.pnpm/p/q/stored.js")).unwrap(); // one path inside: no group
+        let g = hardlink_groups(&d, &[".git"]);
+        assert_eq!(g, vec![vec!["a/b/c/deep.js".to_string(), "m/x/src.js".into(), "n/.pnpm/p/q/src.js".into()], vec!["a/top2.txt".into(), "top.txt".into()]]);
+        // In a clone they are separate files; relink makes them one again.
+        let c = d.join("../clone-hl");
+        let _ = fs::remove_dir_all(&c);
+        clone_tree(&d, &c, &[".git"]).unwrap();
+        let ino = |p: &str| fs::metadata(c.join(p)).unwrap().ino();
+        assert_ne!(ino("m/x/src.js"), ino("n/.pnpm/p/q/src.js"));
+        assert_eq!(relink(&c, &g), (3, 0));
+        assert_eq!(ino("m/x/src.js"), ino("n/.pnpm/p/q/src.js"));
+        assert_eq!(ino("m/x/src.js"), ino("a/b/c/deep.js"));
+        assert_eq!(ino("top.txt"), ino("a/top2.txt"));
+        fs::remove_dir_all(&c).unwrap();
+    }
 
     #[test]
     fn probe_reports_cleanly() {

@@ -1455,6 +1455,14 @@ pub fn sweep_stale_warm_tmp(home: &Path) -> usize {
     n
 }
 
+/// The maintenance daemon is stopping (SIGTERM): no new cargo run.
+fn stopping() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::dedup::STOP.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "macos"))]
+    return false;
+}
+
 fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
     let ws = tmp.join(w.base);
     crate::reflink::clone_dir(w.tree, &ws)?;
@@ -1511,6 +1519,9 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             let mut child = c.spawn()?;
             WARM_PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
             WARM_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+            if stopping() {
+                kill_warm_child(); // the stop came while it started (the daemon keeps killing too)
+            }
             // A daemon killed with SIGKILL can't continue a paused build: the next one ends it (maint.rs).
             let _ = fs::write(w.home.join(WARM_PGID), child.id().to_string());
             let r = child.wait();
@@ -1529,14 +1540,13 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
     // with only the root project (the usual case) its failure is the warm's.
     let mut first_err: Option<io::Error> = None;
     for r in &roots {
+        if w.background && stopping() {
+            return Err(io::Error::other("interrupted"));
+        }
         let dir = ws.join(r);
         let res = cargo(&dir, &["build"]).and_then(|_| if w.tests { cargo(&dir, &["test", "--no-run"]) } else { Ok(()) });
         if let Err(e) = res {
-            #[cfg(target_os = "macos")]
-            let stopping = crate::dedup::STOP.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(target_os = "macos"))]
-            let stopping = false;
-            if roots.len() == 1 || stopping {
+            if roots.len() == 1 || stopping() {
                 return Err(e);
             }
             if let Some(mut log) = w.log {
