@@ -77,10 +77,20 @@ pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, a
     }
     let t = Instant::now();
     let _fg = crate::trash::fg_hold(home);
-    if let Err(e) = reflink::clone_tree(&dir, &dst, &[".jj", ".git"]) {
+    if let Err(e) = reflink::clone_tree_fast(&dir, &dst, &[".jj", ".git"]) {
         let _ = std::fs::remove_dir_all(&dst);
         return Err(e).with_context(|| format!("reflink-clone {} (does this filesystem support reflinks? `jj aivs reflink-probe`)", dir.display()));
     }
+    let t_clone = t.elapsed();
+    // Hard links inside the checkout (pnpm `file:` packages) are one file in each workspace too.
+    let groups = reflink::hardlink_groups(&dir, &[".jj", ".git"]);
+    let links = base::links_path(home, name);
+    if groups.is_empty() {
+        let _ = std::fs::remove_file(&links);
+    } else {
+        std::fs::write(&links, serde_json::to_vec(&groups)?).context("write the base's hard-link groups")?;
+    }
+    let t_links = t.elapsed() - t_clone;
     if let Some(m) = &jj {
         std::fs::copy(&m.tree_state, base::tree_state_path(home, name)).context("copy jj tree_state")?;
     }
@@ -96,7 +106,14 @@ pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, a
             trusted,
         },
     )?;
-    println!("imported base '{name}' (reflink clone at {}) in {:.2?}", dst.display(), t.elapsed());
+    println!(
+        "imported base '{name}' (reflink clone at {}) in {:.2?} (clone {:.2?}, hard-link scan {:.2?}{})",
+        dst.display(),
+        t.elapsed(),
+        t_clone,
+        t_links,
+        if groups.is_empty() { String::new() } else { format!(": {} groups kept in workspaces", groups.len()) }
+    );
     Ok(())
 }
 
@@ -113,6 +130,12 @@ pub fn reflink_new_ws(home: &Path, mnt: &Path, wsn: &str, basename: &str) -> Res
     if let Err(e) = reflink::clone_dir(&src, &dst) {
         let _ = std::fs::remove_dir_all(&dst);
         return Err(e).with_context(|| format!("clone base {basename} to {}", dst.display()));
+    }
+    if let Some(groups) = std::fs::read(base::links_path(home, basename)).ok().and_then(|b| serde_json::from_slice::<Vec<Vec<String>>>(&b).ok()) {
+        let (_, failed) = reflink::relink(&dst, &groups);
+        if failed > 0 {
+            eprintln!("Warning: {failed} hard link(s) of the base could not be recreated in {}", dst.display());
+        }
     }
     std::fs::create_dir_all(home.join("ws"))?;
     ws::write_ws_header(home, &ws::WsHeader { name: wsn.to_string(), base: Some(basename.to_string()), root: String::new(), saved: ws::now_ts().0 })?;
@@ -480,6 +503,7 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
     }
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
     let _ = std::fs::remove_file(base::fork_path(home, name));
+    let _ = std::fs::remove_file(base::links_path(home, name));
     let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
     let warm = crate::cargowrap::warm_dir(home, name);
     if warm.exists() {

@@ -75,6 +75,12 @@ pub fn read_fork(home: &Path, name: &str) -> Option<String> {
     fs::read_to_string(fork_path(home, name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Reflink: the hard-link groups of the tree a base was imported from (JSON, relative paths;
+/// reflink.rs `hardlink_groups`), recreated in each new workspace.
+pub fn links_path(home: &Path, name: &str) -> PathBuf {
+    home.join("bases").join(format!("{name}.links.json"))
+}
+
 pub fn tree_state_path(home: &Path, name: &str) -> PathBuf {
     home.join("bases").join(format!("{name}.jj-tree-state"))
 }

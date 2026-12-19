@@ -15,8 +15,11 @@ pass=0; fail=0
 check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 R=$W/repo; WS=$R.aivs/workspaces
 mkdir -p "$R/src" "$R/target" && cd "$R"
-git init -q && echo 'fn main() {}' > src/main.rs && echo hello > README && echo /target/ > .gitignore
+git init -q && echo 'fn main() {}' > src/main.rs && echo hello > README && printf '/target/\n/node_modules/\n' > .gitignore
 echo built > target/out.bin
+# A pnpm `file:` package: its source hard-linked into node_modules/.pnpm (ignored).
+mkdir -p modules/m node_modules/.pnpm/m/node_modules/m && echo 'export const v = 1' > modules/m/index.js
+ln modules/m/index.js node_modules/.pnpm/m/node_modules/m/index.js
 git add -A && git -c user.name=t -c user.email=t@t commit -qm init
 jj git init --colocate >/dev/null 2>&1
 touch -t 202001010000 target/out.bin
@@ -29,6 +32,8 @@ check "files + build outputs present" "[ -f $WS/a1/README ] && [ -f $WS/a1/targe
 check "mtime preserved" "[ \"\$(stat -f %m $WS/a1/target/out.bin 2>/dev/null || stat -c %Y $WS/a1/target/out.bin)\" = \"\$(stat -f %m target/out.bin 2>/dev/null || stat -c %Y target/out.bin)\" ]"
 check "working copy type aivs" "[ \"\$(cat $WS/a1/.jj/working_copy/type)\" = aivs ]"
 check "aivs.json backend" "grep -q '\"backend\": \"reflink\"' $WS/a1/.jj/working_copy/aivs.json"
+check "in-tree hard links stay one file in a workspace (pnpm file: packages)" "[ \"\$(stat -f %i $WS/a1/modules/m/index.js)\" = \"\$(stat -f %i $WS/a1/node_modules/.pnpm/m/node_modules/m/index.js)\" ] && [ \"\$(stat -f %i $WS/a1/modules/m/index.js)\" != \"\$(stat -f %i modules/m/index.js)\" ]"
+check "editing the module source updates the injected copy, only in that workspace" "echo 'export const v = 2' >> $WS/a1/modules/m/index.js && grep -q 'v = 2' $WS/a1/node_modules/.pnpm/m/node_modules/m/index.js && ! grep -q 'v = 2' modules/m/index.js && ! grep -q 'v = 2' $WS/a2/node_modules/.pnpm/m/node_modules/m/index.js && git -C $WS/a1 checkout -q modules/m/index.js"
 check "jj st clean after add" "(cd $WS/a1 && jj st | grep -q 'no changes')"
 check "git status clean after add" "[ -z \"\$(cd $WS/a1 && git status --porcelain)\" ]"
 check "git worktree listed" "git worktree list | grep -q $WS/a1"

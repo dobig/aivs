@@ -88,6 +88,120 @@ pub fn clone_tree(src: &Path, dst: &Path, exclude_root: &[&str]) -> io::Result<u
     Ok(n)
 }
 
+/// Clone `src` into `dst` (must not exist) except the top-level entries named in `exclude_root`.
+/// macOS: one `clonefile(2)` per top-level entry (a directory is cloned whole, in the kernel:
+/// about 15 µs per file instead of ~150 µs for a clone, chmod and utimes per file from user
+/// space; init of a 260k-file checkout took 55 s that way), then `dst`'s mode and mtime.
+/// Elsewhere: `clone_tree`.
+pub fn clone_tree_fast(src: &Path, dst: &Path, exclude_root: &[&str]) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        let md = fs::metadata(src)?;
+        fs::create_dir(dst)?;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            let name = e.file_name();
+            if exclude_root.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            let s = std::ffi::CString::new(e.path().as_os_str().as_bytes()).map_err(io::Error::other)?;
+            let d = std::ffi::CString::new(dst.join(&name).as_os_str().as_bytes()).map_err(io::Error::other)?;
+            // SAFETY: valid C strings.
+            if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fs::set_permissions(dst, fs::Permissions::from_mode(md.permissions().mode()))?;
+        set_mtime(dst, &md)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        clone_tree(src, dst, exclude_root).map(|_| ())
+    }
+}
+
+/// Groups of hard links inside the tree `root` (relative paths, two or more per group), skipping
+/// the top-level `exclude_root` entries. A clone (`clonefile`, FICLONE) gives every path its own
+/// inode, so a group made by pnpm for a `file:` package (its sources hard-linked into
+/// `node_modules/.pnpm`) would become independent copies; `relink` restores the groups in a clone.
+/// Links to files outside the tree (pnpm's store) are not groups.
+pub fn hardlink_groups(root: &Path, exclude_root: &[&str]) -> Vec<Vec<String>> {
+    use std::collections::HashMap;
+    let mut by_ino: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+    let mut stack = vec![(root.to_path_buf(), true)];
+    let dev = fs::symlink_metadata(root).map(|m| m.dev()).unwrap_or(0);
+    while let Some((d, top)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if top && exclude_root.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push((e.path(), false));
+            } else if ft.is_file() {
+                let Ok(m) = e.metadata() else { continue };
+                if m.nlink() > 1 && m.dev() == dev {
+                    if let Ok(rel) = e.path().strip_prefix(root) {
+                        by_ino.entry((m.dev(), m.ino())).or_default().push(rel.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut v: Vec<Vec<String>> = by_ino.into_values().filter(|g| g.len() >= 2).collect();
+    for g in &mut v {
+        g.sort();
+    }
+    v.sort();
+    v
+}
+
+/// Make the paths of each group in the clone `root` one file again: every path after the first
+/// becomes a hard link to the first (same content and mtime: they were one inode). Directory
+/// mtimes are put back. Returns (links made, failures).
+pub fn relink(root: &Path, groups: &[Vec<String>]) -> (usize, usize) {
+    let (mut made, mut failed) = (0, 0);
+    let mut dirs: std::collections::HashMap<std::path::PathBuf, fs::Metadata> = std::collections::HashMap::new();
+    for g in groups {
+        let first = root.join(&g[0]);
+        if !fs::symlink_metadata(&first).is_ok_and(|m| m.is_file()) {
+            failed += g.len() - 1;
+            continue;
+        }
+        for p in &g[1..] {
+            if p.split('/').any(|c| c == ".." || c.is_empty()) {
+                failed += 1;
+                continue;
+            }
+            let dst = root.join(p);
+            if let Some(parent) = dst.parent() {
+                if !dirs.contains_key(parent) {
+                    if let Ok(m) = fs::metadata(parent) {
+                        dirs.insert(parent.to_path_buf(), m);
+                    }
+                }
+            }
+            let tmp = dst.with_file_name(format!(".aivs-link.{}.tmp", std::process::id()));
+            let r = fs::hard_link(&first, &tmp).and_then(|_| fs::rename(&tmp, &dst));
+            if r.is_ok() {
+                made += 1;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                failed += 1;
+            }
+        }
+    }
+    for (d, m) in dirs {
+        let _ = set_mtime(&d, &m);
+    }
+    (made, failed)
+}
+
 /// Clone the directory tree `src` to `dst` (must not exist), everything included. macOS:
 /// one clonefile(2) of the directory, which clones the whole tree in the kernel, preserving
 /// modes and timestamps. Elsewhere: `clone_tree`.

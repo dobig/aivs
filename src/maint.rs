@@ -94,7 +94,7 @@ pub struct PassInfo {
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct WarmInfo {
-    /// `running`, `done`, `failed`, `no_cargo` (no Cargo.toml), `untrusted`
+    /// `running`, `done`, `failed`, `no_cargo` (no Cargo project: `cargowrap::cargo_roots`), `untrusted`
     pub state: String,
     #[serde(default)]
     pub inputs: String,
@@ -744,7 +744,7 @@ fn warm_loop(home: &Path, sh: &Shared) {
                 set(WarmInfo { state: "untrusted".into(), ..Default::default() });
                 continue;
             }
-            if !tree.join("Cargo.toml").is_file() {
+            if cargowrap::cargo_roots(&tree).is_empty() {
                 set(WarmInfo { state: "no_cargo".into(), ..Default::default() });
                 continue;
             }

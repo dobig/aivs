@@ -276,6 +276,19 @@ check "it is true: a build in s1 runs without aivs' wrapper (path-dependent)" "c
 check "warm of a repository without dependencies: fails, records nothing" "cd $R2 && ! jj aivs warm 2> $W/r2warm.log && grep -q 'no dependency unit was recorded' $W/r2warm.log && [ ! -e $R2.aivs/bases/main.warm ]"
 cd "$R"
 
+# ---- A monorepo whose only Cargo project is nested (native/<crate>/Cargo.toml, no root one):
+# it is warmed too, and a workspace reuses its dependency build from the warm base.
+R3=$W/mono; mkdir -p "$R3/native/rm/src" "$R3/web/node_modules/x"; cd "$R3"
+printf '[package]\nname = "rm"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { git = "file://%s" }\n' "$D" > native/rm/Cargo.toml
+echo 'fn main() { println!("rm {}", dep::mode()); }' > native/rm/src/main.rs
+echo '{}' > package.json; printf '[package]\nname = "decoy"\n' > web/node_modules/x/Cargo.toml
+printf '/native/rm/target/\nnode_modules/\n' > .gitignore
+(cd native/rm && cargo generate-lockfile -q) && git init -q && gitc add -A && gitc commit -qm init && jj git init --colocate >/dev/null 2>&1
+check "nested crate: init + warm records its dependency unit" "jj aivs init --backend reflink >/dev/null 2>&1 && jj aivs warm > $W/r3warm.log 2>&1 && ls $R3.aivs/bases/main.warm/native/rm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json"
+check "node_modules' Cargo.toml is not a project" "! ls -d $R3.aivs/bases/main.warm/web 2>/dev/null"
+check "a workspace's build of the nested crate reuses it from the warm base" "jj workspace add n1 >/dev/null 2>&1 && cd $R3.aivs/workspaces/n1/native/rm && cargo build > $W/n1.log 2>&1 && grep -q 'dep-[0-9a-f]*: reused from $R3.aivs/bases/main.warm' $W/n1.log && ./target/debug/rm | grep -q 'rm plain'"
+cd "$R"
+
 # ---- Warnings about wrappers the user configured.
 check "RUSTC_WRAPPER in the environment: warning names AIVS_RUSTC_WRAPPER" "RUSTC_WRAPPER=/bin/echo jj workspace add aw1 2>&1 | grep -q 'AIVS_RUSTC_WRAPPER=/bin/echo'"
 mkdir -p "$W/ch2"; printf '[build]\nrustc-wrapper = "/opt/sccache"\n' > "$W/ch2/config.toml"
