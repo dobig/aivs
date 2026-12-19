@@ -5,7 +5,8 @@
 # checkout, the bases and the workspaces must share their blocks (checked with F_LOG2PHYS_EXT by
 # tests/shared_blocks.py, independently of aivs), and everything must still build and be clean.
 # Also: restart after a kill, one daemon under concurrent starts, the off switches, low priority,
-# and the daemon stopping when the repository is gone.
+# the daemon stopping when the repository is gone, `aivs.enabled = false` (daemon stops, forget and
+# remove still delete aivs workspaces), and `workspace shell` taking no command.
 #   tests/reflink-auto.sh [workdir]      (workdir on APFS)
 #   AIVS_BIN=<aivs binary>               test that binary instead of building target/release/aivs
 set -uo pipefail
@@ -139,6 +140,26 @@ jj config set --repo aivs.auto.dedup true
 check "dedup only" "jj st >/dev/null 2>&1 && alive && [ \"\$(st '(d[\"dedup\"], d[\"warm\"])')\" = '(True, False)' ]"
 jj config set --repo aivs.auto.warm true
 check "a setting change restarts it with the new settings" "jj st >/dev/null 2>&1 && alive && [ \"\$(st 'd[\"warm\"]')\" = True ] && [ \"\$(ndaemons)\" = 1 ]"
+
+# ---- `shell` takes no command: its help says so, and a command is refused by the parser.
+check "workspace shell --help: no COMMAND argument" "! jj workspace shell --help | grep -q COMMAND && jj workspace run --help | grep -q COMMAND"
+check "aivs shell --help: no COMMAND argument" "! jj aivs shell --help | grep -q COMMAND"
+check "workspace shell <ws> -- cmd: rejected as an unexpected argument" "! jj workspace shell a1 -- true 2>$W/shell.err && grep -q 'unexpected argument' $W/shell.err"
+check "workspace shell runs \$SHELL in the workspace" "[ \"\$(SHELL=/bin/pwd jj workspace shell a1 </dev/null)\" = \"\$(cd $WS/a1 && pwd -P)\" ]"
+check "aivs shell too" "[ \"\$(SHELL=/bin/pwd jj aivs shell a1 </dev/null)\" = \"\$(cd $WS/a1 && pwd -P)\" ]"
+
+# ---- aivs.enabled = false: the daemon stops and stays down; forget/remove still release the
+# workspaces aivs made (by its records, not by the flag).
+jj workspace add a5 >/dev/null 2>&1; jj workspace add a6 >/dev/null 2>&1
+check "disabled: setup (a5, a6, daemon running)" "[ -d $WS/a5 ] && [ -d $WS/a6 ] && jj st >/dev/null 2>&1 && alive"
+jj config set --repo aivs.enabled false
+check "aivs.enabled = false: the next command stops the daemon" "jj st >/dev/null 2>&1 && ! alive && [ \"\$(ndaemons)\" = 0 ] && jj aivs status | grep -q '^daemon: off (aivs.enabled = false)'"
+check "aivs.enabled = false: nothing starts it again" "(cd $WS/a2 && jj st >/dev/null 2>&1) && jj log -r @ >/dev/null 2>&1 && sleep 1 && [ \"\$(ndaemons)\" = 0 ]"
+check "aivs.enabled = false: forget deletes the aivs workspace's directory" "jj workspace forget a5 >/dev/null 2>&1 && [ ! -e $WS/a5 ] && ! jj workspace list | grep -q '^a5:'"
+check "aivs.enabled = false: remove too" "jj workspace remove a6 >/dev/null 2>&1 && [ ! -e $WS/a6 ] && ! jj workspace list | grep -q '^a6:'"
+check "aivs.enabled = false: still no daemon after forget/remove" "sleep 0.5 && [ \"\$(ndaemons)\" = 0 ]"
+jj config set --repo aivs.enabled true
+check "aivs.enabled = true again: the next command starts it" "jj st >/dev/null 2>&1 && alive && [ \"\$(ndaemons)\" = 1 ]"
 
 # ---- It stops by itself when the repository is gone.
 p=$(dpid)

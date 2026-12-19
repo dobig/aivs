@@ -256,7 +256,9 @@ impl Watcher {
         // quarantine and trash (`trash.rs`: a forgotten workspace is deleted there, in the
         // background) would send an event per file and are never roots.
         let bases_dir = home.join("bases");
-        let _ = std::fs::create_dir(&bases_dir); // inside an existing home only
+        if dedup::daemon_may_write() {
+            let _ = std::fs::create_dir(&bases_dir); // inside an existing home only
+        }
         let mut watched: Vec<&Path> = vec![];
         for p in [Some(&checkout).and_then(|c| c.as_deref()), Some(bases_dir.as_path()), Some(mnt.as_path())].into_iter().flatten() {
             if !watched.iter().any(|w| p.starts_with(w)) {

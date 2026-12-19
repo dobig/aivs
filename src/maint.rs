@@ -23,7 +23,12 @@
 //!   `Cargo.toml` is warmed (cargowrap.rs `warm_locked`) when its warm build is missing or was made
 //!   from other inputs (`cargowrap::warm_inputs`: the base itself, its `Cargo.lock`, toolchain files,
 //!   `rustc -vV`). A warm that failed is retried when its inputs change, or after an hour.
-//! * **Stop.** SIGTERM/SIGINT, or when the aivs home or the repository is gone.
+//! * **Stop.** SIGTERM/SIGINT; when the aivs home or the repository is gone or being deleted
+//!   (`dedup::daemon_may_write`: the home's marker, the daemon's own lock, log and status files,
+//!   the workspace directory, the repository's `op_heads`/`op_store`/`store` and the checkout's
+//!   `.jj`, checked before every file the daemon creates and twice a second; once one is missing
+//!   the daemon writes nothing more, not even its final status, and exits); or, with
+//!   `aivs.enabled = false`, at the next jj command in the repository.
 //! * **Quarantine.** Replaced files wait in `<home>/.aivs-dedup-quarantine` (quarantine.rs) for
 //!   `aivs.dedup.grace` (10 min); the watcher sweeps it every 2 s while it has entries.
 //! * **Status.** `<home>/maint.json` (`Status`), shown by `jj aivs status` and
@@ -65,6 +70,8 @@ pub struct Config {
     pub rescan: Duration,
     /// Quarantine grace period (`aivs.dedup.grace`).
     pub grace: Duration,
+    /// `aivs.enabled = false` (dedup and warm are then off too): for `describe` only.
+    pub disabled: bool,
 }
 
 impl Config {
@@ -177,13 +184,17 @@ pub fn read_status(home: &Path) -> Option<Status> {
     serde_json::from_slice(&fs::read(home.join(STATUS)).ok()?).ok()
 }
 
+/// Never into a home or repository that is (being) deleted (`dedup::daemon_may_write`), and
+/// never creating the home: only into an existing directory.
 fn write_status(home: &Path, st: &Status) {
+    let Ok(b) = serde_json::to_vec_pretty(st) else { return };
+    if !home.is_dir() || !dedup::daemon_may_write() {
+        return;
+    }
     let p = home.join(STATUS);
     let tmp = home.join(format!("{STATUS}.tmp{}", std::process::id()));
-    if let Ok(b) = serde_json::to_vec_pretty(st) {
-        if fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, &p)).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    if fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, &p)).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -352,9 +363,14 @@ pub fn stop(home: &Path) -> Result<()> {
 /// One line for `jj aivs status` / `jj workspace list --aivs`.
 pub fn describe(home: &Path, c: &Config) -> String {
     let log = home.join(LOG);
+    if running(home) && c.disabled {
+        return "running, but aivs.enabled = false: the next jj command in this repository stops it".into();
+    }
     if !running(home) {
         return if c.any() {
             "not running (the next jj command in this repository starts it)".into()
+        } else if c.disabled {
+            "off (aivs.enabled = false)".into()
         } else {
             "off (aivs.auto.dedup = false, aivs.auto.warm = false)".into()
         };
@@ -459,6 +475,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         min_size: get("min-size")?.parse().context("--min-size")?,
         rescan: Duration::from_secs(get("rescan")?.parse().context("--rescan")?),
         grace: fl.get("grace").and_then(|g| g.parse::<f64>().ok()).filter(|g| g.is_finite() && *g >= 0.0).map_or(crate::quarantine::DEFAULT_GRACE, Duration::from_secs_f64),
+        disabled: false,
     };
     crate::sys::background_self();
     let _ = std::env::set_current_dir("/");
@@ -470,7 +487,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
     dedup::install_signal_handlers();
     dedup::set_daemon_home(&home);
     continue_orphaned_warm(&home);
-    crate::trash::spawn(&home); // what a crash or reboot left in the trash
+    crate::trash::spawn(&home); // what a crash or reboot left in the trash (only if there is one)
     let shared = Arc::new(Shared {
         st: Mutex::new(Status {
             pid: std::process::id(),
@@ -486,6 +503,14 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         }),
     });
     write_status(&home, &shared.st.lock().unwrap());
+    // From now on these must exist while the daemon runs (`rm -rf` removes some of them early).
+    let mut sentinels: Vec<PathBuf> = [crate::jjext::HOME_MARK, LOCK, LOG, STATUS].iter().map(|n| home.join(n)).collect();
+    sentinels.extend([home.clone(), mnt.clone(), repo.clone()]);
+    sentinels.extend(["op_heads", "op_store", "store"].iter().map(|n| repo.join(n)));
+    if let Some(c) = &checkout {
+        sentinels.extend([c.join(".jj"), c.join(".jj/working_copy")]);
+    }
+    dedup::set_daemon_sentinels(sentinels);
     dedupwatch::log(&format!(
         "maintenance daemon {} started for {} (dedup {}, warm {}, quiet {:?}, min size {}, rescan every {:?}, checkout {})",
         std::process::id(),
@@ -528,7 +553,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
             }
         })
     };
-    let alive = || home.is_dir() && repo.is_dir();
+    let alive = || home.is_dir() && repo.is_dir() && dedup::daemon_may_write();
     let r = dedup_loop(&home, &mnt, checkout.as_deref(), &cfg, &shared, &alive);
     let reason = match &r {
         Err(e) => format!("error: {e:#}"),
@@ -550,9 +575,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         st.caught_up = false;
         st.stop_reason = reason.clone();
         st.updated_ms = now_ms();
-        if home.is_dir() {
-            write_status(&home, &st);
-        }
+        write_status(&home, &st); // not if the home or the repository is being deleted
     }
     dedupwatch::log(&format!("maintenance daemon stopped: {reason}"));
     drop(lock);
@@ -564,7 +587,12 @@ fn pass_info(r: &dedup::Report, full: bool) -> PassInfo {
 }
 
 fn stop_reason() -> String {
-    if dedup::STOP.load(Ordering::Relaxed) { "signal".into() } else { "the aivs home is gone".into() }
+    if dedup::STOP.load(Ordering::Relaxed) { "signal".into() } else { "the aivs home or the repository is gone".into() }
+}
+
+/// A stop signal, or the home or the repository is being deleted.
+fn stopping() -> bool {
+    dedup::STOP.load(Ordering::Relaxed) || dedup::daemon_gone()
 }
 
 /// Runs until a stop signal or `alive` fails; returns why it stopped.
@@ -586,7 +614,6 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         w = Some(wt);
     }
     sh.st.lock().unwrap().state = "watching".into();
-    let mut last_alive = Instant::now();
     let mut last_write = Instant::now() - Duration::from_secs(60);
     let mut last_written = String::new();
     let mut last_build_check = Instant::now() - Duration::from_secs(60);
@@ -597,14 +624,9 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         if dedup::STOP.load(Ordering::Relaxed) {
             return Ok("signal".into());
         }
-        if last_alive.elapsed() >= Duration::from_secs(2) {
-            last_alive = Instant::now();
-            if !alive() {
-                return Ok("the aivs home or the repository is gone".into());
-            }
-        }
-        if !home.is_dir() {
-            return Ok("the aivs home is gone".into());
+        // Every turn (at most 500 ms apart; a dozen `lstat`s).
+        if !alive() {
+            return Ok("the aivs home or the repository is gone".into());
         }
         if let Some(wt) = w.as_mut() {
             let stepped = match wt.step(Duration::from_millis(500)) {
@@ -673,7 +695,9 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         if last_trash.elapsed() >= Duration::from_secs(60) {
             last_trash = Instant::now();
             st.trash_entries = crate::trash::pending(home);
-            crate::trash::spawn(home);
+            if dedup::daemon_may_write() {
+                crate::trash::spawn(home);
+            }
         }
         if let Some(wt) = w.as_ref() {
             let (pending, retry, blocked) = wt.backlog();
@@ -732,11 +756,11 @@ fn warm_loop(home: &Path, sh: &Shared) {
     let mut vv: BTreeMap<String, (Instant, i64, String)> = BTreeMap::new();
     let mut failed: BTreeMap<String, (String, Instant)> = BTreeMap::new();
     loop {
-        if dedup::STOP.load(Ordering::Relaxed) {
+        if stopping() {
             return;
         }
         for b in crate::base::list_bases(home).unwrap_or_default() {
-            if dedup::STOP.load(Ordering::Relaxed) {
+            if stopping() {
                 return;
             }
             let set = |info: WarmInfo| {
@@ -774,6 +798,9 @@ fn warm_loop(home: &Path, sh: &Shared) {
             if failed.get(&b).is_some_and(|(i, t)| *i == inputs && t.elapsed() < Duration::from_secs(3600)) {
                 continue;
             }
+            if !dedup::daemon_may_write() {
+                return;
+            }
             let Ok(Some(_lock)) = cargowrap::warm_lock(home, false) else { continue }; // another warm runs
             let state = WarmState { inputs: inputs.clone(), tests: cur.as_ref().is_some_and(|c| c.tests), cargo_args: cur.map(|c| c.cargo_args).unwrap_or_default() };
             let started = now_ms();
@@ -803,7 +830,7 @@ fn warm_loop(home: &Path, sh: &Shared) {
                     failed.remove(&b);
                     WarmInfo { state: "done".into(), inputs, started_ms: started, finished_ms: finished, units: n, secs: t.as_secs_f64(), error: String::new() }
                 }
-                Err(e) if dedup::STOP.load(Ordering::Relaxed) => {
+                Err(e) if stopping() => {
                     dedupwatch::log(&format!("warming base {b} interrupted: {e}"));
                     return;
                 }
@@ -818,7 +845,7 @@ fn warm_loop(home: &Path, sh: &Shared) {
         }
         sh.st.lock().unwrap().warm_checked = true;
         for _ in 0..40 {
-            if dedup::STOP.load(Ordering::Relaxed) {
+            if stopping() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(500));

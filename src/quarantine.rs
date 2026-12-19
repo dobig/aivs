@@ -345,6 +345,9 @@ impl Quarantine {
     /// Open (creating it if needed) and recover: see the module docs.
     pub fn open(home: &Path) -> Result<Quarantine> {
         let dir = home.join(DIR);
+        if !home.is_dir() || (!dir.is_dir() && !crate::dedup::daemon_may_write()) {
+            anyhow::bail!("no aivs home at {} (or it is being deleted)", home.display());
+        }
         match fs::create_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -388,6 +391,9 @@ impl Quarantine {
         let fresh = epoch.is_none();
         let epoch = epoch.unwrap_or_else(|| format!("{:x}{:x}", now_ms(), std::process::id() & 0xffff));
         let journal = if fresh {
+            if !crate::dedup::daemon_may_write() {
+                anyhow::bail!("the aivs home or the repository is being deleted");
+            }
             let tmp = dir.join(format!("{JOURNAL}.tmp"));
             let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
             f.write_all(serde_json::to_string(&Header { journal: HEADER.into(), v: 1, epoch: epoch.clone(), next: 0 })?.as_bytes())?;
@@ -505,6 +511,9 @@ impl Quarantine {
 
     /// Rewrite the journal with the live entries only (write, fsync, rename, fsync the directory).
     fn compact(&mut self) -> io::Result<()> {
+        if !crate::dedup::daemon_may_write() {
+            return Ok(()); // the home is being deleted: nothing to keep
+        }
         let tmp = self.dir.join(format!("{JOURNAL}.tmp"));
         let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
         let mut b = serde_json::to_vec(&Header { journal: HEADER.into(), v: 1, epoch: self.epoch.clone(), next: self.n }).map_err(io::Error::other)?;

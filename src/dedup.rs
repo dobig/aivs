@@ -314,6 +314,9 @@ impl HashCache {
         if !self.dirty {
             return Ok(());
         }
+        if !daemon_may_write() {
+            anyhow::bail!("not written: the aivs home or the repository is being deleted");
+        }
         let tmp = self.path.with_extension(format!("json.tmp{}", std::process::id()));
         let doc = CacheFile { version: 1, hashes: std::mem::take(&mut self.map) };
         let r = fs::write(&tmp, serde_json::to_vec(&doc)?).and_then(|_| fs::rename(&tmp, &self.path));
@@ -1014,6 +1017,9 @@ fn prepare(q: &mut Quarantine, roots: &[Root], i: usize, j: &Job) -> Result<Prep
     let dirf = crate::quarantine::open_dir(dir).map_err(|e| Skip(errno_reason(&e, "changed")))?;
     let name = CString::new(name.as_bytes()).map_err(err)?;
     let s = open_nofollow(&j.src).map_err(err)?;
+    if !daemon_may_write() {
+        return Err(Skip("gone"));
+    }
     let id = q.new_id();
     let cid = CString::new(id.as_str()).unwrap();
     // SAFETY: valid fds and C string.
@@ -1430,6 +1436,42 @@ pub fn set_daemon_home(home: &Path) {
     let _ = DAEMON_HOME.set(home.to_path_buf());
 }
 
+/// In the daemon: paths that exist for as long as its home and repository do (the home's marker
+/// and the daemon's own lock, log and status files, the workspace directory, the repository's
+/// `op_heads`/`store`/... and the checkout's `.jj`). Recorded at start (`set_daemon_sentinels`):
+/// only those that existed then. `rm -rf` of the repository or the home unlinks some of them
+/// early, so a missing one means "being deleted": from then on the daemon writes nothing.
+static SENTINELS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+/// A sentinel was found missing once (sticky: the daemon never writes again, and stops).
+static GONE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_daemon_sentinels(paths: Vec<PathBuf>) {
+    let _ = SENTINELS.set(paths.into_iter().filter(|p| fs::symlink_metadata(p).is_ok()).collect());
+}
+
+/// May the daemon create a file now? Checks every sentinel afresh (a few `lstat`s); false
+/// forever once one is missing. Always true outside the daemon (no sentinels). Call it right
+/// before each file or directory the daemon creates in the home, a workspace or the checkout, so
+/// it never adds an entry to a directory `rm -rf` is emptying (`rm` then fails with "Directory
+/// not empty"). What remains is the gap between this check and the create (microseconds), while
+/// `rm` has not yet unlinked any sentinel.
+pub fn daemon_may_write() -> bool {
+    if GONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(v) = SENTINELS.get() else { return true };
+    if v.iter().all(|p| fs::symlink_metadata(p).is_ok()) {
+        return true;
+    }
+    GONE.store(true, Ordering::Relaxed);
+    false
+}
+
+/// The daemon's home or repository is (being) deleted (sticky; see `daemon_may_write`).
+pub fn daemon_gone() -> bool {
+    GONE.load(Ordering::Relaxed)
+}
+
 /// A stop signal, or (in the daemon; checked at most every 250 ms) its home is gone. Long loops
 /// check this every few thousand items, so SIGTERM stops a pass within about a second and a
 /// deleted repository doesn't keep the daemon busy.
@@ -1437,12 +1479,15 @@ pub fn interrupted() -> bool {
     if STOP.load(Ordering::Relaxed) {
         return true;
     }
+    if GONE.load(Ordering::Relaxed) {
+        return true;
+    }
     let Some(home) = DAEMON_HOME.get() else { return false };
     let mut g = LAST_CHECK.lock().unwrap();
     match *g {
         Some((t, gone)) if t.elapsed() < Duration::from_millis(250) => gone,
         _ => {
-            let gone = !home.is_dir();
+            let gone = !home.is_dir() || !daemon_may_write();
             *g = Some((Instant::now(), gone));
             gone
         }
@@ -1535,6 +1580,9 @@ pub struct Lock(#[allow(dead_code)] File);
 /// removed or moved away).
 pub fn lock(home: &Path) -> Result<Lock> {
     let p = home.join("dedup.lock");
+    if !daemon_may_write() {
+        anyhow::bail!("the aivs home or the repository is being deleted");
+    }
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("open {}", p.display()))?;
     // SAFETY: valid fd.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -1546,6 +1594,9 @@ pub fn lock(home: &Path) -> Result<Lock> {
 
 /// The lock if it is free now (None: a pass holds it).
 pub fn try_lock(home: &Path) -> Option<Lock> {
+    if !daemon_may_write() {
+        return None;
+    }
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("dedup.lock")).ok()?;
     // SAFETY: valid fd.
     (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(f))
