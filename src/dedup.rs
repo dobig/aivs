@@ -1452,9 +1452,9 @@ pub fn interrupted() -> bool {
 static LAST_YIELD: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// In the daemon: wait (up to 2 min) while a foreground command holds `fg.lock` (trash.rs; held
-/// by `jj workspace add`, `jj aivs init`/`import`/`snapshot` while they clone: a background-priority
-/// process doing I/O on the volume meanwhile slowed those clones down several times). Checked at most
-/// every 100 ms; free otherwise.
+/// by `jj workspace add`, `jj aivs init`/`import`/`snapshot` while they clone, so the daemon's
+/// scans don't compete with them; a precaution: the field re-test measured no difference for the
+/// clone itself). Checked at most every 100 ms; free otherwise.
 pub fn yield_point() {
     let Some(home) = DAEMON_HOME.get() else { return };
     {
