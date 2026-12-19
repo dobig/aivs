@@ -28,7 +28,7 @@ setup() { # <bin> <dir>: a reflink repo with workspaces a1 a2 holding identical 
   (cd "$R" && git init -q && echo x > x && git add x && git -c user.name=t -c user.email=t@t commit -qm i \
     && PATH=$R/bin:$PATH jj git init --colocate >/dev/null 2>&1 && PATH=$R/bin:$PATH jj aivs init --backend reflink >/dev/null 2>&1 \
     && PATH=$R/bin:$PATH jj workspace add a1 >/dev/null 2>&1 && PATH=$R/bin:$PATH jj workspace add a2 >/dev/null 2>&1)
-  for w in a1 a2; do cp -R "$B/data" "$R/.jj/aivs/workspaces/$w/data"; done
+  for w in a1 a2; do cp -R "$B/data" "$R.aivs/workspaces/$w/data"; done
   # Hash once (dry run), so the timed pass measures replacing, not hashing.
   (cd "$R" && PATH=$R/bin:$PATH jj aivs dedup --dry-run --quiet-period 0 >/dev/null 2>&1)
   sync; sleep 2

@@ -192,7 +192,7 @@ check "scenarios 1-6: reuse from workspaces (opt-in)" "jj config set --repo aivs
 # workspace per state, built at the same time (concurrent remap-only builds).
 REF=$W/ref; git clone -q "$R" "$REF" && cd "$REF" && jj git init --colocate >/dev/null 2>&1
 check "reference repo: reuse off" "jj aivs init --backend reflink && jj config set --repo aivs.cargo.reuse false"
-RWS=$REF/.jj/aivs/workspaces; WS=$R/.jj/aivs/workspaces
+RWS=$REF.aivs/workspaces; WS=$R.aivs/workspaces
 
 set_state() { local dir=$1 s=$2; manifest_for "$s" > "$dir/Cargo.toml.new"
   if cmp -s "$dir/Cargo.toml.new" "$dir/Cargo.toml"; then rm "$dir/Cargo.toml.new"; else mv "$dir/Cargo.toml.new" "$dir/Cargo.toml"; fi; }
@@ -423,7 +423,7 @@ if on 7; then
   addws s7donor && for s in 1 0; do set_state "$WS/s7donor" $s; cg "$WS/s7donor" $s "$W/logs/s7donor.$s.log" build; done
   check "7: opt-in off (default trust)" "cd $R && jj config set --repo aivs.cargo.reuse-from-workspaces false && jj workspace add s7x >/dev/null 2>&1 && grep -q 'remap,reuse \"' $WS/.cargo/aivs-rustc"
   check "7: jj aivs warm" "cd $R && CARGO_NET_OFFLINE=true jj aivs warm > $W/logs/s7.warm.log 2>&1"
-  check "7: odep not in the warm base" "! ls $R/.jj/aivs/bases/main.warm/target/debug/build/odep/*/out/.aivs-rustc-odep-*"
+  check "7: odep not in the warm base" "! ls $R.aivs/bases/main.warm/target/debug/build/odep/*/out/.aivs-rustc-odep-*"
   for it in $(seq 1 "$ITER"); do
     L=$W/logs/s7r$it
     names=(); items=(); for j in $(seq 1 "$NWS"); do names+=("s7r$it-$j"); s=$(( (j + it) % NSTATES )); items+=("$WS/s7r$it-$j:$s"); done
@@ -475,7 +475,7 @@ print('%d records' % n)
 for b in bad: print(b)
 sys.exit(1 if bad else 0)
 EOF
-check "records: every .aivs-rustc-*.json and dedup-index.json parses, outputs as recorded, no temporary files" "python3 -I $W/records.py $R/.jj/aivs $RWS > $W/logs/records.txt 2>&1"
+check "records: every .aivs-rustc-*.json and dedup-index.json parses, outputs as recorded, no temporary files" "python3 -I $W/records.py $R.aivs $RWS > $W/logs/records.txt 2>&1"
 cat "$W/logs/records.txt" | head -20
 check "verify" "cd $R && jj aivs verify"
 check "main checkout clean" "cd $R && jj st | grep -q 'no changes' && [ -z \"\$(git status --porcelain)\" ]"

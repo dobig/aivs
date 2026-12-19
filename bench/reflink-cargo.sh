@@ -32,10 +32,10 @@ case $mode in
   off) jj config set --repo aivs.cargo.remap-paths false ;;
   remap) jj config set --repo aivs.cargo.reuse false ;;
   workspaces) jj config set --repo aivs.cargo.reuse-from-workspaces true ;;
-  warm) t0=$(now); f=$(freek); n=$(jj aivs warm -- --offline 2>&1 | grep -c Compiling); say "jj aivs warm: $n packages compiled, $(el $t0) s, disk +$(( (f - $(freek))/1024 )) MiB ($(du -sk .jj/aivs/bases/main.warm | awk '{print int($1/1024)}') MiB in main.warm by du)" ;;
+  warm) t0=$(now); f=$(freek); n=$(jj aivs warm -- --offline 2>&1 | grep -c Compiling); say "jj aivs warm: $n packages compiled, $(el $t0) s, disk +$(( (f - $(freek))/1024 )) MiB ($(du -sk ../repo.aivs/bases/main.warm | awk '{print int($1/1024)}') MiB in main.warm by du)" ;;
 esac
 jj workspace add a1 >/dev/null 2>&1; jj workspace add a2 >/dev/null 2>&1
-WS=$W/repo/.jj/aivs/workspaces
+WS=$W/repo.aivs/workspaces
 f0=$(freek)
 build() { local w=$1 what=$2; cd "$WS/$w"; t0=$(now); n=$(cargo build --offline 2>&1 | grep -c Compiling); f=$(freek); say "$w $what: $n packages compiled, $(el $t0) s, disk +$(( (f0 - f)/1024 )) MiB since the workspaces were made"; }
 if [ "$scenario" = clean ]; then

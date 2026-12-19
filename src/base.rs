@@ -407,7 +407,7 @@ pub fn root_hex(h: &Hash) -> String {
 /// trusted), or None. It is one when `dir` or any directory above it is one of `aivs_dirs` (this
 /// repository's workspace directory and aivs home), an aivs workspace (`.jj/working_copy/type`
 /// = `aivs`, of any repository), a directory of reflink workspaces (it holds aivs' cargo wrapper,
-/// `.cargo/aivs-rustc`) or an aivs home (`bases/*.base`, or `.jj/aivs`). Directories are
+/// `.cargo/aivs-rustc`) or an aivs home (`bases/*.base`, `.aivs-home`, or `.jj/aivs`). Directories are
 /// compared by (st_dev, st_ino), not by path: an alias such as the firmlink
 /// `/System/Volumes/Data/...`, a symlink, a bind mount or another letter case names the same
 /// directory.
@@ -428,6 +428,7 @@ pub fn aivs_owned(dir: &Path, aivs_dirs: &[&Path]) -> Option<String> {
         }
         let has_base = || fs::read_dir(a.join("bases")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".base")));
         let home_like = has_base()
+            || a.join(crate::jjext::HOME_MARK).is_file()
             || (a.file_name().is_some_and(|n| n == "aivs") && a.parent().and_then(Path::file_name).is_some_and(|n| n == ".jj"));
         if home_like {
             return Some(format!("{} is an aivs home", a.display()));

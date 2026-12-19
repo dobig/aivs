@@ -41,7 +41,7 @@ export PATH=$W/bin:$PATH JJ_CONFIG=$W/jjconfig.toml AIVS_AGENT=0
 unset RUSTC_WRAPPER CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR AIVS_RUSTC_DEBUG
 printf '[user]\nname = "t"\nemail = "t@t"\n[ui]\npaginate = "never"\n' > "$JJ_CONFIG"
 cp -c -R -p "$SEED" "$W/repo" && rm -f "$W/repo/.built"
-R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces; LOG=$W/bench.log
+R=$W/repo; H=$R.aivs; WS=$H/workspaces; LOG=$W/bench.log
 say() { echo "$mode: $*" | tee -a "$LOG"; }
 # df sampler: elapsed s, free KiB, load, KiB held in the dedup quarantine (replaced files waiting for
 # their grace period, from maint.json)
