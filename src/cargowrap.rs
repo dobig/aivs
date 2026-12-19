@@ -1665,7 +1665,7 @@ mod tests {
 
     #[test]
     fn install_and_remove() {
-        let d = std::env::temp_dir().join(format!("aivs-cargowrap-{}", std::process::id()));
+        let d = crate::sys::test_dir("cargowrap");
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         install(&d, Path::new("/h"), Mode { remap: true, reuse: true, from_workspaces: false }, Path::new("/bin/aivs")).unwrap();
@@ -1787,7 +1787,7 @@ mod tests {
 
     #[test]
     fn repo_config_wrapper_disables_aivs() {
-        let d = std::env::temp_dir().join(format!("aivs-wrapconf-{}", std::process::id()));
+        let d = crate::sys::test_dir("wrapconf");
         let _ = fs::remove_dir_all(&d);
         let (src, tree, mnt) = (d.join("repo"), d.join("repo/.jj/aivs/bases/main.tree"), d.join("repo/.jj/aivs/workspaces"));
         for p in [&src, &tree, &mnt] {
@@ -1809,7 +1809,7 @@ mod tests {
 
     #[test]
     fn out_dir_tree_hash() {
-        let d = std::env::temp_dir().join(format!("aivs-hashtree-{}", std::process::id()));
+        let d = crate::sys::test_dir("hashtree");
         let _ = fs::remove_dir_all(&d);
         for w in ["a1", "a2"] {
             fs::create_dir_all(d.join(w).join("o/sub")).unwrap();
@@ -1827,7 +1827,7 @@ mod tests {
 
     #[test]
     fn stale_warm_trees_are_swept() {
-        let h = std::env::temp_dir().join(format!("aivs-warmsweep-{}", std::process::id()));
+        let h = crate::sys::test_dir("warmsweep");
         let _ = fs::remove_dir_all(&h);
         // A pid that is surely gone: a child that has exited and been reaped.
         let dead = Command::new("/usr/bin/true").spawn().unwrap();

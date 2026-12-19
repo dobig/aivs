@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn put_and_main_empty_the_trash() {
-        let d = std::env::temp_dir().join(format!("aivs-trash-test-{}", std::process::id()));
+        let d = crate::sys::test_dir("trash-test");
         let _ = fs::remove_dir_all(&d);
         let (home, ws) = (d.join("home"), d.join("home/workspaces/w"));
         fs::create_dir_all(ws.join("a/b")).unwrap();

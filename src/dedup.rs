@@ -1568,7 +1568,7 @@ mod tests {
     use std::io::Write as _;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("aivs-dedup-{tag}-{}", std::process::id()));
+        let d = crate::sys::test_dir(&format!("dedup-{tag}"));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::canonicalize(&d).unwrap()
@@ -1599,6 +1599,115 @@ mod tests {
 
     fn opts() -> Opts {
         Opts { min_size: 16 << 10, quiet: Duration::ZERO, grace: Duration::from_secs(600), dry_run: false, include_busy: true }
+    }
+
+    #[test]
+    fn kernel_managed_xattrs_are_neither_copied_nor_compared() {
+        // `com.apple.provenance`: the kernel keeps its own value whatever is set, so it must not
+        // be part of the metadata check (the field test's 782 groups failed `metadata` forever).
+        let Some((home, mnt, _)) = setup("prov") else { return };
+        let big = data(100_000, 7);
+        let (a, b) = (mnt.join("a/t/p.bin"), mnt.join("b/t/p.bin"));
+        fs::write(&a, &big).unwrap();
+        fs::write(&b, &big).unwrap();
+        // Files this process writes usually carry provenance already (apps under app management);
+        // a different value can't be forced from user space, so check the filter itself, and that
+        // the replacement goes through either way.
+        let raw = |p: &Path| std::process::Command::new("xattr").arg(p).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let names = xattr_names(&File::open(&b).unwrap()).unwrap();
+        assert!(names.iter().all(|n| !KERNEL_XATTRS.contains(&n.as_bytes())), "{names:?}");
+        if raw(&b).contains("com.apple.provenance") {
+            eprintln!("provenance present on test files: filter exercised");
+        }
+        sys::setxattr(&b, "com.apple.quarantine", b"0081;00000000;aivs;").unwrap();
+        old_mtime(&a);
+        old_mtime(&b);
+        let qn = CString::new("com.apple.quarantine").unwrap();
+        let before = get_xattr(&File::open(&b).unwrap(), &qn).unwrap();
+        let ino = lstat(&b).unwrap().ino;
+        let r = run(&home, &mnt, None, &opts()).unwrap();
+        // Gatekeeper's quarantine flag is compared like any attribute: the path keeps exactly its
+        // value. Replaced, or (when this process is itself quarantine-tracked, as under an app
+        // with LSFileQuarantineEnabled: the kernel then rewrites any quarantine value this
+        // process sets on the clone) refused as `metadata` with the file untouched.
+        let after = get_xattr(&File::open(&b).unwrap(), &qn).unwrap();
+        assert_eq!(after, before);
+        match r.replaced {
+            1 => assert_ne!(lstat(&b).unwrap().ino, ino),
+            _ => {
+                assert_eq!(r.skipped.get("metadata"), Some(&1), "{r:?}");
+                assert_eq!(lstat(&b).unwrap().ino, ino);
+            }
+        }
+        // Without the quarantine flag (provenance only, filtered): replaced.
+        let (c, d2) = (mnt.join("a/t/p2.bin"), mnt.join("b/t/p2.bin"));
+        let big2 = data(100_000, 8);
+        fs::write(&c, &big2).unwrap();
+        fs::write(&d2, &big2).unwrap();
+        old_mtime(&c);
+        old_mtime(&d2);
+        let r = run(&home, &mnt, None, &opts()).unwrap();
+        assert_eq!(r.replaced, 1, "{r:?}");
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn lasting_failures_are_not_retried_until_the_file_changes() {
+        let Some((home, mnt, _)) = setup("failmemo") else { return };
+        let big = data(100_000, 9);
+        // The source must be another file: a base file with a hard link (never a destination).
+        let (a, b, c) = (home.join("bases/main.tree/t/f.bin"), mnt.join("b/t/f.bin"), mnt.join("a/t/g.bin"));
+        for p in [&a, &b, &c] {
+            fs::write(p, &big).unwrap();
+            old_mtime(p);
+        }
+        fs::hard_link(&a, home.join("bases/main.tree/t/f2.bin")).unwrap();
+        let roots = roots(&home, &mnt, None);
+        let ix = Index::scan_roots(&roots, opts().min_size);
+        let mut cache = HashCache::load(&home);
+        let mut q = Quarantine::open(&home).unwrap();
+        let st = lstat(&c).unwrap();
+        let mut failed = Failed::new();
+        failed.insert((st.dev, st.ino), (st.version(), "metadata".into()));
+        let o = opts();
+        let mut p = Pass::new(&o, &roots, &mut cache, &mut q);
+        p.failed = failed;
+        p.run(&ix, None);
+        let failed = std::mem::take(&mut p.failed);
+        let r = std::mem::take(&mut p.report);
+        drop(p);
+        assert_eq!(r.skipped.get("metadata"), Some(&1), "{r:?}");
+        assert_eq!(lstat(&c).unwrap().ino, st.ino, "c was not touched");
+        // Changed (a new version): tried again.
+        fs::write(&c, &big).unwrap();
+        old_mtime(&c);
+        let ix = Index::scan_roots(&roots, o.min_size);
+        let mut p = Pass::new(&o, &roots, &mut cache, &mut q);
+        p.failed = failed;
+        p.run(&ix, None);
+        let r = std::mem::take(&mut p.report);
+        drop(p);
+        assert_eq!(r.skipped.get("metadata"), None, "{r:?}");
+        assert_ne!(lstat(&c).unwrap().ino, st.ino);
+        drop(q);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn index_removes_a_subtree_by_range() {
+        let mut ix = Index::default();
+        for i in 0..20_000 {
+            ix.insert(PathBuf::from(format!("/r/w/big/d{}/f{i}", i % 100)), 5000 + (i % 7) as u64);
+        }
+        ix.insert(PathBuf::from("/r/w/big.txt"), 5000);
+        ix.insert(PathBuf::from("/r/w/bi/x"), 5000);
+        ix.insert(PathBuf::from("/r/w/big-other/x"), 5000);
+        let t = Instant::now();
+        assert_eq!(ix.remove_under(Path::new("/r/w/big")), 20_000);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let left: Vec<&PathBuf> = ix.files.keys().collect();
+        assert_eq!(left, [Path::new("/r/w/bi/x"), Path::new("/r/w/big-other/x"), Path::new("/r/w/big.txt")]);
+        assert_eq!(ix.by_size.values().map(|v| v.len()).sum::<usize>(), 3);
     }
 
     #[test]

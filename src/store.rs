@@ -687,7 +687,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("aivs-store-test-{tag}-{}", std::process::id()));
+        let d = crate::sys::test_dir(&format!("store-test-{tag}"));
         let _ = fs::remove_dir_all(&d);
         d
     }

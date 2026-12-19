@@ -265,7 +265,7 @@ pub fn remove_admin(adm: &Path) -> Result<()> {
 mod tests {
     #[test]
     fn admin_of_parses_gitfile() {
-        let d = std::env::temp_dir().join(format!("aivs-gitwt-{}", std::process::id()));
+        let d = crate::sys::test_dir("gitwt");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(".git"), "gitdir: /r/.git/worktrees/w1\n").unwrap();
         assert_eq!(super::admin_of(&d), Some("/r/.git/worktrees/w1".into()));

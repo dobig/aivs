@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn probe_reports_cleanly() {
-        let d = std::env::temp_dir().join(format!("aivs-reflink-test-{}", std::process::id()));
+        let d = crate::sys::test_dir("reflink-test");
         fs::create_dir_all(&d).unwrap();
         match probe(&d) {
             Ok(()) => eprintln!("reflink supported at {d:?}"),

@@ -443,7 +443,7 @@ mod owned_tests {
 
     #[test]
     fn aivs_owned_by_identity_not_path() {
-        let d = std::env::temp_dir().join(format!("aivs-owned-{}", std::process::id()));
+        let d = crate::sys::test_dir("owned");
         let _ = fs::remove_dir_all(&d);
         let (home, ws, mine) = (d.join("r/.jj/aivs"), d.join("w"), d.join("mine"));
         fs::create_dir_all(ws.join("a1/src")).unwrap();
