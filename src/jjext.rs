@@ -162,7 +162,8 @@ struct RunArgs {
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct LocArgs {
-    /// aivs home (store, bases, workspace headers). Default: `aivs.home`, $AIVS_HOME, `<repo>/.jj/aivs`
+    /// aivs home (store, bases, workspace headers). Default: `aivs.home`, $AIVS_HOME, else
+    /// reflink: `<repo-parent>/<repo-name>.aivs` (`aivs.home-layout`), FUSE: `<repo>/.jj/aivs`
     #[arg(long, value_name = "DIR")]
     home: Option<PathBuf>,
     /// Mount point. Default: `aivs.mnt`, $AIVS_MNT, `<home>/mnt`
@@ -610,7 +611,7 @@ pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend
     }
     let s = helper.settings();
     let repo = repo_path(helper);
-    let repo_default = repo.as_ref().and_then(|r| r.parent()).map(|jj_dir| jj_dir.join("aivs"));
+    let repo_default = repo.as_ref().and_then(|r| default_home_for(r, backend, s.get_string("aivs.home-layout").ok().as_deref()));
     let home = a
         .home
         .clone()
@@ -641,6 +642,80 @@ pub(crate) fn loc_for(helper: &CommandHelper, a: &LocArgs, backend: ops::Backend
             crate::cargowrap::Mode { remap, reuse, from_workspaces }
         },
     })
+}
+
+/// `aivs.home-layout` values. `sibling` (the reflink default since the field fixes):
+/// `<repo-parent>/<repo-name>.aivs`, outside the checkout, so no path of a workspace has a `.jj` or
+/// `.git` component (tools such as Tailwind's scanner stop honouring `.gitignore` below one).
+/// `jj`: `<repo>/.jj/aivs`, the layout before (and FUSE's).
+pub(crate) const LAYOUT_SIBLING: &str = "sibling";
+pub(crate) const LAYOUT_JJ: &str = "jj";
+/// A file in every reflink aivs home made by `jj aivs init`.
+pub(crate) const HOME_MARK: &str = ".aivs-home";
+
+/// The sibling home of the checkout that holds `<checkout>/.jj/repo`: `<parent>/<name>.aivs`.
+pub(crate) fn sibling_home(repo: &Path) -> Option<PathBuf> {
+    let checkout = repo.parent()?.parent()?;
+    let checkout = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+    let name = checkout.file_name()?;
+    let mut n = name.to_os_string();
+    n.push(".aivs");
+    Some(checkout.parent()?.join(n))
+}
+
+/// The default aivs home of repository `repo` (`<checkout>/.jj/repo`), when neither `--home`,
+/// `aivs.home` nor `$AIVS_HOME` names one. FUSE: `<checkout>/.jj/aivs`. Reflink: what
+/// `aivs.home-layout` says (`jj aivs init` records `sibling`); without the setting (a repository
+/// set up before it existed, or not set up yet) `<checkout>/.jj/aivs` if that exists (never
+/// moved silently), else the sibling.
+pub(crate) fn default_home_for(repo: &Path, backend: ops::Backend, layout: Option<&str>) -> Option<PathBuf> {
+    let jj_home = repo.parent()?.join("aivs");
+    if backend == ops::Backend::Fuse {
+        return Some(jj_home);
+    }
+    match layout {
+        Some(LAYOUT_JJ) => Some(jj_home),
+        Some(_) => sibling_home(repo),
+        None if jj_home.is_dir() => Some(jj_home),
+        None => sibling_home(repo),
+    }
+}
+
+/// `jj aivs init`: the home must be on the checkout's volume (clones can't cross volumes) and
+/// writable. Creates it.
+fn check_home_volume(home: &Path, checkout: &Path, explicit: bool) -> Result<(), CommandError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let hint = |what: &str| {
+        format!(
+            "{what} Name a directory on the same volume as {} with `jj aivs init --home <dir>` \
+             (or `--home {}/.jj/aivs`, the layout before: workspaces inside `.jj`, where tools such as \
+             Tailwind's scanner ignore `.gitignore`).",
+            checkout.display(),
+            checkout.display()
+        )
+    };
+    let parent = home.parent().unwrap_or(home);
+    let existing = home.ancestors().find(|a| a.exists()).unwrap_or(parent);
+    let cdev = std::fs::metadata(checkout).map(|m| m.dev()).ok();
+    let hdev = std::fs::metadata(existing).map(|m| m.dev()).ok();
+    if cdev.is_some() && hdev.is_some() && cdev != hdev {
+        return Err(user_error(format!(
+            "The aivs home {} is on another volume than the checkout {}: APFS clones can't cross volumes",
+            home.display(),
+            checkout.display()
+        ))
+        .hinted(hint(if explicit { "" } else { "The default home is next to the repository, which is on another volume here." })));
+    }
+    if let Err(e) = std::fs::create_dir_all(home) {
+        return Err(user_error(format!("Cannot create the aivs home {}: {e}", home.display()))
+            .hinted(hint(if explicit { "" } else { "The default home is next to the repository." })));
+    }
+    if let (Some(c), Ok(m)) = (cdev, std::fs::metadata(home)) {
+        if m.dev() != c {
+            return Err(user_error(format!("The aivs home {} is on another volume than the checkout {}", home.display(), checkout.display())).hinted(hint("")));
+        }
+    }
+    Ok(())
 }
 
 /// The aivs directory name of jj workspace `name`, if it is an aivs workspace of `loc`.
@@ -1106,7 +1181,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     let revisions: Vec<RevisionArg> =
         am.try_get_many::<RevisionArg>("revisions").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
     let parent_ids: Vec<CommitId> = if revisions.is_empty() {
-        vec![base_commit_id.clone()]
+        vec![default_parent(&repo, &loc, &base_name, &base_commit_id).await]
     } else {
         old_wc.resolve_some_revsets(ui, &revisions).await?.into_iter().collect()
     };
@@ -1221,6 +1296,18 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     )?;
     writeln!(ui.hint_default(), "Enter it with `jj workspace run {aname} -- <cmd>` or `jj workspace shell {aname}`.")?;
     Ok(())
+}
+
+/// Where a new workspace of base `base` starts without `-r`: the base's commit, or, for a base
+/// imported from a working-copy commit with changes, that commit's parent (base.rs `fork_path`),
+/// so the main checkout's uncommitted changes don't flow into the workspaces.
+async fn default_parent(repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, loc: &Loc, base: &str, base_commit: &CommitId) -> CommitId {
+    if let Some(id) = base::read_fork(&loc.home, base).and_then(|f| CommitId::try_from_hex(&f)) {
+        if repo.store().get_commit_async(&id).await.is_ok() {
+            return id;
+        }
+    }
+    base_commit.clone()
 }
 
 /// `jj workspace add PREFIX --count N [--start K]`: N aivs workspaces PREFIX<K>.. in one jj
@@ -1386,11 +1473,14 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         am.try_get_many::<String>("message_paragraphs").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default();
     let description = join_message_paragraphs(&paragraphs);
     let mut tx = old_wc.start_transaction();
-    let tree = base_commit.tree();
+    let fork_id = default_parent(&repo, &loc, &base_name, &base_commit_id).await;
+    let parent_commit = if fork_id == base_commit_id { base_commit.clone() } else { repo.store().get_commit_async(&fork_id).await? };
+    let tree = parent_commit.tree();
+    let head_rev = fork_id.hex();
     let mut commits = Vec::with_capacity(names.len());
     for n in &names {
         let wn: WorkspaceNameBuf = n.as_str().into();
-        let mut builder = tx.repo_mut().new_commit(vec![base_commit_id.clone()], tree.clone()).detach();
+        let mut builder = tx.repo_mut().new_commit(vec![fork_id.clone()], tree.clone()).detach();
         if !description.is_empty() {
             builder.set_description(&description);
             let d = add_trailers(ui, &tx, &builder).await?;
@@ -1399,7 +1489,7 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         let c = builder.write(tx.repo_mut()).await?;
         tx.repo_mut().edit(wn.clone(), &c).await?;
         if git_backend.is_some() {
-            tx.repo_mut().set_git_head_target(&wn, RefTarget::normal(base_commit_id.clone()));
+            tx.repo_mut().set_git_head_target(&wn, RefTarget::normal(fork_id.clone()));
         }
         commits.push(c);
     }
@@ -1418,14 +1508,15 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
             let wsdir = loc.mnt.join(n);
             if loc.backend == ops::Backend::Reflink {
                 // Per clone (own inodes and ctimes), see Loc::worktree_index.
-                let own = match loc.worktree_index(&base_name, &gb.git_repo(), &rev, n) {
+                // After the checkout: the files are the parent's (`@-` of a dirty base).
+                let own = match loc.worktree_index(&base_name, &gb.git_repo(), &head_rev, n) {
                     Ok((p, _)) => Some(p),
                     Err(e) => {
                         writeln!(ui.warning_default(), "Could not prepare the git index of {n} ({e:#}); git will rebuild it")?;
                         None
                     }
                 };
-                let r = gitwt::create(gb.git_repo_path(), &wsdir, n, &rev, own.as_deref());
+                let r = gitwt::create(gb.git_repo_path(), &wsdir, n, &head_rev, own.as_deref());
                 loc.drop_worktree_index(own.as_deref());
                 r.map_err(|e| ae(e.context("create the git worktree")))?;
             } else {
@@ -1484,27 +1575,36 @@ pub(crate) async fn snapshot_workspace_at(ui: &mut Ui, helper: &CommandHelper, p
     let mut h: WorkspaceCommandHelper = helper.for_workable_repo(ui, ws, repo)?;
     h.maybe_snapshot(ui).await?;
     let id = h.get_wc_commit_id().ok_or_else(|| user_error("workspace has no working-copy commit"))?.clone();
-    let rev = if for_base { base_commit_for(ui, h.repo(), &id).await? } else { id.hex() };
+    let rev = if for_base { base_commit_for(ui, h.repo(), &id).await?.0 } else { id.hex() };
     Ok((rev, h.workspace_root().join(".jj/working_copy/tree_state")))
 }
 
 /// The commit a base of working-copy commit `id` is recorded at: its parent when `@` has no
 /// changes (same tree), so new workspaces don't build on another workspace's mutable `@`.
-async fn base_commit_for(ui: &Ui, repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, id: &CommitId) -> Result<String, CommandError> {
+async fn base_commit_for(ui: &Ui, repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>, id: &CommitId) -> Result<(String, Option<String>), CommandError> {
     let c = repo.store().get_commit_async(id).await?;
     if let [p] = c.parent_ids() {
         let pc = repo.store().get_commit_async(p).await?;
         if pc.tree_ids() == c.tree_ids() {
-            return Ok(p.hex());
+            return Ok((p.hex(), None));
         }
+        writeln!(
+            ui.warning_default(),
+            "The working-copy commit {} has uncommitted changes; new workspaces start from its parent {} \
+             (they don't get these changes; `jj workspace add -r {}` starts one on top of them).",
+            &id.hex()[..12],
+            &p.hex()[..12],
+            &id.hex()[..12]
+        )?;
+        return Ok((id.hex(), Some(p.hex())));
     }
     writeln!(
         ui.warning_default(),
-        "The working-copy commit {} has changes; new workspaces will be created on top of it.",
+        "The working-copy commit {} has changes and is a merge; new workspaces will be created on top of it.",
         &id.hex()[..12]
     )?;
     writeln!(ui.hint_default(), "Commit them first (`jj commit`) to start workspaces from an immutable point.")?;
-    Ok(id.hex())
+    Ok((id.hex(), None))
 }
 
 // ---------------------------------------------------------------- run / shell
@@ -1766,10 +1866,27 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                 return Err(user_error("Run `jj aivs init` in a regular workspace (e.g. the main one)"));
             }
             let configured = helper.settings().get_string("aivs.backend").ok().and_then(|b| ops::Backend::parse(&b));
-            let home = loc_for(helper, &la, ops::Backend::Reflink)?.home;
-            std::fs::create_dir_all(&home)?;
+            // Where the reflink home would be (FUSE keeps `.jj/aivs`); on Linux `auto` is FUSE.
+            let probe_backend = match (backend.as_str(), configured) {
+                ("auto", Some(b)) => b,
+                ("auto", None) if !cfg!(target_os = "macos") && ops::fuse_built() => ops::Backend::Fuse,
+                ("auto", None) => ops::Backend::Reflink,
+                (b, _) => ops::Backend::parse(b).unwrap(),
+            };
+            let explicit_home = la.home.is_some() || helper.settings().get_string("aivs.home").is_ok() || std::env::var_os("AIVS_HOME").is_some();
+            let home = loc_for(helper, &la, probe_backend)?.home;
+            let sibling_default = !explicit_home
+                && probe_backend == ops::Backend::Reflink
+                && repo_path(helper).and_then(|r| sibling_home(&r)).is_some_and(|s| s == home);
+            let checkout_root = wsc.workspace_root().to_path_buf();
+            if probe_backend == ops::Backend::Reflink {
+                check_home_volume(&home, &checkout_root, explicit_home)?;
+            } else {
+                std::fs::create_dir_all(&home)?;
+            }
             let backend = match (backend.as_str(), configured) {
                 ("auto", Some(b)) => b,
+                ("auto", None) if probe_backend == ops::Backend::Fuse => ops::Backend::Fuse,
                 ("auto", None) => {
                     let reflink_ok = cfg!(target_os = "macos") && crate::reflink::probe(&home).is_ok();
                     if reflink_ok || !ops::fuse_built() { ops::Backend::Reflink } else { ops::Backend::Fuse }
@@ -1785,6 +1902,9 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     b
                 }
             };
+            if backend == ops::Backend::Fuse && sibling_default {
+                let _ = std::fs::remove_dir(&home); // created for the probe; FUSE keeps `.jj/aivs`
+            }
             if backend == ops::Backend::Reflink {
                 crate::reflink::probe(&home).map_err(|e| {
                     user_error(format!("The filesystem of {} does not support reflinks ({e})", home.display()))
@@ -1798,7 +1918,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                     writeln!(ui.status(), "Base {bname} already exists; not re-importing")?;
                 } else {
                     let id = wsc.get_wc_commit_id().ok_or_else(|| user_error("no working-copy commit"))?.clone();
-                    let rev = base_commit_for(ui, wsc.repo(), &id).await?;
+                    let (rev, fork) = base_commit_for(ui, wsc.repo(), &id).await?;
                     let root = wsc.workspace_root().to_path_buf();
                     let meta = ops::JjMeta { rev, tree_state: root.join(".jj/working_copy/tree_state") };
                     // The checkout `jj aivs init` runs in (never an aivs workspace): the user's own.
@@ -1807,6 +1927,9 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
                         writeln!(ui.warning_default(), "Base {bname} is untrusted: {why}")?;
                     }
                     loc.import(&bname, &root, consume, Some(meta), owned.is_none()).map_err(ae)?;
+                    if let Some(f) = &fork {
+                        std::fs::write(base::fork_path(&loc.home, &bname), format!("{f}\n"))?;
+                    }
                     if consume {
                         // The files now live only in the base. Give this workspace an empty sparse set
                         // (as `jj sparse set --clear` would) so jj doesn't snapshot them as deleted.
@@ -1849,6 +1972,13 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             set("revset-aliases.'builtin_log()'", BUILTIN_LOG_AIVS)?;
             if la.home.is_some() {
                 set("aivs.home", &loc.home.to_string_lossy())?;
+            } else if sibling_default && backend == ops::Backend::Reflink {
+                // Relative to the repository (it may move): `<repo-parent>/<repo-name>.aivs`.
+                set("aivs.home-layout", LAYOUT_SIBLING)?;
+            }
+            if backend == ops::Backend::Reflink {
+                // Marks the directory as an aivs home (base.rs `aivs_owned`, the trust check).
+                let _ = std::fs::write(loc.home.join(HOME_MARK), format!("aivs home of {}\n", checkout_root.display()));
             }
             if la.mnt.is_some() {
                 set("aivs.mnt", &loc.mnt.to_string_lossy())?;

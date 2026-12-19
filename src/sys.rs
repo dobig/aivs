@@ -466,3 +466,39 @@ pub fn background_self() {
         }
     }
 }
+
+/// Unit tests: a fresh directory `$TMPDIR/aivs-<tag>-<pid>`, removed when the test's thread ends,
+/// also when the test fails (thread-local destructors run after a panic unwound). Directories of
+/// earlier runs whose process is gone are removed too (a killed `cargo test`).
+#[cfg(test)]
+pub fn test_dir(tag: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    struct Cleanup(std::cell::RefCell<Vec<PathBuf>>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for d in self.0.borrow().iter() {
+                let _ = std::process::Command::new("chmod").arg("-R").arg("u+w").arg(d).status();
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+    thread_local!(static DIRS: Cleanup = const { Cleanup(std::cell::RefCell::new(Vec::new())) });
+    let tmp = std::env::temp_dir();
+    let prefix = format!("aivs-{tag}-");
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let Some(pid) = n.strip_prefix(&prefix).and_then(|p| p.parse::<i32>().ok()) else { continue };
+            // SAFETY: signal 0 only checks for existence.
+            if pid as u32 != std::process::id() && unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let d = tmp.join(format!("{prefix}{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let d = std::fs::canonicalize(&d).unwrap();
+    DIRS.with(|c| c.0.borrow_mut().push(d.clone()));
+    d
+}

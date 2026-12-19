@@ -24,7 +24,7 @@ pass=0; fail=0
 check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 gitc() { git -c user.name=t -c user.email=t@t "$@"; }
 ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
-R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces; ST=$H/maint.json
+R=$W/repo; H=$R.aivs; WS=$H/workspaces; ST=$H/maint.json
 st() { python3 -c "import json,sys; d=json.load(open('$ST')); print($1)" 2>/dev/null; }
 dpid() { st 'd["pid"] if d["state"] != "stopped" else 0'; }
 alive() { local p; p=$(dpid); [ -n "$p" ] && [ "$p" != 0 ] && kill -0 "$p" 2>/dev/null; }

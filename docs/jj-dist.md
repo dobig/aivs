@@ -83,7 +83,8 @@ Defaults come from the repo config (`jj config set --repo …`, written by `jj a
 | key | default | meaning |
 |---|---|---|
 | `aivs.enabled` | `false` | `jj workspace add` creates aivs workspaces (else upstream behaviour) |
-| `aivs.home` | `<repo>/.jj/aivs` (or `$AIVS_HOME`) | store, bases, workspace headers, `daemon.log`, `ctl.sock` |
+| `aivs.home` | FUSE: `<repo>/.jj/aivs`; reflink: `<repo-parent>/<repo-name>.aivs` (or `$AIVS_HOME`) | store, bases, workspace headers, `daemon.log`, `ctl.sock`, `maint.json`, quarantine, trash |
+| `aivs.home-layout` | `sibling` (written by `jj aivs init`, reflink) | without `aivs.home`: `sibling` = `<repo-parent>/<repo-name>.aivs`, `jj` = `<repo>/.jj/aivs`; a reflink repo without the key keeps `.jj/aivs` if it exists (§12, layout) |
 | `aivs.mnt` | `<home>/mnt` (or `$AIVS_MNT`) | FUSE mount; workspace `X` is `<mnt>/X` |
 | `aivs.default-base` | `main` | base for `jj workspace add` |
 | `aivs.stable-name` | `ws` | stable path `<mnt>/<stable-name>` used by `workspace run/shell` |
@@ -768,7 +769,7 @@ macOS when the filesystem can clone, otherwise fuse; on Linux it means fuse. A r
 | | **reflink** (macOS default) | **fuse** |
 |---|---|---|
 | base | `<home>/bases/<name>.tree`: a CoW clone of the checkout (no `.jj`/`.git`); `--move` not needed | content-addressed store |
-| workspace | `<home>/workspaces/<name>`: a plain directory, one `clonefile(2)` of the base directory (Linux: per-file FICLONE) | `<home>/mnt/<name>` on the FUSE mount |
+| workspace | `<home>/workspaces/<name>`: a plain directory, one `clonefile(2)` of the base directory (Linux: per-file FICLONE); `<home>` = `<repo-parent>/<repo-name>.aivs` by default | `<home>/mnt/<name>` on the FUSE mount (`<home>` = `<repo>/.jj/aivs`) |
 | creation | O(files), in the kernel | O(1) |
 | space | shared copy-on-write by APFS; a written file's blocks diverge | shared through the store |
 | daemon | maintenance daemon (dedup, warm), auto-started, background priority; nothing serves files | yes (auto-started), serves the mount |
@@ -779,7 +780,7 @@ macOS when the filesystem can clone, otherwise fuse; on Linux it means fuse. A r
 | `aivs gc` / `du` | `aivs dedup` (below) / use `df` | store gc / usage |
 | `aivs verify` | bases have files and a tree_state; workspaces have a directory and an existing base | store integrity |
 | `aivs mount/umount` | refused | daemon |
-| `aivs overlap` | committed changes only (no live dirty set) | live + committed |
+| `aivs overlap` | committed and snapshotted changes (no live dirty set), plus trunk's changes since the fork point | live + committed, plus trunk's |
 
 Adopting the base's `tree_state` also works for clones: `clonefile` keeps each file's mtime and size, so
 after `jj workspace add` the first `jj st` reports a clean working copy without rewriting anything
@@ -806,7 +807,7 @@ Dep-info paths are relative for files in the package. A copy of the same checkou
 `tsbuildinfo`) still name the base's path. Cargo rebuilds a crate whose tracked env (`env!`) changed;
 other tools may not.
 
-Test: `tests/reflink-backend.sh` (32 checks: init, add, mtimes, clean `st`/`git status`, run, edits,
+Test: `tests/reflink-backend.sh` (41 checks since the field fixes; 32 then: init, add, mtimes, clean `st`/`git status`, run, edits,
 isolation between workspaces and from the base, commit, list, snapshot, `--base`, `--from`, `--count`, verify,
 gc, mount refused, forget, remove with snapshot, base rm refused while in use, land) passes on macOS.
 `cargo test --release`: 12/12 (with the dedup unit tests). The Linux-only suites (`jj-aivs`, `isolation`, `gc-safety`, `git-coloc`,
@@ -1122,7 +1123,8 @@ rustc 1.100.1; 5,275 files, 2.98 GB per `target/`; compared file by file)
 **Design** (`src/cargowrap.rs`)
 
 * `jj aivs init` and every `jj workspace add` (reflink) write `<mnt>/.cargo/config.toml` with
-  `build.rustc-wrapper = "<mnt>/.cargo/aivs-rustc"`. `<mnt>` is `.jj/aivs/workspaces` by default.
+  `build.rustc-wrapper = "<mnt>/.cargo/aivs-rustc"`. `<mnt>` is `<home>/workspaces`, by default
+  `<repo-parent>/<repo-name>.aivs/workspaces` (`.jj/aivs/workspaces` in repositories set up before).
   Cargo reads `.cargo/config.toml` from every parent directory, so any cargo run in a workspace (by
   `jj workspace run`, an agent's shell or an IDE) uses it. The file is outside every workspace, so
   `jj st` and `git status` stay clean, and outside the main checkout, which builds as before. No
@@ -1489,6 +1491,17 @@ when the inputs change, or after an hour. Builds started before a warm finishes 
 their dependency outputs are byte-identical to the warm build's (remapped), so dedup then shares
 them. Untrusted bases are never warmed.
 
+Since the field fixes a base needs no root `Cargo.toml`: the warm builds every Cargo project of the
+base (`cargowrap::cargo_roots`): the root one, else the shallowest directories with a `Cargo.toml`
+at most 4 levels down, never in `node_modules`, `target` or hidden directories, never below another
+project, at most 8 (a pnpm monorepo's `native/resource-monitor`). Each is built in place in the warm
+tree with its own `target/`, and its recorded units are kept at the same relative path
+(`<home>/bases/<base>.warm/native/resource-monitor/target/...`), which is where a workspace's build
+of that crate looks for them. A nested project that fails to build doesn't stop the others; the
+inputs (`Cargo.toml`, `Cargo.lock`, toolchain files, `.cargo/config`) of every project are part of
+the warm's inputs. `tests/reflink-cargo.sh` (nested crate section) checks that a workspace build of
+the nested crate reuses its dependency from the warm base.
+
 **What is guaranteed, and what is not**
 
 * Identical files of at least 4 KiB in the checkout, the bases, the warm builds and the workspaces
@@ -1568,6 +1581,170 @@ without the daemon: the background band alone was not enough on a 28-core machin
 builds. Lowering `--min-size` from 16 KiB to 4 KiB added 1,919 candidates (+12.5 %, 17 MiB) here and
 made a cached full pass 504 ms instead of 375 ms.
 
+### Field fixes: a 260k-file pnpm monorepo
+
+A field test on a real pnpm/Tailwind/Vite monorepo with a nested Rust crate (36k tracked files,
+260k including `node_modules`, `dist` and `target`) found the problems below. What changed:
+
+**Layout: the home next to the repository.** Tailwind v4's scanner (`@tailwindcss/oxide`) stops
+honouring `.gitignore` when the scanned path has a `.jj` or `.git` component: with workspaces at
+`.jj/aivs/workspaces/<ws>` it scanned 2,062,298 files (147 s, 44 GB RSS, different CSS) instead of
+2,463 (0.3 s). (Synthetic: the same tree at `/t/C` gives 1 file, at `/t/D/.jj/x` 2.) So the
+reflink default is now a sibling directory, `<repo-parent>/<repo-name>.aivs/`:
+
+| path | what |
+|---|---|
+| `<repo>.aivs/workspaces/<ws>` | the workspaces (`jj workspace root --name <ws>`) |
+| `<repo>.aivs/workspaces/.cargo/` | the rustc wrapper config: an ancestor of every workspace, of nothing else |
+| `<repo>.aivs/bases/` | base trees, warm builds, tree_states, `.fork`, `.links.json` |
+| `<repo>.aivs/.aivs-dedup-quarantine/`, `trash/` | replaced files (journal), trees being deleted |
+| `<repo>.aivs/maint.json`, `maint.log`, `dedup-index.json`, locks, `.aivs-home` | daemon state, logs |
+
+No path that tools see as inside `.jj` or `.git` holds workspace sources, and nothing else in
+`<repo-parent>` is affected (cargo walks up from a workspace through `<repo>.aivs/workspaces/`, then
+`<repo-parent>` as for the checkout itself; node's module resolution no longer reaches the main
+checkout's `node_modules` from a workspace, as it did from `.jj/aivs/workspaces/<ws>`). `jj aivs
+init` records `aivs.home-layout = "sibling"` (relative, so a moved repository and its `.aivs` move
+together) and writes `.aivs-home` (the trust check, base.rs `aivs_owned`, treats a directory with
+it as an aivs home, as it did `.jj/aivs`; devices and inodes are still compared). It checks that the
+home is on the checkout's volume (`st_dev`, clones can't cross volumes) and can be created, and
+otherwise fails with a hint for `--home <dir>` (or `--home <repo>/.jj/aivs`, the old layout). A
+repository without `aivs.home-layout` whose `.jj/aivs` exists keeps it: nothing is migrated. The
+FUSE backend keeps `.jj/aivs` (its workspaces are on the mount; Linux is unchanged).
+`tests/reflink-backend.sh` checks the default path (no `.jj`/`.git` component), the recorded
+setting, the cargo config's place, a legacy repository and an unwritable parent, and with
+`AIVS_TEST_OXIDE=<@tailwindcss/oxide package dir>` runs the oxide scanner on a workspace.
+
+**Workspaces start from committed work.** jj doesn't apply `.gitattributes eol=crlf`, so a fresh
+clone showed `gradlew.bat` modified; `init` imported that `@`, every workspace forked from it, and
+`jj land agent1` put the CRLF diff on main (and `overlap` reported `gradlew.bat` in every
+workspace). Now a base imported from an `@` with changes records `@-` (`<home>/bases/<base>.fork`):
+new workspaces (also `--count`) start there; the base's files and tree_state are still `@`'s, and
+the workspace's first checkout writes `@-`'s versions of the changed files (jj's own checkout
+diff), so `jj st` and `git status` are clean there. `-r`, `--base` and `--from` stay explicit.
+`jj land` refuses (`land_includes_working_copy`, exit 1, docs/agent.md) to move another workspace's
+`@` or such a dirty base commit onto trunk; `--allow-working-copies` overrides; the suggested
+command rebases the workspace's own commits. `jj aivs overlap` starts a workspace's committed set at
+the newest shared starting point that is not on trunk (a plain workspace's `@`, a dirty base), so
+inherited changes aren't overlaps, and it reports paths trunk changed since the workspace forked
+that the workspace changes too (`kind: trunk`: after agent3 landed, `overlap --ws agent2` said
+nothing and `land agent2` then conflicted on `main.rs`). With the reflink backend it no longer
+says "daemon not running" (that was the FUSE daemon's dirty set): it says that live edits are not
+included. `tests/reflink-fork.sh` (26 checks).
+
+**The daemon after removing a big workspace.** `Watcher::step` removed each vanished path with
+`Index::remove_under`, which scanned every key of the index: after `jj land`/`forget` of a
+260k-file workspace, 300k pending paths × 750k keys kept a core busy for many minutes, and since the
+stop checks ran only between steps it ignored SIGTERM and kept running 7+ minutes after the
+repository was deleted. Now the index is a `BTreeMap` ordered by path (a subtree is one range);
+vanished paths are sorted and collapse to their topmost missing directory (one range removal; the
+rest of the tree is skipped without a stat); a step handles at most 50k due paths; and scans, size
+groups, event loops and removals check a stop flag and whether the home still exists every few
+thousand items (`dedup::interrupted`). The watcher watches `<home>/bases` and the workspace
+directory, not the whole home, so the quarantine and the trash send it nothing. While a command
+clones or imports a tree it holds `<home>/fg.lock` and the daemon pauses its scans (a precaution:
+in the field re-test a raw `clonefile` of the base took 17.2 s with the daemon scanning and 17.5 s
+with it stopped, so the daemon was not what made creation slow). `tests/reflink-daemon-scale.sh`
+(250k files; 20 checks): the daemon drops a removed 250k-file subtree from its index about 3 s
+after the `rm` (quiet period 2 s), a SIGTERM in the middle of that storm stops it in well under a
+second, the status shows a running pass's progress, `forget` of the 250k-file workspace returns in
+well under 3 s with nothing pending afterwards, a crash's leftover trash is emptied by the next
+daemon, and deleting the home stops the daemon within seconds.
+
+**Removal in the background** (trash.rs). `forget`/`remove`/`land` and `jj aivs base rm` rename the
+tree into `<home>/trash/` (one rename, same volume) and start a detached helper (`aivs
+__aivs-trash`, own session, nice 10) that deletes it, pausing while `fg.lock` is held. jj's view, the
+git worktree metadata, the workspace header and the quarantine entries are updated before the
+command returns, as before. The trash survives crashes; the daemon restarts the helper when it
+starts and every minute while there are entries. A `--mnt` on another volume than the home falls
+back to deleting in place.
+
+**Never caught up: kernel-managed xattrs.** Files written by processes under macOS app management
+carry `com.apple.provenance`; setting or removing it succeeds but the kernel keeps its own value,
+so every clone failed the metadata check (`metadata`) and 782 groups (~95 MiB) were retried every
+round. `dedup::KERNEL_XATTRS` (`com.apple.provenance`, `com.apple.rootless`) are now neither copied
+nor compared (a clone gets aivs' own provenance; nothing else uses it). `com.apple.quarantine`
+(Gatekeeper's download flag) stays copied and compared: a downloaded executable must keep its flag.
+When aivs itself runs in a quarantine-tracked process the kernel rewrites any quarantine value it
+sets on a clone, so such files are refused (`metadata`) and left as they are. Replacements that fail
+for a lasting reason (`metadata`, `clone_failed`, `permission`) are remembered by inode and version
+and not tried again until the file changes or the next full rescan (`Pass::failed`). Unit tests:
+`kernel_managed_xattrs_are_neither_copied_nor_compared` (files this test process writes carry
+provenance), `lasting_failures_are_not_retried_until_the_file_changes`.
+
+**Status during long passes.** `maint.json` used to be written only between passes, so it showed
+"first full pass; replaced 0 files" for minutes while the quarantine already held thousands. A
+status thread now writes it every 2 s while a pass runs, with `progress` (`phase`, files scanned,
+size groups done/total, hashed bytes, replaced and reclaimed so far, the quarantine, `paused`), and
+`trash_entries`; `jj aivs status` shows it.
+
+**Creation speed.** Import (`init`, `import`, `snapshot`) cloned file by file from user space
+(clone, chmod, utimes: 55 s for 260k files); it now makes one `clonefile(2)` per top-level entry
+(`reflink::clone_tree_fast`), plus a parallel `lstat` walk for hard links (below): 27 s in the
+field re-test (clone 15.7 s, link scan 10.9 s, under load 8–11). `workspace add` was already one
+`clonefile` of the base directory, and that kernel call is nearly all of it: 13.6–24.6 s of the
+15–26 s (git index of the 36k tracked files 0.6–0.8 s, jj 0.2 s; the first add ran next to the
+daemon's first full pass and warm build). The tree has 301k entries, 30k of them directories and 7k
+symlinks: about 50 µs per entry, against 15 µs per file for a synthetic tree of 255k files in 2.5k
+directories (4.2 s). Cloning the top-level directories from 4 or 8 threads at once was slower (5.5 s
+and 9.5 s for the synthetic tree; per file from 8 threads 74 s): APFS serializes clones on a volume,
+so aivs can't make this faster; the earlier "10 µs per file" holds only for flat trees of files.
+
+**Hard links in a tree** (pnpm `file:` packages: the module's sources hard-linked into
+`node_modules/.pnpm`). `clonefile` gives every path its own inode (checked: a hard-linked pair is
+two files in a directory clone), so editing the module source in a workspace no longer updated the
+injected copy. Import now records the tree's hard-link groups (paths of one inode, two or more inside
+the tree; links into pnpm's store outside it don't count) in `<home>/bases/<base>.links.json`, and
+`workspace add` recreates them after the clone (a link and a rename per extra path; directory
+mtimes put back; content and mtime are the same, so `jj st` stays clean). Costs one `lstat` walk of
+the tree at import. Tools that replace files instead of writing them (an editor's atomic save, `git
+checkout`) break such links in a workspace, as they do in the main checkout. `tests/reflink-backend.sh`
+checks the link and that an edit reaches the injected copy in that workspace only.
+
+**Nested Cargo projects**: see Warm above.
+
+**Temporary directories of the tests.** Unit tests used `$TMPDIR/aivs-<tag>-<pid>` and removed it
+only when they passed; a failed assertion (more often under load) left `aivs-dedup-mmap-*`,
+`aivs-dedup-reader-*` behind. `sys::test_dir` registers each directory in a thread-local whose
+destructor removes it after the test, passed or not, and removes directories of earlier runs whose
+process is gone. The shell suites remove their work directory (kept with `KEEP=1` or, for some,
+on failure). `$TMPDIR/aivs-cargo-vendor` and `/tmp/aivs-cargo-vendor` are intentional: the vendored
+crates.io sources of `tests/reflink-cargo-concurrent.sh`, made once (`cargo vendor --offline`) and
+reused by later runs; delete them to rebuild.
+
+**Suites after the field fixes** (all on macOS, this machine): `cargo test --release` 46,
+`tests/reflink-backend.sh` 41, `tests/reflink-fork.sh` 26 (new), `tests/reflink-daemon-scale.sh` 20
+(new; ~12 min), `tests/reflink-dedup.sh` 43, `tests/reflink-dedup-safety.sh` 139,
+`tests/reflink-cargo.sh` 105 (with the nested crate), `tests/reflink-cargo-concurrent.sh` 114,
+`tests/reflink-auto.sh` 30: all pass. Linux type-checks (`cargo check --target
+x86_64-unknown-linux-gnu`, with and without `--tests`, `zig cc` as the C compiler) and
+`cargo check --features macfuse` pass; the Linux FUSE layout is unchanged and nothing was run on
+Linux.
+
+**Field re-test** (M3 Ultra, 28 cores, macOS 26; a fresh `git clone --no-local` of the monorepo,
+`pnpm install --frozen-lockfile`, 301k entries; other jobs shared the machine, load 5–12 when idle,
+up to 80 with three workspaces building; `jj` = this build). Before = the first field test with the
+earlier binary (home in `.jj/aivs`):
+
+| step | before | now |
+|---|---|---|
+| `jj aivs init` (base clone) | 55.4 s | **27.1 s** (clone 15.7 s, hard-link scan 10.9 s: 365 groups) |
+| `jj workspace add` ×3 | 17.1 / 14.8 / 14.6 s | 26.1 / 15.1 / 19.6 s (kernel clone 13.6–24.6 s, see above) |
+| web build (`vp run --filter @t3tools/web build`) in a workspace, alone | 179 s (163 s with the daemon off) | **20.0 s** fresh workspace, 15.0 s again (42.5 s during the daemon's first full pass and warm build); main checkout 16.1 s |
+| web build, three workspaces at once | 399–404 s each | **17.7–19.3 s** each |
+| CSS output vs the main checkout's | different | **identical** (all 12 CSS files) |
+| Tailwind oxide scanner on `apps/web` of a workspace | 2,062,298 files, 147 s | **2,463 files, 0.3 s** |
+| `vp run check`, three at once | 23–39 s | 42–43 s (load 7→55) |
+| package tests, three at once | 2 of 3 failed (timeouts at load 33; also with the daemon off) | 3 of 3 failed (test timeouts at load 55–80); they passed in the main checkout (16.5 s) |
+| `cargo build` of `native/resource-monitor` in each workspace | 1.1–2.2 s | 0.1–1.2 s (no-op; the warm now builds the nested crates: 188 units) |
+| `jj land agent1` | 26.6 s; landed `default@`'s CRLF `gradlew.bat` | **1.2 s**; only agent1's commit (workspaces start on `@-`) |
+| `jj aivs overlap --ws agent2` after agent3 landed `main.rs` | nothing reported; `land agent2` then conflicted | **`main.rs`: agent2 (committed), main (trunk)**; `land agent2` conflicts there (exit 5) |
+| `jj land` of a workspace made with `-r default@` | – | refused, `land_includes_working_copy` (exit 1) with a rebase command |
+| `jj workspace forget` (260k-file workspace) | 25.5–29.6 s | **0.3–1.0 s** (trash emptied in the background in ~35 s) |
+| daemon caught up | never (`metadata` retries, 300k-path backlogs) | **yes**: 14 min after start (first full pass over 5 roots 476 s, 11,732 files replaced, warm 238 s at once); again 1.5 min after the three forgets (a full rescan after FSEvents dropped events under load 80), CPU 0 % 3.7 min after them with the quarantine drained |
+| daemon after removing workspaces | 60–100 % of a core for many minutes, then stuck at 99 % after the repo was deleted, ignored SIGTERM | index dropped at once; SIGTERM → exit in **0.7 s** during a full pass (1.0 s idle); deleting the repository stopped it as the `rm` finished |
+| `df` | – | 143.26 GB free before the clone, 139.94 GB after the cleanup (the field copy and its `.aivs` are gone; the difference is other activity on the volume, including ≥1.4 GB of this worktree's new `target/` directories) |
+
 ### macFUSE (optional): untested
 
 * macFUSE 5's libfuse has `fuse_mount_compat25` only as a stub that returns -1. fuser's own macOS mount
@@ -1589,12 +1766,15 @@ made a cached full pass 504 ms instead of 375 ms.
   made path-independent by the rustc wrapper (above), but caches keyed on absolute paths stay per
   workspace: rustc's incremental cache (the first edit in a new workspace recompiles each edited
   crate in full), `tsbuildinfo`, node tooling.
-* Workspace creation is O(files). In-kernel cloning costs about 10 µs per file here, so 100k files
-  take about 1 s.
+* Workspace creation is O(files). In-kernel cloning costs about 15 µs per file here (a 255k-file
+  tree: 4 s; APFS serializes clones on a volume, so parallel clones don't help), plus re-linking the
+  base's hard-link groups and building the git index of the tracked files; see the field test above
+  for a 260k-file monorepo.
 * `jj st` scans the whole tree, at the same cost as upstream jj. Set `fsmonitor.backend = "watchman"` for
   big repos.
-* `aivs overlap` sees committed changes only.
-* The checkout, its base and its workspaces must be on one APFS volume (`.jj/aivs` by default). `init`
-  checks that `aivs.home` can clone. If `--home` is on another volume than the checkout, importing
-  the base fails with a clone error (`EXDEV`).
+* `aivs overlap` sees committed and snapshotted changes (and trunk's since the fork point), not
+  edits no jj command has seen yet.
+* The checkout, its base and its workspaces must be on one APFS volume (`<repo>.aivs` next to the
+  repository by default; `init` checks the volume and fails with a `--home` hint otherwise). `init`
+  checks that `aivs.home` can clone and is on the checkout's device (`st_dev`).
 

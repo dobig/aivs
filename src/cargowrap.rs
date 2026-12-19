@@ -1239,19 +1239,68 @@ pub struct WarmState {
 
 /// The `inputs` fingerprint of base `base` (files at `tree`). `rustc_vv`: `rustc -vV` run in the
 /// base (it names the toolchain a rust-toolchain file selects); None runs it.
+/// The Cargo projects of a base tree that a warm builds, relative to the tree ("" for the root):
+/// the tree's own `Cargo.toml`, else the shallowest directories with one (at most 4 levels down,
+/// not in `node_modules`, `target` or hidden directories, never below another project), at most
+/// `MAX_CARGO_ROOTS`. A monorepo with `native/<crate>/Cargo.toml` gets its crates warmed too.
+pub fn cargo_roots(tree: &Path) -> Vec<String> {
+    if tree.join("Cargo.toml").is_file() {
+        return vec![String::new()];
+    }
+    let mut out = vec![];
+    let mut level = vec![tree.to_path_buf()];
+    for _ in 0..4 {
+        let mut next = vec![];
+        for d in level {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            let mut subs: Vec<PathBuf> = rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    !n.starts_with('.') && n != "node_modules" && n != "target"
+                })
+                .map(|e| e.path())
+                .collect();
+            subs.sort();
+            for sd in subs {
+                if sd.join("Cargo.toml").is_file() {
+                    if let Ok(rel) = sd.strip_prefix(tree) {
+                        out.push(rel.to_string_lossy().into_owned());
+                        if out.len() >= MAX_CARGO_ROOTS {
+                            return out;
+                        }
+                    }
+                } else {
+                    next.push(sd);
+                }
+            }
+        }
+        level = next;
+    }
+    out.sort();
+    out
+}
+
+pub const MAX_CARGO_ROOTS: usize = 8;
+
 pub fn warm_inputs(home: &Path, base: &str, tree: &Path, rustc_vv: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(KEY_VERSION.as_bytes());
     if let Ok(hd) = crate::base::read_header(home, base) {
         h.update(format!("\0{}\0{}\0{}", hd.created, hd.jj_rev.unwrap_or_default(), hd.source_dir).as_bytes());
     }
-    for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/config"] {
-        h.update(b"\0");
-        h.update(f.as_bytes());
-        match fs::read(tree.join(f)) {
-            Ok(b) => h.update(blake3::hash(&b).as_bytes()),
-            Err(_) => h.update(b"-"),
-        };
+    for root in cargo_roots(tree) {
+        for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/config"] {
+            let f = if root.is_empty() { f.to_string() } else { format!("{root}/{f}") };
+            h.update(b"\0");
+            h.update(f.as_bytes());
+            match fs::read(tree.join(&f)) {
+                Ok(b) => h.update(blake3::hash(&b).as_bytes()),
+                Err(_) => h.update(b"-"),
+            };
+        }
     }
     let vv = match rustc_vv {
         Some(v) => v.to_string(),
@@ -1406,11 +1455,23 @@ pub fn sweep_stale_warm_tmp(home: &Path) -> usize {
     n
 }
 
+/// The maintenance daemon is stopping (SIGTERM): no new cargo run.
+fn stopping() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::dedup::STOP.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "macos"))]
+    return false;
+}
+
 fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
     let ws = tmp.join(w.base);
     crate::reflink::clone_dir(w.tree, &ws)?;
-    if ws.join("target").exists() {
-        crate::reflink::remove_tree(&ws.join("target"))?; // everything is compiled (and recorded) here
+    let roots = cargo_roots(&ws);
+    for r in &roots {
+        let t = ws.join(r).join("target");
+        if t.exists() {
+            crate::reflink::remove_tree(&t)?; // everything is compiled (and recorded) here
+        }
     }
     let script = tmp.join(".aivs-rustc");
     write_atomic(
@@ -1424,11 +1485,11 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
         ),
         0o755,
     )?;
-    // Outputs must land in `<ws>/target`, whatever the user's cargo config says (`build.target-dir`,
-    // `build.build-dir` in `$CARGO_HOME/config.toml` or the repository): command-line `--config`
-    // wins over config files and the environment.
-    let target = toml_str(&ws.join("target").to_string_lossy());
-    let cargo = |args: &[&str]| -> io::Result<()> {
+    // Outputs must land in `<project>/target`, whatever the user's cargo config says
+    // (`build.target-dir`, `build.build-dir` in `$CARGO_HOME/config.toml` or the repository):
+    // command-line `--config` wins over config files and the environment.
+    let cargo = |dir: &Path, args: &[&str]| -> io::Result<()> {
+        let target = toml_str(&dir.join("target").to_string_lossy());
         let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         c.args(args)
             .arg("--config")
@@ -1436,7 +1497,7 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             .arg("--config")
             .arg(format!("build.build-dir={target}"))
             .args(w.cargo_args)
-            .current_dir(&ws)
+            .current_dir(dir)
             .env("RUSTC_WRAPPER", &script)
             .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
             .env_remove("CARGO_TARGET_DIR")
@@ -1458,6 +1519,9 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             let mut child = c.spawn()?;
             WARM_PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
             WARM_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+            if stopping() {
+                kill_warm_child(); // the stop came while it started (the daemon keeps killing too)
+            }
             // A daemon killed with SIGKILL can't continue a paused build: the next one ends it (maint.rs).
             let _ = fs::write(w.home.join(WARM_PGID), child.id().to_string());
             let r = child.wait();
@@ -1468,18 +1532,34 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             c.status()?
         };
         if !st.success() {
-            return Err(io::Error::other(format!("cargo {} failed ({st})", args.join(" "))));
+            return Err(io::Error::other(format!("cargo {} failed in {} ({st})", args.join(" "), dir.display())));
         }
         Ok(())
     };
-    cargo(&["build"])?;
-    if w.tests {
-        cargo(&["test", "--no-run"])?;
+    // Each project: build (and test --no-run). A nested project that fails doesn't stop the others;
+    // with only the root project (the usual case) its failure is the warm's.
+    let mut first_err: Option<io::Error> = None;
+    for r in &roots {
+        if w.background && stopping() {
+            return Err(io::Error::other("interrupted"));
+        }
+        let dir = ws.join(r);
+        let res = cargo(&dir, &["build"]).and_then(|_| if w.tests { cargo(&dir, &["test", "--no-run"]) } else { Ok(()) });
+        if let Err(e) = res {
+            if roots.len() == 1 || stopping() {
+                return Err(e);
+            }
+            if let Some(mut log) = w.log {
+                use std::io::Write as _;
+                let _ = writeln!(log, "aivs: warming {} failed: {e}", if r.is_empty() { "." } else { r });
+            }
+            first_err.get_or_insert(e);
+        }
     }
     // Keep only the unit directories that hold a record.
     let new = tmp.join("warm");
     let mut n = 0;
-    let mut stack = vec![ws.join("target")];
+    let mut stack: Vec<PathBuf> = roots.iter().map(|r| ws.join(r).join("target")).collect();
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         let mut records = 0;
@@ -1500,6 +1580,11 @@ fn warm_in(w: &Warm, tmp: &Path) -> io::Result<usize> {
             n += records;
         } else {
             stack.extend(subdirs);
+        }
+    }
+    if n == 0 {
+        if let Some(e) = first_err {
+            return Err(e);
         }
     }
     if n == 0 {
@@ -1588,6 +1673,20 @@ mod tests {
     }
 
     #[test]
+    fn cargo_roots_finds_nested_projects_outside_node_modules() {
+        let d = crate::sys::test_dir("cargoroots");
+        for p in ["native/a", "native/b/sub", "tools/x/y", "node_modules/z", "web/target/t", ".hidden/h"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+            fs::write(d.join(p).join("Cargo.toml"), "").unwrap();
+        }
+        fs::create_dir_all(d.join("native/a/inner")).unwrap();
+        fs::write(d.join("native/a/inner/Cargo.toml"), "").unwrap(); // below another project
+        assert_eq!(cargo_roots(&d), ["native/a", "native/b/sub", "tools/x/y"]);
+        fs::write(d.join("Cargo.toml"), "").unwrap();
+        assert_eq!(cargo_roots(&d), [""]);
+    }
+
+    #[test]
     fn norm_respects_component_boundaries() {
         assert_eq!(norm("/m/a1/target:/m/a10/x /m/a1", "/m/a1", "@"), "@/target:/m/a10/x @");
         assert_eq!(norm("--remap=/m/a1=.", "/m/a1", "@"), "--remap=@=.");
@@ -1665,7 +1764,7 @@ mod tests {
 
     #[test]
     fn install_and_remove() {
-        let d = std::env::temp_dir().join(format!("aivs-cargowrap-{}", std::process::id()));
+        let d = crate::sys::test_dir("cargowrap");
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         install(&d, Path::new("/h"), Mode { remap: true, reuse: true, from_workspaces: false }, Path::new("/bin/aivs")).unwrap();
@@ -1787,7 +1886,7 @@ mod tests {
 
     #[test]
     fn repo_config_wrapper_disables_aivs() {
-        let d = std::env::temp_dir().join(format!("aivs-wrapconf-{}", std::process::id()));
+        let d = crate::sys::test_dir("wrapconf");
         let _ = fs::remove_dir_all(&d);
         let (src, tree, mnt) = (d.join("repo"), d.join("repo/.jj/aivs/bases/main.tree"), d.join("repo/.jj/aivs/workspaces"));
         for p in [&src, &tree, &mnt] {
@@ -1809,7 +1908,7 @@ mod tests {
 
     #[test]
     fn out_dir_tree_hash() {
-        let d = std::env::temp_dir().join(format!("aivs-hashtree-{}", std::process::id()));
+        let d = crate::sys::test_dir("hashtree");
         let _ = fs::remove_dir_all(&d);
         for w in ["a1", "a2"] {
             fs::create_dir_all(d.join(w).join("o/sub")).unwrap();
@@ -1827,7 +1926,7 @@ mod tests {
 
     #[test]
     fn stale_warm_trees_are_swept() {
-        let h = std::env::temp_dir().join(format!("aivs-warmsweep-{}", std::process::id()));
+        let h = crate::sys::test_dir("warmsweep");
         let _ = fs::remove_dir_all(&h);
         // A pid that is surely gone: a child that has exited and been reaped.
         let dead = Command::new("/usr/bin/true").spawn().unwrap();

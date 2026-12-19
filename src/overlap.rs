@@ -83,6 +83,9 @@ pub struct WsChanges {
     pub live: BTreeSet<String>,
     /// "exact", "since-daemon-start" (token from another daemon run), "none" (no daemon/plain)
     pub live_source: &'static str,
+    /// Paths trunk changed since this workspace's fork point (already landed work it may
+    /// conflict with).
+    pub trunk_changed: BTreeSet<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -94,6 +97,8 @@ struct Cache {
 
 pub struct Collected {
     pub trunk: (String, Option<String>, CommitId),
+    /// The reflink backend: no daemon keeps a live dirty set.
+    pub reflink: bool,
     pub workspaces: Vec<WsChanges>,
     pub daemon: bool,
     pub cache_hits: usize,
@@ -160,15 +165,82 @@ pub async fn collect(ui: &Ui, helper: &CommandHelper, wch: &WorkspaceCommandHelp
     // Committed paths (cached).
     let cache_path = wch.repo_path().join("aivs_overlap_cache.json");
     let mut cache: Cache = std::fs::read(&cache_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if cache.version != 1 {
-        cache = Cache { version: 1, ..Default::default() };
+    if cache.version != 2 {
+        cache = Cache { version: 2, ..Default::default() };
     }
     let mut used: HashMap<String, Vec<String>> = HashMap::new();
     let (mut hits, mut diffs) = (0, 0);
     let mut out: Vec<WsChanges> = vec![];
     let wcs: Vec<(String, CommitId)> = repo.view().wc_commit_ids().iter().map(|(n, id)| (n.as_str().to_string(), id.clone())).collect();
+    // Shared starting points that are not trunk: the working-copy commits of plain workspaces
+    // (the main checkout's `@`, which workspaces of older aivs versions forked from) and the
+    // commits of bases imported with uncommitted changes. What a workspace inherited from one is
+    // not its own change: its committed set starts there, so the inherited diff (e.g. a CRLF
+    // checkout artifact in the main `@`) isn't reported as an overlap of every workspace.
+    let mut shared_starts: Vec<CommitId> = vec![];
+    if let Some(l) = &loc {
+        for b in crate::base::list_bases(&l.home).unwrap_or_default() {
+            if crate::base::read_fork(&l.home, &b).is_some() {
+                if let Some(id) = crate::base::read_header(&l.home, &b).ok().and_then(|h| h.jj_rev).and_then(|r| CommitId::try_from_hex(&r)) {
+                    shared_starts.push(id);
+                }
+            }
+        }
+    }
+    for (n, id) in &wcs {
+        let plain = match &loc {
+            Some(l) => jjext::aivs_name_of(repo, l, jj_lib::ref_name::WorkspaceName::new(n)).is_none(),
+            None => true,
+        };
+        if plain && shared_starts.len() < 32 {
+            shared_starts.push(id.clone());
+        }
+    }
+    let anc = |a: &CommitId, b: &CommitId| {
+        let (a, b) = (a.clone(), b.clone());
+        async move { index.is_ancestor(&a, &b).await.unwrap_or(false) }
+    };
+    let mut starts_in_trunk: HashMap<CommitId, bool> = HashMap::new();
+    for c in &shared_starts {
+        let v = anc(c, &trunk.2).await;
+        starts_in_trunk.insert(c.clone(), v);
+    }
     for (name, wc_id) in &wcs {
-        let forks = index.common_ancestors(std::slice::from_ref(wc_id), std::slice::from_ref(&trunk.2)).await.map_err(|e| jj_cli::command_error::internal_error(e))?;
+        let trunk_forks = index.common_ancestors(std::slice::from_ref(wc_id), std::slice::from_ref(&trunk.2)).await.map_err(|e| jj_cli::command_error::internal_error(e))?;
+        let mut heads = vec![trunk.2.clone()];
+        for c in &shared_starts {
+            if c != wc_id && !starts_in_trunk[c] && anc(c, wc_id).await {
+                heads.push(c.clone());
+            }
+        }
+        let forks = if heads.len() == 1 {
+            trunk_forks.clone()
+        } else {
+            index.common_ancestors(std::slice::from_ref(wc_id), &heads).await.map_err(|e| jj_cli::command_error::internal_error(e))?
+        };
+        // What trunk changed since the workspace forked from it (landed work).
+        let tkey = format!("T:{}:{}", trunk_forks.iter().map(|f| f.hex()).collect::<Vec<_>>().join(","), trunk.2.hex());
+        let trunk_paths: Vec<String> = if trunk_forks.as_slice() == std::slice::from_ref(&trunk.2) {
+            vec![]
+        } else if let Some(p) = cache.entries.get(&tkey).or_else(|| used.get(&tkey)) {
+            hits += 1;
+            p.clone()
+        } else {
+            diffs += 1;
+            let mut fork_commits = vec![];
+            for f in &trunk_forks {
+                fork_commits.push(store.get_commit_async(f).await?);
+            }
+            let from = jj_lib::rewrite::merge_commit_trees(repo.as_ref(), &fork_commits).await?;
+            let to = store.get_commit_async(&trunk.2).await?.tree();
+            let mut v = vec![];
+            let mut s = from.diff(&to, &jj_lib::matchers::EverythingMatcher);
+            while let Some(e) = s.next().await {
+                v.push(e.path.as_internal_file_string().to_string());
+            }
+            v
+        };
+        used.insert(tkey, trunk_paths.clone());
         let key = format!("{}:{}", wc_id.hex(), forks.iter().map(|f| f.hex()).collect::<Vec<_>>().join(","));
         let paths = if let Some(p) = cache.entries.get(&key).or_else(|| used.get(&key)) {
             hits += 1;
@@ -192,10 +264,10 @@ pub async fn collect(ui: &Ui, helper: &CommandHelper, wch: &WorkspaceCommandHelp
             v
         };
         used.insert(key, paths.clone());
-        out.push(WsChanges { name: name.clone(), committed: paths.into_iter().collect(), live_source: "none", ..Default::default() });
+        out.push(WsChanges { name: name.clone(), committed: paths.into_iter().collect(), live_source: "none", trunk_changed: trunk_paths.into_iter().collect(), ..Default::default() });
     }
     if used.len() != cache.entries.len() || used.keys().any(|k| !cache.entries.contains_key(k)) {
-        let c = Cache { version: 1, entries: used };
+        let c = Cache { version: 2, entries: used };
         let tmp = cache_path.with_extension(format!("tmp{}", std::process::id()));
         if std::fs::write(&tmp, serde_json::to_vec(&c).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(&tmp, &cache_path);
@@ -247,11 +319,15 @@ pub async fn collect(ui: &Ui, helper: &CommandHelper, wch: &WorkspaceCommandHelp
             }
         }
     }
-    Ok(Collected { trunk, workspaces: out, daemon, cache_hits: hits, diffs, ms: t0.elapsed().as_millis() })
+    let reflink = loc.as_ref().is_some_and(|l| l.backend == crate::ops::Backend::Reflink);
+    Ok(Collected { trunk, reflink, workspaces: out, daemon, cache_hits: hits, diffs, ms: t0.elapsed().as_millis() })
 }
 
 /// path -> [(workspace, kind)] for paths changed by 2+ workspaces (restricted to `only`'s paths).
-pub fn overlaps(ws: &[WsChanges], only: Option<&str>) -> BTreeMap<String, Vec<(String, &'static str)>> {
+/// Trunk counts as one more changer (name `trunk`, kind `trunk`) for the paths it changed since a
+/// workspace's fork point that the workspace changes too: work that already landed and that the
+/// workspace's land would conflict with or overwrite.
+pub fn overlaps(ws: &[WsChanges], only: Option<&str>, trunk: &str) -> BTreeMap<String, Vec<(String, &'static str)>> {
     let mut by_path: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
     for w in ws {
         let all: BTreeSet<&String> = w.committed.iter().chain(w.live.iter()).collect();
@@ -261,7 +337,12 @@ pub fn overlaps(ws: &[WsChanges], only: Option<&str>) -> BTreeMap<String, Vec<(S
                 (true, false) => "committed",
                 _ => "live",
             };
-            by_path.entry(p.clone()).or_default().push((w.name.clone(), kind));
+            let e = by_path.entry(p.clone()).or_default();
+            e.push((w.name.clone(), kind));
+            let landed = w.trunk_changed.contains(p) || w.trunk_changed.iter().any(|t| p.ends_with('/') && t.starts_with(p.as_str()));
+            if landed && !e.iter().any(|x| x.1 == "trunk") {
+                e.push((trunk.to_string(), "trunk"));
+            }
         }
     }
     // A directory entry ("dir/") overlaps with every path under it.
@@ -296,6 +377,18 @@ fn overlaps_json(ov: &BTreeMap<String, Vec<(String, &'static str)>>) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// What the report can't see, for the human output.
+fn note(c: &Collected) -> &'static str {
+    if c.daemon {
+        ""
+    } else if c.reflink {
+        // The reflink backend's maintenance daemon keeps no dirty set (that is the FUSE daemon's).
+        "; reflink backend: committed and snapshotted changes only (edits no jj command has seen yet are not included)"
+    } else {
+        "; daemon not running: committed changes only"
+    }
+}
+
 pub async fn cmd_overlap(ui: &mut Ui, helper: &CommandHelper, a: OverlapArgs) -> Result<(), CommandError> {
     let wch = helper.workspace_helper(ui).await?;
     if let Some(w) = &a.ws {
@@ -306,10 +399,10 @@ pub async fn cmd_overlap(ui: &mut Ui, helper: &CommandHelper, a: OverlapArgs) ->
         }
     }
     let c = collect(ui, helper, &wch, a.onto.as_deref()).await?;
-    let ov = overlaps(&c.workspaces, a.ws.as_deref());
+    let ov = overlaps(&c.workspaces, a.ws.as_deref(), &c.trunk.0);
     if agent::json() {
         let mine = a.ws.as_ref().and_then(|w| c.workspaces.iter().find(|x| &x.name == w)).map(|w| {
-            json!({"committed": w.committed, "live": w.live, "live_source": w.live_source})
+            json!({"committed": w.committed, "live": w.live, "live_source": w.live_source, "trunk_changed": w.committed.iter().chain(w.live.iter()).filter(|p| w.trunk_changed.contains(*p)).collect::<BTreeSet<_>>()})
         });
         let doc = json!({
             "trunk": {"name": c.trunk.0, "bookmark": c.trunk.1, "commit_id": c.trunk.2.hex()},
@@ -317,6 +410,7 @@ pub async fn cmd_overlap(ui: &mut Ui, helper: &CommandHelper, a: OverlapArgs) ->
             "workspace_changes": mine,
             "workspaces_scanned": c.workspaces.len(),
             "daemon": c.daemon,
+            "live_supported": !c.reflink,
             "overlaps": overlaps_json(&ov),
             "count": ov.len(),
             "stats": {"cache_hits": c.cache_hits, "tree_diffs": c.diffs, "ms": c.ms},
@@ -333,7 +427,7 @@ pub async fn cmd_overlap(ui: &mut Ui, helper: &CommandHelper, a: OverlapArgs) ->
                 c.workspaces.len(),
                 c.trunk.0,
                 &c.trunk.2.hex()[..12],
-                if c.daemon { "" } else { "; daemon not running: committed changes only" }
+                note(&c)
             )?;
         } else {
             writeln!(
@@ -342,7 +436,7 @@ pub async fn cmd_overlap(ui: &mut Ui, helper: &CommandHelper, a: OverlapArgs) ->
                 ov.len(),
                 c.trunk.0,
                 &c.trunk.2.hex()[..12],
-                if c.daemon { "" } else { "; daemon not running: committed changes only" }
+                note(&c)
             )?;
             let w = ov.keys().map(|p| p.len()).max().unwrap_or(0).min(60);
             for (p, v) in &ov {
@@ -371,7 +465,7 @@ pub fn warning_enabled(helper: &CommandHelper) -> bool {
 pub async fn for_current(ui: &Ui, helper: &CommandHelper, wch: &WorkspaceCommandHelper) -> Option<Value> {
     let c = collect(ui, helper, wch, None).await.ok()?;
     let me = wch.workspace_name().as_str().to_string();
-    Some(overlaps_json(&overlaps(&c.workspaces, Some(&me))))
+    Some(overlaps_json(&overlaps(&c.workspaces, Some(&me), &c.trunk.0)))
 }
 
 /// One line on stderr after `jj status` when this workspace's files overlap with others'.
@@ -379,7 +473,7 @@ pub async fn status_warning(ui: &mut Ui, helper: &CommandHelper) {
     let Ok(wch) = helper.workspace_helper_no_snapshot(ui).await else { return };
     let Ok(c) = collect(ui, helper, &wch, None).await else { return };
     let me = wch.workspace_name().as_str().to_string();
-    let ov = overlaps(&c.workspaces, Some(&me));
+    let ov = overlaps(&c.workspaces, Some(&me), &c.trunk.0);
     if ov.is_empty() {
         return;
     }

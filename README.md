@@ -49,8 +49,12 @@ are cached by the kernel (`git status` in a big repo at native speed; `--dir-cac
 
 `cargo build --release` works on a Mac with nothing extra installed (Apple Silicon and Intel). There,
 `jj aivs init` picks the **reflink backend**: the base is an APFS clone (`clonefile`) of the checkout
-and every workspace is a clone of the base, a plain directory at `.jj/aivs/workspaces/<name>`. No
-macFUSE is involved. **All you run is `jj aivs init` and `jj workspace add`**; the rest is automatic.
+and every workspace is a clone of the base, a plain directory at `<repo>.aivs/workspaces/<name>`
+next to the repository (`~/src/proj` → `~/src/proj.aivs/workspaces/agent1`; the aivs home, with
+bases, logs and the dedup quarantine, is `~/src/proj.aivs`; it must be on the repository's volume,
+which `init` checks: `--home` picks another place). No path of a workspace contains `.jj` or `.git`:
+tools such as Tailwind's scanner stop honouring `.gitignore` below such a component. Repositories set
+up before keep their `.jj/aivs`. No macFUSE is involved. **All you run is `jj aivs init` and `jj workspace add`**; the rest is automatic.
 The flow above is the same (`init`, `workspace add/run/shell/forget/remove`, `st`/`commit`,
 `list --aivs`, `aivs snapshot`, `--from`, `--count`, `land`, `overlap`, colocated git worktrees). The
 differences:
@@ -58,7 +62,15 @@ differences:
 * `workspace run` runs in the workspace's own directory. There is no stable `<mnt>/ws` path, and
   pid and ns modes don't exist. Cargo builds are made path-independent anyway (below).
 * Creating a workspace is O(files) in the kernel, but fast: about 160 ms for a built Rust project with
-  1.8 GB and 6.9k files in `target/`. Five such workspaces cost about 13 MB of real disk. A fresh
+  1.8 GB and 6.9k files in `target/`; a few seconds for a pnpm monorepo with 260k files including
+  `node_modules` (docs/jj-dist.md §12, field test). Removing one (`forget`, `land`) returns at once:
+  the tree is renamed into the home's trash and deleted in the background.
+* **Workspaces start from committed work.** If the checkout's `@` has uncommitted changes at `init`,
+  new workspaces start from its parent `@-` (with `@-`'s files), so those changes never flow into
+  workspaces (`-r`/`--base` still choose explicitly). `jj land` refuses to move another workspace's
+  working-copy commit onto trunk (`--allow-working-copies` overrides).
+* Hard links inside the checkout (pnpm `file:` packages linked into `node_modules/.pnpm`) stay one
+  file in every workspace. Five such workspaces cost about 13 MB of real disk. A fresh
   workspace's `cargo build` is a no-op, because clones keep mtimes.
 * `jj st` uses jj's normal scan (or Watchman, if `fsmonitor.backend` is set). There is no dirty set.
 * **A background maintenance daemon keeps it at one copy.** Any jj command in the repository makes
@@ -70,16 +82,17 @@ differences:
   been unchanged for 30 s (never a hard link; mode, owner, mtime, xattrs and flags kept, so `jj st`,
   `git status` and cargo see no change; never files open in a process, `.jj`/`.git`, or files in a
   workspace while it is being written to). A replaced file is never deleted at once: it waits in a
-  quarantine (`.jj/aivs/.aivs-dedup-quarantine`) for 10 min (`aivs.dedup.grace`) and while any
+  quarantine (`<home>/.aivs-dedup-quarantine`) for 10 min (`aivs.dedup.grace`) and while any
   process holds it, and goes back to its path if someone wrote to it meanwhile; if both it and the
   path changed, both are kept and `jj aivs status` says so (`jj aivs dedup --recover`). And it **warms** the base: it builds the base's cargo
-  dependencies once (below), again when `Cargo.lock`, the toolchain or the base change. `jj aivs status`
-  (or `jj workspace list --aivs`) shows what it does (log: `.jj/aivs/maint.log`). Off switches:
+  dependencies once (below; the root Cargo project, or in a monorepo without one the nested ones
+  such as `native/<crate>`), again when `Cargo.lock`, the toolchain or the base change. `jj aivs status`
+  (or `jj workspace list --aivs`) shows what it does, also while a long pass runs (log: `<home>/maint.log`). Off switches:
   `aivs.auto.dedup = false`, `aivs.auto.warm = false`. `jj aivs dedup` still runs a pass by hand
   (`--dry-run`, `--json`, `--watch`), and `jj aivs gc` runs one. `du` has nothing to do (measure space
   with `df`); `mount` and `umount` don't apply.
 * **Cargo builds are path-independent, and dependencies compile once.** aivs writes
-  `.jj/aivs/workspaces/.cargo/config.toml` (outside every workspace, so `jj st` and `git status` stay
+  `<home>/workspaces/.cargo/config.toml` (outside every workspace and the checkout, so `jj st` and `git status` stay
   clean; the main checkout is not affected), which gives every `cargo` run inside a workspace a rustc
   wrapper. It remaps the workspace path to `.`, so two workspaces building the same code produce
   byte-identical rlibs, objects and proc-macros (dedup shares them all). The daemon builds the base's
@@ -109,8 +122,9 @@ jj from an agent, script or CI job (no terminal, or `AIVS_AGENT=1`) never waits 
 jj describe                      # fails at once: exit 4, {"error":{"code":"interaction_required",
                                  #   "suggested_command":"jj describe -m \"<message>\"",...}} on stderr
 jj st --json                     # one JSON document; also log, diff, op log, workspace/bookmark list, resolve --list
-jj aivs overlap --ws agent1      # files agent1 changes that other workspaces change too (live + committed)
+jj aivs overlap --ws agent1      # files agent1 changes that other workspaces (or trunk, since agent1 forked) change too
 jj land agent1 --json            # rebase onto main, move main, remove the workspace; exit 5 + paths on conflict
+                                 #   (exit 1 land_includes_working_copy: it would land another workspace's @)
 ```
 
 Editors, diff/merge editors and the pager are off, errors are JSON with a fixed exit code per category,

@@ -28,7 +28,7 @@ section() { SEC=$1; echo "== $1. $2"; }
 want() { [ -z "${ONLY:-}" ] || [[ " $ONLY " == *" $1 "* ]]; }
 PY="python3 -I $here/tests/dedup_safety.py"
 waitf() { local i; for i in $(seq 1 $(( $2 * 50 ))); do [ -e "$1" ] && return 0; sleep 0.02; done; return 1; }
-R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces; Q=$H/.aivs-dedup-quarantine; HK=$W/hook
+R=$W/repo; H=$R.aivs; WS=$H/workspaces; Q=$H/.aivs-dedup-quarantine; HK=$W/hook
 mkdir -p "$R" && cd "$R"
 git init -q && echo 'fn main() {}' > main.rs && git add -A && git -c user.name=t -c user.email=t@t commit -qm init
 jj git init --colocate >/dev/null 2>&1
@@ -330,7 +330,7 @@ IMG=$W/small.dmg; VOL=$W/vol
 if hdiutil create -size 200m -fs APFS -volname aivssafety "$IMG" >/dev/null 2>&1 && hdiutil attach -nobrowse -mountpoint "$VOL" "$IMG" >/dev/null 2>&1; then
   VR=$VOL/repo; mkdir -p "$VR"
   (cd "$VR" && git init -q && echo x > x && git add -A && git -c user.name=t -c user.email=t@t commit -qm i && jj git init --colocate >/dev/null 2>&1 && jj aivs init --backend reflink >/dev/null 2>&1 && jj workspace add v1 >/dev/null 2>&1 && jj workspace add v2 >/dev/null 2>&1)
-  VW=$VR/.jj/aivs/workspaces
+  VW=$VR.aivs/workspaces
   head -c $((20<<20)) /dev/urandom > "$VW/v1/big.bin"; cp "$VW/v1/big.bin" "$VW/v2/big.bin"; cp "$VW/v1/big.bin" "$W/orig"
   (cd "$VR" && jj aivs dedup --quiet-period 3600 >/dev/null 2>&1)   # its lock and quarantine exist now
   # Full: data blocks, then metadata (tiny files until ENOSPC).
@@ -344,7 +344,7 @@ try:
 except OSError: pass"
   (cd "$VR" && jj aivs dedup --quiet-period 0 --json > "$W/out.json" 2>"$W/err.txt")
   echo "   full disk: $(out 'd["replaced"], d["skipped"]' 2>/dev/null || head -c 300 "$W/err.txt")"
-  check "13 full disk: not replaced (no_space), data intact, no clone left" "cmp -s '$VW/v2/big.bin' '$W/orig' && cmp -s '$VW/v1/big.bin' '$W/orig' && [ \$(ls '$VR/.jj/aivs/.aivs-dedup-quarantine' | grep -cv journal) = 0 ] && { [ ! -s '$W/out.json' ] || [ \"\$(out 'd[\"replaced\"]')\" = 0 ]; }"
+  check "13 full disk: not replaced (no_space), data intact, no clone left" "cmp -s '$VW/v2/big.bin' '$W/orig' && cmp -s '$VW/v1/big.bin' '$W/orig' && [ \$(ls '$VR.aivs/.aivs-dedup-quarantine' | grep -cv journal) = 0 ] && { [ ! -s '$W/out.json' ] || [ \"\$(out 'd[\"replaced\"]')\" = 0 ]; }"
   rm -f "$VOL/fill" "$VOL"/m*
   (cd "$VR" && jj aivs dedup --quiet-period 0 --grace 600 --json > "$W/out.json")
   check "13 space back: replaced" "[ \"\$(out 'd[\"replaced\"]')\" = 1 ] && cmp -s '$VW/v2/big.bin' '$W/orig'"

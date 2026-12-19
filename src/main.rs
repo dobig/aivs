@@ -35,6 +35,7 @@ mod quarantine;
 mod reflink;
 mod store;
 mod sys;
+mod trash;
 mod tree;
 mod wc;
 mod ws;
@@ -99,6 +100,12 @@ fn main() -> ExitCode {
         Some("__aivs-maint") => {
             let (_, fl, _) = flags(&args[2..], &[]);
             return maint::daemon_main(&fl).map_or_else(fail, |_| ExitCode::SUCCESS);
+        }
+        // Internal: empties `<home>/trash` (trash.rs), started by workspace removals.
+        Some("__aivs-trash") => {
+            let (_, fl, _) = flags(&args[2..], &[]);
+            let Some(home) = fl.get("home") else { return fail(anyhow::anyhow!("usage: __aivs-trash --home <home>")) };
+            return trash::main(Path::new(home)).map_or_else(|e| fail(e.into()), |_| ExitCode::SUCCESS);
         }
         // Internal: the background daemon started by `jj workspace add` / `jj aivs mount`.
         Some("__aivs-daemon") => {

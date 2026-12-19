@@ -17,7 +17,7 @@ check() { if (set +o pipefail; eval "$2") >/dev/null 2>&1; then pass=$((pass+1))
 jq_() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 freekb() { sync; sleep 1; df -k "$W" | awk 'NR==2 {print $4}'; }
 meta() { stat -f '%p %m %z %u %g' "$1"; }
-R=$W/repo; H=$R/.jj/aivs; WS=$H/workspaces
+R=$W/repo; H=$R.aivs; WS=$H/workspaces
 mkdir -p "$R/src" "$R/target" && cd "$R"
 git init -q && echo 'fn main() {}' > src/main.rs && echo /target/ > .gitignore
 git add -A && git -c user.name=t -c user.email=t@t commit -qm init
