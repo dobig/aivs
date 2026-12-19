@@ -419,10 +419,13 @@ impl Report {
 
 // ---------------------------------------------------------------- index
 
-/// Candidate files (regular, >= min_size, outside .jj/.git) by size.
+/// Candidate files (regular, >= min_size, outside .jj/.git) by size. `files` is ordered by path
+/// (component-wise), so the files under a directory are one contiguous range (`under`): removing
+/// a subtree costs its own size, not the index's (a forgotten 260k-file workspace used to make
+/// every vanished path scan the whole index).
 #[derive(Default)]
 pub struct Index {
-    pub files: HashMap<PathBuf, u64>,
+    pub files: BTreeMap<PathBuf, u64>,
     pub by_size: HashMap<u64, HashSet<PathBuf>>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
@@ -452,12 +455,20 @@ impl Index {
         }
     }
 
-    /// Remove every entry under `dir`.
-    pub fn remove_under(&mut self, dir: &Path) {
-        let gone: Vec<PathBuf> = self.files.keys().filter(|p| p.starts_with(dir)).cloned().collect();
+    /// The entries at or under `dir` (one range of the ordered map).
+    pub fn under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a u64)> + 'a {
+        use std::ops::Bound;
+        self.files.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(move |(p, _)| p.starts_with(dir))
+    }
+
+    /// Remove every entry under `dir`; returns how many.
+    pub fn remove_under(&mut self, dir: &Path) -> usize {
+        let gone: Vec<PathBuf> = self.under(dir).map(|(p, _)| p.clone()).collect();
+        let n = gone.len();
         for p in gone {
             self.remove(&p);
         }
+        n
     }
 
     /// Walk `dir` (a root or a directory inside one) and add its candidates. Stays on the
@@ -473,6 +484,10 @@ impl Index {
         let dev = md.dev();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
+            if interrupted() {
+                return;
+            }
+            yield_point();
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name();
@@ -489,6 +504,9 @@ impl Index {
                 } else if ft.is_file() {
                     let Ok(m) = e.metadata() else { continue };
                     self.files_scanned += 1;
+                    if self.files_scanned % 4096 == 0 {
+                        progress(|p| p.files_scanned = self.files_scanned);
+                    }
                     self.bytes_scanned += m.len();
                     if m.len() >= min_size.max(1) {
                         self.insert(p, m.len());
@@ -531,7 +549,16 @@ pub struct Pass<'a> {
     groups: Vec<GroupReport>,
     /// (size, every file of the cluster replaced)
     clusters: Vec<(u64, bool)>,
+    /// Replacements that failed for a lasting reason (`PERMANENT`), by (dev, inode): skipped with
+    /// the same reason while the file's version is unchanged. The watcher keeps it between its
+    /// passes and clears it at each full rescan.
+    pub failed: Failed,
 }
+
+pub type Failed = HashMap<(u64, u64), ((u64, u64, u64, (i64, i64), (i64, i64)), String)>;
+
+/// Skip reasons that the same file would hit again (unlike `open`, `changed`, `no_space`).
+pub const PERMANENT: &[&str] = &["metadata", "clone_failed", "permission"];
 
 /// One file of a size group.
 struct Member {
@@ -563,7 +590,7 @@ impl<'a> Pass<'a> {
             busy.clear();
         }
         let open = if hook::blind() { sys::ProcFiles::default() } else { procs };
-        Pass { opts, roots, cache, q, report, busy, open, now: SystemTime::now(), t0: Instant::now(), jobs: vec![], groups: vec![], clusters: vec![] }
+        Pass { opts, roots, cache, q, report, busy, open, now: SystemTime::now(), t0: Instant::now(), jobs: vec![], groups: vec![], clusters: vec![], failed: HashMap::new() }
     }
 
     /// Roots where a process has its working directory, but that had no file changes for the quiet
@@ -591,9 +618,24 @@ impl<'a> Pass<'a> {
             .collect();
         // Biggest first: they matter most if the pass is interrupted.
         groups.sort_by(|a, b| b.0.cmp(&a.0));
-        for (size, paths) in groups {
-            if STOP.load(Ordering::Relaxed) {
+        let total = groups.len();
+        progress(|p| {
+            p.phase = "deduplicating".into();
+            p.groups_total = total;
+        });
+        for (gi, (size, paths)) in groups.into_iter().enumerate() {
+            if interrupted() {
                 break;
+            }
+            yield_point();
+            if gi % 64 == 0 {
+                let (h, r, b) = (self.report.hashed_bytes, self.report.replaced, self.report.bytes_reclaimed);
+                progress(|p| {
+                    p.groups_done = gi;
+                    p.hashed_bytes = h;
+                    p.replaced = r;
+                    p.bytes_reclaimed = b;
+                });
             }
             self.group(size, &paths);
             if self.jobs.len() >= BATCH {
@@ -618,6 +660,11 @@ impl<'a> Pass<'a> {
         let jobs = std::mem::take(&mut self.jobs);
         let plain: Vec<&Job> = jobs.iter().map(|(j, _, _)| j).collect();
         let rs = replace_batch(self.q, self.roots, &plain, &mut self.report);
+        let qs = self.q.summary();
+        progress(|p| {
+            p.quarantine_files = qs.files as u64;
+            p.quarantine_bytes = qs.bytes;
+        });
         for ((j, gi, ci), r) in jobs.iter().zip(rs) {
             match r {
                 Ok(()) => {
@@ -631,6 +678,9 @@ impl<'a> Pass<'a> {
                 Err(Skip(why)) => {
                     self.report.skip(&j.dst, why);
                     self.clusters[*ci].1 = false;
+                    if PERMANENT.contains(&why) {
+                        self.failed.insert((j.st.dev, j.st.ino), (j.st.version(), why.to_string()));
+                    }
                 }
             }
         }
@@ -639,7 +689,10 @@ impl<'a> Pass<'a> {
     fn group(&mut self, size: u64, paths: &[PathBuf]) {
         // Fresh stat, eligibility, physical extents.
         let mut ms: Vec<Member> = vec![];
-        for p in paths {
+        for (k, p) in paths.iter().enumerate() {
+            if k % 256 == 255 && interrupted() {
+                return;
+            }
             let Some((root, _)) = classify(self.roots, p) else { continue };
             let Ok(f) = open_nofollow(p) else { continue };
             let Ok(st) = fstat(&f) else { continue };
@@ -654,7 +707,10 @@ impl<'a> Pass<'a> {
                 self.report.skip(p, "flags");
                 continue;
             }
-            let no_dst = if st.nlink > 1 {
+            let failed_before = self.failed.get(&(st.dev, st.ino)).filter(|(v, _)| *v == st.version()).map(|(_, why)| why.clone());
+            let no_dst = if let Some(why) = failed_before {
+                Some(PERMANENT.iter().copied().find(|r| *r == why).unwrap_or("metadata"))
+            } else if st.nlink > 1 {
                 Some("hard_linked")
             } else if self.open.contains(&(st.dev as u32, st.ino)) {
                 Some("open")
@@ -805,6 +861,17 @@ fn read_full(f: &mut &File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// Extended attributes the kernel manages itself: setting or removing them succeeds, but the
+/// kernel keeps its own value (`com.apple.provenance`: which app made the file, attached by the
+/// sandbox/app-management layer to files written by tracked processes; `com.apple.rootless`: SIP).
+/// They are not copied onto a clone and not compared: a clone made by aivs gets aivs' own
+/// provenance, so before this every file a tracked app (an installer, pnpm run from an IDE) had
+/// written failed the metadata check, forever. `com.apple.quarantine` (Gatekeeper's download
+/// flag) is an ordinary attribute that can be set and removed, and stays copied and compared: a
+/// downloaded executable keeps its quarantine flag after dedup.
+pub const KERNEL_XATTRS: &[&[u8]] = &[b"com.apple.provenance", b"com.apple.rootless"];
+
+/// The file's extended attribute names, sorted, without `KERNEL_XATTRS`.
 pub fn xattr_names(f: &File) -> io::Result<Vec<CString>> {
     // SAFETY: size query, then fill.
     let n = unsafe { libc::flistxattr(f.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
@@ -817,7 +884,7 @@ pub fn xattr_names(f: &File) -> io::Result<Vec<CString>> {
         return Err(io::Error::last_os_error());
     }
     buf.truncate(n as usize);
-    let mut v: Vec<CString> = buf.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| CString::new(s).unwrap()).collect();
+    let mut v: Vec<CString> = buf.split(|&b| b == 0).filter(|s| !s.is_empty() && !KERNEL_XATTRS.contains(s)).map(|s| CString::new(s).unwrap()).collect();
     v.sort();
     Ok(v)
 }
@@ -1330,6 +1397,102 @@ pub mod hook {
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+
+/// The maintenance daemon's home (set by `set_daemon_home`): long loops (scans, removals, size
+/// groups) stop when it is gone, and pause while a foreground command holds `fg.lock`.
+static DAEMON_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static LAST_CHECK: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+
+pub fn set_daemon_home(home: &Path) {
+    let _ = DAEMON_HOME.set(home.to_path_buf());
+}
+
+/// A stop signal, or (in the daemon; checked at most every 250 ms) its home is gone. Long loops
+/// check this every few thousand items, so SIGTERM stops a pass within about a second and a
+/// deleted repository doesn't keep the daemon busy.
+pub fn interrupted() -> bool {
+    if STOP.load(Ordering::Relaxed) {
+        return true;
+    }
+    let Some(home) = DAEMON_HOME.get() else { return false };
+    let mut g = LAST_CHECK.lock().unwrap();
+    match *g {
+        Some((t, gone)) if t.elapsed() < Duration::from_millis(250) => gone,
+        _ => {
+            let gone = !home.is_dir();
+            *g = Some((Instant::now(), gone));
+            gone
+        }
+    }
+}
+
+static LAST_YIELD: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// In the daemon: wait (up to 2 min) while a foreground command holds `fg.lock` (trash.rs; held
+/// by `jj workspace add`, `jj aivs init`/`import`/`snapshot` while they clone: a background-priority
+/// process doing I/O on the volume meanwhile slowed those clones down several times). Checked at most
+/// every 100 ms; free otherwise.
+pub fn yield_point() {
+    let Some(home) = DAEMON_HOME.get() else { return };
+    {
+        let mut g = LAST_YIELD.lock().unwrap();
+        if g.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        *g = Some(Instant::now());
+    }
+    let t = Instant::now();
+    let mut said = false;
+    while crate::trash::fg_busy(home) && !interrupted() && t.elapsed() < Duration::from_secs(120) {
+        if !said {
+            progress(|p| p.paused = true);
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if said {
+        progress(|p| p.paused = false);
+    }
+}
+
+/// What a running pass is doing (the daemon writes it to `maint.json` every 2 s).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Progress {
+    /// `scanning`, `deduplicating`, `removing` (a vanished subtree)
+    pub phase: String,
+    pub full: bool,
+    pub started_ms: u64,
+    pub files_scanned: u64,
+    pub groups_total: usize,
+    pub groups_done: usize,
+    pub hashed_bytes: u64,
+    pub replaced: u64,
+    pub bytes_reclaimed: u64,
+    /// The quarantine as of the last batch.
+    pub quarantine_files: u64,
+    pub quarantine_bytes: u64,
+    /// Waiting for a foreground command (`fg.lock`).
+    #[serde(default)]
+    pub paused: bool,
+}
+
+pub static PROGRESS: std::sync::Mutex<Option<Progress>> = std::sync::Mutex::new(None);
+
+/// Update the running pass's progress (no-op outside one).
+pub fn progress(f: impl FnOnce(&mut Progress)) {
+    if let Some(p) = PROGRESS.lock().unwrap().as_mut() {
+        f(p);
+    }
+}
+
+pub fn progress_start(phase: &str, full: bool) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    *PROGRESS.lock().unwrap() = Some(Progress { phase: phase.into(), full, started_ms: now, ..Default::default() });
+}
+
+pub fn progress_end() {
+    *PROGRESS.lock().unwrap() = None;
 }
 
 /// Stop cleanly (after the current replacement) on SIGINT/SIGTERM/SIGHUP, so no temporary

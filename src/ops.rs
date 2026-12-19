@@ -76,6 +76,7 @@ pub fn reflink_import(home: &Path, name: &str, dir: &Path, jj: Option<JjMeta>, a
         reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
     }
     let t = Instant::now();
+    let _fg = crate::trash::fg_hold(home);
     if let Err(e) = reflink::clone_tree(&dir, &dst, &[".jj", ".git"]) {
         let _ = std::fs::remove_dir_all(&dst);
         return Err(e).with_context(|| format!("reflink-clone {} (does this filesystem support reflinks? `jj aivs reflink-probe`)", dir.display()));
@@ -108,6 +109,7 @@ pub fn reflink_new_ws(home: &Path, mnt: &Path, wsn: &str, basename: &str) -> Res
     }
     std::fs::create_dir_all(mnt)?;
     let dst = mnt.join(wsn);
+    let _fg = crate::trash::fg_hold(home); // the maintenance daemon pauses its scans meanwhile
     if let Err(e) = reflink::clone_dir(&src, &dst) {
         let _ = std::fs::remove_dir_all(&dst);
         return Err(e).with_context(|| format!("clone base {basename} to {}", dst.display()));
@@ -121,7 +123,8 @@ pub fn reflink_new_ws(home: &Path, mnt: &Path, wsn: &str, basename: &str) -> Res
 pub fn reflink_rm_ws(home: &Path, mnt: &Path, wsn: &str) -> Result<()> {
     let dir = mnt.join(wsn);
     if dir.exists() {
-        reflink::remove_tree(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        // Into `<home>/trash` (one rename) and deleted in the background (trash.rs).
+        crate::trash::remove(home, &dir).with_context(|| format!("remove {}", dir.display()))?;
     }
     let _ = std::fs::remove_file(ws::ws_header_path(home, wsn));
     // Replaced files of that workspace waiting in the dedup quarantine go with it.
@@ -473,13 +476,13 @@ pub fn remove_base(home: &Path, name: &str) -> Result<()> {
     std::fs::remove_file(base::base_path(home, name)).with_context(|| format!("no base {name}"))?;
     let tree = base_tree_dir(home, name);
     if tree.exists() {
-        reflink::remove_tree(&tree).with_context(|| format!("remove {}", tree.display()))?;
+        crate::trash::remove(home, &tree).with_context(|| format!("remove {}", tree.display()))?;
     }
     let _ = std::fs::remove_file(base::tree_state_path(home, name));
     let _ = std::fs::remove_file(crate::gitwt::index_sidecar(home, name));
     let warm = crate::cargowrap::warm_dir(home, name);
     if warm.exists() {
-        reflink::remove_tree(&warm).with_context(|| format!("remove {}", warm.display()))?;
+        crate::trash::remove(home, &warm).with_context(|| format!("remove {}", warm.display()))?;
     }
     #[cfg(target_os = "macos")]
     {

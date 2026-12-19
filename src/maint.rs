@@ -161,6 +161,12 @@ pub struct Status {
     pub quarantine_bytes: u64,
     #[serde(default)]
     pub quarantine_conflicts: usize,
+    /// The pass running now (written every 2 s while it runs; None between passes).
+    #[serde(default)]
+    pub progress: Option<dedup::Progress>,
+    /// Forgotten workspaces and removed bases still being deleted in the background (trash.rs).
+    #[serde(default)]
+    pub trash_entries: usize,
 }
 
 fn now_ms() -> u64 {
@@ -357,8 +363,23 @@ pub fn describe(home: &Path, c: &Config) -> String {
     let mut parts = vec![format!("running, pid {}", s.pid)];
     let what: Vec<&str> = [(s.dedup, "dedup"), (s.warm, "warm")].iter().filter(|x| x.0).map(|x| x.1).collect();
     parts.push(what.join(" + "));
+    if let Some(p) = s.progress.as_ref().filter(|_| !s.caught_up) {
+        let secs = now_ms().saturating_sub(p.started_ms) / 1000;
+        let mut v = vec![format!(
+            "{} pass running for {secs} s: {}",
+            if p.full { if s.state == "scanning" { "first full" } else { "full" } } else { "incremental" },
+            if p.paused { "paused while a command clones files".to_string() } else { p.phase.clone() }
+        )];
+        v.push(format!("{} files scanned", p.files_scanned));
+        if p.groups_total > 0 {
+            v.push(format!("{}/{} size groups", p.groups_done, p.groups_total));
+        }
+        v.push(format!("hashed {}, replaced {} files (~{}) so far", crate::ops::human(p.hashed_bytes), p.replaced, crate::ops::human(p.bytes_reclaimed)));
+        parts.push(v.join(", "));
+    }
     if s.caught_up {
         parts.push("caught up".into());
+    } else if s.progress.is_some() {
     } else if s.state == "scanning" {
         parts.push("first full pass".into());
     } else {
@@ -378,6 +399,12 @@ pub fn describe(home: &Path, c: &Config) -> String {
         parts.push(format!("{} files blocked (open or in a busy workspace)", s.blocked));
     }
     parts.push(format!("replaced {} files, reclaimed ~{} since it started", s.totals.replaced, crate::ops::human(s.totals.bytes_reclaimed)));
+    if s.quarantine_files > 0 {
+        parts.push(format!("{} replaced files ({}) in quarantine", s.quarantine_files, crate::ops::human(s.quarantine_bytes)));
+    }
+    if s.trash_entries > 0 {
+        parts.push(format!("deleting {} removed workspace(s)/base(s) in the background", s.trash_entries));
+    }
     if s.totals.swapped_back + s.totals.quarantine_restored > 0 {
         parts.push(format!("put back {} replaced files that were written to", s.totals.swapped_back + s.totals.quarantine_restored));
     }
@@ -441,7 +468,9 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         return Ok(());
     }
     dedup::install_signal_handlers();
+    dedup::set_daemon_home(&home);
     continue_orphaned_warm(&home);
+    crate::trash::spawn(&home); // what a crash or reboot left in the trash
     let shared = Arc::new(Shared {
         st: Mutex::new(Status {
             pid: std::process::id(),
@@ -472,6 +501,33 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         let (home, sh) = (home.clone(), shared.clone());
         std::thread::spawn(move || warm_loop(&home, &sh))
     });
+    // While a pass runs (minutes for a big tree), the main loop doesn't write the status: this
+    // thread does, every 2 s, with the pass's progress.
+    let status_thread = {
+        let (home, sh) = (home.clone(), shared.clone());
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            while !dedup::STOP.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                if last.elapsed() < Duration::from_secs(2) {
+                    continue;
+                }
+                last = Instant::now();
+                let p = dedup::PROGRESS.lock().unwrap().clone();
+                let Some(p) = p else { continue };
+                if !home.is_dir() {
+                    continue;
+                }
+                let mut st = sh.st.lock().unwrap();
+                st.quarantine_files = st.quarantine_files.max(p.quarantine_files as usize);
+                st.quarantine_bytes = st.quarantine_bytes.max(p.quarantine_bytes);
+                st.progress = Some(p);
+                st.caught_up = false;
+                st.updated_ms = now_ms();
+                write_status(&home, &st);
+            }
+        })
+    };
     let alive = || home.is_dir() && repo.is_dir();
     let r = dedup_loop(&home, &mnt, checkout.as_deref(), &cfg, &shared, &alive);
     let reason = match &r {
@@ -483,6 +539,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
     if let Some(t) = warm_thread {
         let _ = t.join();
     }
+    let _ = status_thread.join();
     {
         let mut st = shared.st.lock().unwrap();
         st.state = "stopped".into();
@@ -502,6 +559,10 @@ fn pass_info(r: &dedup::Report, full: bool) -> PassInfo {
     PassInfo { at_ms: now_ms(), full, duplicates: r.duplicates, replaced: r.replaced, bytes_reclaimed: r.bytes_reclaimed, ms: r.ms }
 }
 
+fn stop_reason() -> String {
+    if dedup::STOP.load(Ordering::Relaxed) { "signal".into() } else { "the aivs home is gone".into() }
+}
+
 /// Runs until a stop signal or `alive` fails; returns why it stopped.
 fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh: &Shared, alive: &dyn Fn() -> bool) -> Result<String> {
     let opts = dedup::Opts { min_size: cfg.min_size, quiet: cfg.quiet, grace: cfg.grace, dry_run: false, include_busy: false };
@@ -512,7 +573,10 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         let mut wt = Watcher::new(home, mnt, checkout, &opts)?;
         wt.rescan_every = Some(cfg.rescan);
         wt.idle_busy_ok = true;
-        let r = wt.full_pass()?;
+        let r = match wt.full_pass() {
+            Err(_) if dedup::interrupted() => return Ok(stop_reason()),
+            r => r?,
+        };
         dedupwatch::log(&format!("initial pass over {} roots: {}", wt.roots().len(), dedupwatch::summary(&r)));
         sh.st.lock().unwrap().initial_pass = Some(pass_info(&r, true));
         w = Some(wt);
@@ -523,6 +587,7 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
     let mut last_written = String::new();
     let mut last_build_check = Instant::now() - Duration::from_secs(60);
     let mut paused_since: Option<Instant> = None;
+    let mut last_trash = Instant::now();
     let mut run_until: Option<Instant> = None;
     loop {
         if dedup::STOP.load(Ordering::Relaxed) {
@@ -538,7 +603,14 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
             return Ok("the aivs home is gone".into());
         }
         if let Some(wt) = w.as_mut() {
-            if let Some((r, full)) = wt.step(Duration::from_millis(500))? {
+            let stepped = match wt.step(Duration::from_millis(500)) {
+                Err(_) if dedup::interrupted() => return Ok(stop_reason()),
+                r => r?,
+            };
+            if dedup::interrupted() {
+                return Ok(stop_reason());
+            }
+            if let Some((r, full)) = stepped {
                 if std::env::var_os("AIVS_DEDUP_VERBOSE").is_some() {
                     let (p, rt, b) = wt.backlog();
                     dedupwatch::log(&format!("pass: dup {} shared {} cand {} replaced {} skipped {:?} groups {:?}; backlog pending {p} retry {rt} blocked {b} caught_up {}", r.duplicates, r.already_shared, r.candidates, r.replaced, r.skipped_files.iter().map(|s| (s.path.file_name().map(|n| n.to_string_lossy().into_owned()), s.reason.clone())).collect::<Vec<_>>(), r.groups.iter().map(|g| (g.source.file_name().map(|n| n.to_string_lossy().into_owned()), g.replace.len())).collect::<Vec<_>>(), wt.caught_up()));
@@ -592,6 +664,12 @@ fn dedup_loop(home: &Path, mnt: &Path, checkout: Option<&Path>, cfg: &Config, sh
         if paused != st.warm_paused {
             dedupwatch::log(if paused { "warm build paused: a build runs in a workspace or the checkout" } else { "warm build resumed" });
             st.warm_paused = paused;
+        }
+        st.progress = None;
+        if last_trash.elapsed() >= Duration::from_secs(60) {
+            last_trash = Instant::now();
+            st.trash_entries = crate::trash::pending(home);
+            crate::trash::spawn(home);
         }
         if let Some(wt) = w.as_ref() {
             let (pending, retry, blocked) = wt.backlog();
