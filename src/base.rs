@@ -63,6 +63,24 @@ pub struct Base {
 
 /// Copy of the source checkout's jj `tree_state` (sparse patterns + stat cache) taken at import:
 /// the template for new workspaces, independent of what later happens to the checkout.
+/// Base imported from a working-copy commit with changes (`@` dirty at `jj aivs init`): the
+/// commit new workspaces fork from by default, `@-` (one line, a commit id). The base's files and
+/// tree_state are `@`'s; the first checkout of a new workspace writes `@-`'s versions of the
+/// changed files, so the main checkout's uncommitted changes never flow into workspaces.
+pub fn fork_path(home: &Path, name: &str) -> PathBuf {
+    home.join("bases").join(format!("{name}.fork"))
+}
+
+pub fn read_fork(home: &Path, name: &str) -> Option<String> {
+    fs::read_to_string(fork_path(home, name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Reflink: the hard-link groups of the tree a base was imported from (JSON, relative paths;
+/// reflink.rs `hardlink_groups`), recreated in each new workspace.
+pub fn links_path(home: &Path, name: &str) -> PathBuf {
+    home.join("bases").join(format!("{name}.links.json"))
+}
+
 pub fn tree_state_path(home: &Path, name: &str) -> PathBuf {
     home.join("bases").join(format!("{name}.jj-tree-state"))
 }
@@ -407,7 +425,7 @@ pub fn root_hex(h: &Hash) -> String {
 /// trusted), or None. It is one when `dir` or any directory above it is one of `aivs_dirs` (this
 /// repository's workspace directory and aivs home), an aivs workspace (`.jj/working_copy/type`
 /// = `aivs`, of any repository), a directory of reflink workspaces (it holds aivs' cargo wrapper,
-/// `.cargo/aivs-rustc`) or an aivs home (`bases/*.base`, or `.jj/aivs`). Directories are
+/// `.cargo/aivs-rustc`) or an aivs home (`bases/*.base`, `.aivs-home`, or `.jj/aivs`). Directories are
 /// compared by (st_dev, st_ino), not by path: an alias such as the firmlink
 /// `/System/Volumes/Data/...`, a symlink, a bind mount or another letter case names the same
 /// directory.
@@ -428,6 +446,7 @@ pub fn aivs_owned(dir: &Path, aivs_dirs: &[&Path]) -> Option<String> {
         }
         let has_base = || fs::read_dir(a.join("bases")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".base")));
         let home_like = has_base()
+            || a.join(crate::jjext::HOME_MARK).is_file()
             || (a.file_name().is_some_and(|n| n == "aivs") && a.parent().and_then(Path::file_name).is_some_and(|n| n == ".jj"));
         if home_like {
             return Some(format!("{} is an aivs home", a.display()));
@@ -442,7 +461,7 @@ mod owned_tests {
 
     #[test]
     fn aivs_owned_by_identity_not_path() {
-        let d = std::env::temp_dir().join(format!("aivs-owned-{}", std::process::id()));
+        let d = crate::sys::test_dir("owned");
         let _ = fs::remove_dir_all(&d);
         let (home, ws, mine) = (d.join("r/.jj/aivs"), d.join("w"), d.join("mine"));
         fs::create_dir_all(ws.join("a1/src")).unwrap();

@@ -73,6 +73,9 @@ const ROOT_CHANGED: u32 = 0x20;
 /// How often a non-empty quarantine is re-checked (stats only; processes are enumerated only when
 /// an entry's grace period is over).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(2);
+/// Changed paths processed per `step` at most (the rest stay pending): keeps every step short, so
+/// signals and a vanished home are noticed quickly even after a storm of 300k events.
+const MAX_DUE: usize = 50_000;
 
 type Batch = Vec<(PathBuf, u32)>;
 
@@ -199,6 +202,12 @@ pub struct Totals {
 
 pub struct Watcher {
     home: PathBuf,
+    trash: PathBuf,
+    quarantine_dir: PathBuf,
+    /// Files whose replacement failed for a reason that doesn't go away by itself (`metadata`,
+    /// `clone_failed`, `permission`), by (dev, inode) with the version that failed: not tried
+    /// again until they change or the next full rescan.
+    failed: HashMap<(u64, u64), ((u64, u64, u64, (i64, i64), (i64, i64)), String)>,
     mnt: PathBuf,
     checkout: Option<PathBuf>,
     bases_dir: PathBuf,
@@ -243,8 +252,13 @@ impl Watcher {
         let mnt = std::fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf());
         let checkout = checkout.and_then(|c| std::fs::canonicalize(c).ok());
         let (tx, rx) = crossbeam_channel::unbounded::<Batch>();
+        // The roots live in `<home>/bases`, `mnt` and the checkout. Not the whole home: its
+        // quarantine and trash (`trash.rs`: a forgotten workspace is deleted there, in the
+        // background) would send an event per file and are never roots.
+        let bases_dir = home.join("bases");
+        let _ = std::fs::create_dir(&bases_dir); // inside an existing home only
         let mut watched: Vec<&Path> = vec![];
-        for p in [Some(&checkout).and_then(|c| c.as_deref()), Some(home.as_path()), Some(mnt.as_path())].into_iter().flatten() {
+        for p in [Some(&checkout).and_then(|c| c.as_deref()), Some(bases_dir.as_path()), Some(mnt.as_path())].into_iter().flatten() {
             if !watched.iter().any(|w| p.starts_with(w)) {
                 watched.push(p);
             }
@@ -252,7 +266,10 @@ impl Watcher {
         let stream = Stream::start(&watched, 0.5, tx)?;
         let roots = dedup::roots(&home, &mnt, checkout.as_deref());
         Ok(Watcher {
-            bases_dir: home.join("bases"),
+            trash: home.join(crate::trash::DIR),
+            quarantine_dir: home.join(crate::quarantine::DIR),
+            failed: HashMap::new(),
+            bases_dir,
             cache: HashCache::load(&home),
             home,
             mnt,
@@ -308,7 +325,9 @@ impl Watcher {
         let idle = self.idle_roots();
         let mut p = Pass::new(&self.opts, &self.roots, &mut self.cache, &mut q);
         p.allow_idle(&idle);
+        p.failed = std::mem::take(&mut self.failed);
         p.run(&self.ix, sizes);
+        self.failed = std::mem::take(&mut p.failed);
         let mut r = std::mem::take(&mut p.report);
         r.sweep = sw;
         r.log = std::mem::take(&mut q.log);
@@ -365,12 +384,23 @@ impl Watcher {
 
     /// Scan every root and dedup everything (the start, dropped events, `rescan_every`).
     pub fn full_pass(&mut self) -> Result<dedup::Report> {
+        dedup::progress_start("scanning", true);
+        let r = self.full_pass_inner();
+        dedup::progress_end();
+        r
+    }
+
+    fn full_pass_inner(&mut self) -> Result<dedup::Report> {
         self.roots = dedup::roots(&self.home, &self.mnt, self.checkout.as_deref());
         self.ix = Index::scan_roots(&self.roots, self.opts.min_size);
         self.pending.clear();
         self.retry.clear();
         self.new_sizes.clear();
+        self.failed.clear(); // retried at every full rescan
         self.rescan_at = None;
+        if dedup::interrupted() {
+            bail!("interrupted");
+        }
         let r = self.pass(None)?;
         self.cache.save(true)?;
         self.last_save = Instant::now();
@@ -412,7 +442,10 @@ impl Watcher {
     }
 
     /// Wait up to `wait` for events and process what is due. Returns the report of a pass that
-    /// ran (None if none did) and whether it was a full one.
+    /// ran (None if none did) and whether it was a full one. Bounded: at most `MAX_DUE` changed
+    /// paths per call (the rest stay pending), vanished paths collapse to their topmost missing
+    /// directory (one index range removal for a whole deleted tree), and it returns early on a
+    /// stop signal or when the home is gone (`dedup::interrupted`).
     pub fn step(&mut self, wait: Duration) -> Result<Option<(dedup::Report, bool)>> {
         let first = self.rx.recv_timeout(wait);
         let now = Instant::now();
@@ -425,7 +458,13 @@ impl Watcher {
         batches.extend(self.rx.try_iter());
         self.ours.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
         let mut roots_changed = false;
-        for (p, fl) in batches.into_iter().flatten() {
+        for (k, (p, fl)) in batches.into_iter().flatten().enumerate() {
+            if k % 4096 == 4095 && dedup::interrupted() {
+                return Ok(None);
+            }
+            if p.starts_with(&self.trash) || p.starts_with(&self.quarantine_dir) {
+                continue; // ours: background deletion of forgotten workspaces, replaced files
+            }
             if fl & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED) != 0 {
                 self.rescan_at = Some(now + self.opts.quiet);
             }
@@ -433,9 +472,9 @@ impl Watcher {
             if parent == Some(self.mnt.as_path()) || parent == Some(self.bases_dir.as_path()) || p == self.mnt || p == self.bases_dir {
                 roots_changed = true;
             }
-            let ours = self.ours.contains_key(&p) || p.starts_with(self.home.join(crate::quarantine::DIR));
-            if !ours {
-                // Activity in the most specific root; the home (inside the checkout's .jj) is not the checkout's.
+            if !self.ours.contains_key(&p) {
+                // Activity in the most specific root; the home (inside the checkout's .jj in the
+                // `jj` layout) is not the checkout's.
                 if let Some((i, _)) = dedup::classify_any(&self.roots, &p) {
                     let r = &self.roots[i];
                     if r.kind != dedup::Kind::Checkout || !p.starts_with(&self.home) {
@@ -453,17 +492,26 @@ impl Watcher {
             let new = dedup::roots(&self.home, &self.mnt, self.checkout.as_deref());
             for r in &self.roots {
                 if !new.iter().any(|n| n.path == r.path) {
+                    // A forgotten workspace, a removed base: drop it at once (one range).
+                    dedup::progress_start("removing", false);
                     self.ix.remove_under(&r.path);
+                    dedup::progress_end();
+                    self.pending.retain(|p, _| !p.starts_with(&r.path));
+                    self.retry.retain(|p, _| !p.starts_with(&r.path));
+                    self.root_events.remove(&r.path);
                 }
             }
             for n in &new {
                 if !self.roots.iter().any(|r| r.path == n.path) {
                     self.ix.scan_root(&new, n, self.opts.min_size);
-                    let sizes: Vec<u64> = self.ix.files.iter().filter(|(f, _)| f.starts_with(&n.path)).map(|(_, s)| *s).collect();
+                    let sizes: Vec<u64> = self.ix.under(&n.path).map(|(_, s)| *s).collect();
                     self.new_sizes.extend(sizes);
                 }
             }
             self.roots = new;
+        }
+        if dedup::interrupted() {
+            return Ok(None);
         }
         if self.rescan_every.is_some_and(|e| self.last_full.elapsed() >= e) && self.rescan_at.is_none() {
             self.rescan_at = Some(now);
@@ -474,6 +522,9 @@ impl Watcher {
         }
         let quiet = self.opts.quiet;
         let mut due: Vec<PathBuf> = self.pending.iter().filter(|(_, t)| now.duration_since(**t) >= quiet).map(|(p, _)| p.clone()).collect();
+        // Parents before children: a vanished directory comes right before what was in it.
+        due.sort();
+        due.truncate(MAX_DUE);
         for p in &due {
             self.pending.remove(p);
         }
@@ -490,10 +541,15 @@ impl Watcher {
             return Ok(None);
         }
         let mut sizes: HashSet<u64> = std::mem::take(&mut self.new_sizes);
-        for p in due {
-            if dedup::classify(&self.roots, &p).is_none() {
-                continue;
+        let mut gone: Option<PathBuf> = None;
+        for (k, p) in due.into_iter().enumerate() {
+            if k % 1024 == 1023 && dedup::interrupted() {
+                return Ok(None);
             }
+            if gone.as_ref().is_some_and(|g| p.starts_with(g)) {
+                continue; // inside a directory already removed from the index
+            }
+            let Some((ri, _)) = dedup::classify(&self.roots, &p) else { continue };
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_file() => {
                     if m.len() >= self.opts.min_size.max(1) {
@@ -507,18 +563,32 @@ impl Watcher {
                     // A directory appeared or was renamed in: (re)scan it.
                     let skip: Vec<PathBuf> = self.roots.iter().filter(|r| r.path != p && r.path.starts_with(&p)).map(|r| r.path.clone()).collect();
                     self.ix.scan_skip(&p, self.opts.min_size, &skip);
-                    sizes.extend(self.ix.files.iter().filter(|(f, _)| f.starts_with(&p)).map(|(_, s)| *s));
+                    sizes.extend(self.ix.under(&p).map(|(_, s)| *s));
                 }
                 Ok(_) => self.ix.remove(&p),
-                Err(_) => self.ix.remove_under(&p),
+                Err(_) => {
+                    // Gone: remove the topmost vanished directory (inside its root) at once.
+                    let root = self.roots[ri].path.clone();
+                    let mut top = p.clone();
+                    while let Some(par) = top.parent() {
+                        if par == root || !par.starts_with(&root) || par.symlink_metadata().is_ok() {
+                            break;
+                        }
+                        top = par.to_path_buf();
+                    }
+                    self.ix.remove_under(&top);
+                    gone = Some(top); // later paths under it (sorted) are skipped without a stat
+                }
             }
         }
         sizes.retain(|s| self.ix.by_size.get(s).is_some_and(|v| v.len() >= 2));
         if sizes.is_empty() {
             return Ok(None);
         }
-        let r = self.pass(Some(&sizes))?;
-        Ok(Some((r, false)))
+        dedup::progress_start("deduplicating", false);
+        let r = self.pass(Some(&sizes));
+        dedup::progress_end();
+        Ok(Some((r?, false)))
     }
 
     pub fn save(&mut self) -> Result<()> {

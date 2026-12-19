@@ -127,7 +127,7 @@ When agent mode is on, or `--json` is given, a failing command prints one line o
 
 | exit | category | codes |
 |---|---|---|
-| 1 | `user` | `user_error`, `immutable_commit`, `overlap_found` (`overlap --exit-code`), `land_merge_head` |
+| 1 | `user` | `user_error`, `immutable_commit`, `overlap_found` (`overlap --exit-code`), `land_merge_head`, `land_includes_working_copy` |
 | 2 | `usage` | `invalid_arguments`, `config_error`, `invalid_revset` |
 | 4 | `interaction` | `interaction_required` |
 | 5 | `conflict` | `land_conflict` |
@@ -176,7 +176,17 @@ these is true:
   all of `trunk..@`, including working-copy changes that are already snapshotted.
 * **live** (aivs workspaces, daemon running): the daemon saw a write to the path after the workspace's
   last snapshot or checkout. These are edits that no jj command has seen yet. Ignored files such as
-  build output are left out.
+  build output are left out. FUSE backend only: the reflink backend's maintenance daemon keeps no
+  dirty set (`live_supported: false`; run `jj st` in a workspace to snapshot its edits).
+
+The committed set starts at the fork point from trunk, or at the newest shared starting point that
+is not on trunk: the working-copy commit of a plain workspace (the main checkout's `@`) or the commit
+of a base imported with uncommitted changes. Changes a workspace inherited from there (all
+workspaces made by an older aivs from a dirty `default@`) are not its own and not overlaps.
+
+**Trunk** counts too: a path that trunk changed since the workspace's fork point (another agent's
+work that already landed) and that the workspace changes is reported with `{"name": "<trunk>",
+"kind": "trunk"}`; landing the workspace would conflict there or overwrite it.
 
 `--ws NAME` limits the report to the files NAME shares with other workspaces. `--exit-code` exits with
 1 (`overlap_found`) when there is any overlap.
@@ -185,16 +195,18 @@ these is true:
 {
   "trunk": {"name": "main", "bookmark": "main", "commit_id": "…"},
   "workspace": "o3",                      // --ws, or null
-  "workspace_changes": {"committed": [paths], "live": [paths], "live_source": "exact"},   // with --ws
+  "workspace_changes": {"committed": [paths], "live": [paths], "live_source": "exact",
+                        "trunk_changed": [paths]},   // with --ws; trunk_changed: its paths trunk changed since it forked
   "workspaces_scanned": 1001,
   "daemon": true,
+  "live_supported": true,                 // false: reflink backend (no dirty set)
   "overlaps": [{"path": "shared.txt", "workspaces": [{"name": "o1", "kind": "live"}, {"name": "o2", "kind": "committed+live"}]}],
   "count": 1,
   "stats": {"cache_hits": 1001, "tree_diffs": 0, "ms": 54}
 }
 ```
 
-`kind` is `committed`, `live` or `committed+live`. `live_source` is one of:
+`kind` is `committed`, `live`, `committed+live`, or `trunk` (the trunk bookmark's entry). `live_source` is one of:
 
 * `exact`: the edits since the last snapshot;
 * `since-daemon-start`: the workspace's last snapshot happened under an earlier daemon run;
@@ -203,7 +215,8 @@ these is true:
 
 **Cost.** No working copy is scanned:
 
-* Committed sets are cached per (`@`, fork point) pair in `.jj/repo/aivs_overlap_cache.json`. A tree
+* Committed sets are cached per (`@`, fork point) pair in `.jj/repo/aivs_overlap_cache.json`, and
+  trunk's changes per (fork point, trunk) pair. A tree
   diff runs only for workspaces whose `@` or fork point changed, and it only visits the subtrees that
   differ.
 * Live sets come from the daemon for all workspaces in one request (`peek`), which does not disturb
@@ -226,7 +239,7 @@ Warning: 1 file(s) you changed are also being changed in o1, o2: shared.txt (`jj
 ## `jj land`
 
 ```
-jj land [WORKSPACE] [--onto BOOKMARK] [--keep] [--push [--remote R]] [--lock-timeout SECONDS] [--json]
+jj land [WORKSPACE] [--onto BOOKMARK] [--keep] [--push [--remote R]] [--allow-working-copies] [--lock-timeout SECONDS] [--json]
 jj aivs land …        (same command)
 ```
 
@@ -238,19 +251,28 @@ else `main`.
 2. Takes the land lock (`.jj/repo/aivs-land.lock`), so that lands run one at a time; others wait up to
    `--lock-timeout`. Loads the newest operation, then rebases `trunk..@` onto the trunk bookmark. An
    empty `@` is left out, and its parent is the head.
-3. **If any rebased commit has a conflict, it aborts.** Nothing is written: no operation, bookmark,
+3. **If the commits include another workspace's working-copy commit, it refuses**, unless
+   `--allow-working-copies`: its `@` (the main checkout's, say) holds that workspace's uncommitted,
+   still changing state, and the commit a base was imported from with uncommitted changes holds the
+   checkout's. Nothing is written. The error is `land_includes_working_copy` (exit 1); `details`
+   lists the commits (`working_copies: [{"commit_id", "change_id", "what"}]`), and
+   `suggested_command` rebases the workspace's own commits onto trunk and lands again
+   (`jj rebase -s <first own commit> -d <trunk> && jj land <ws>`). New aivs workspaces don't start
+   on a dirty `@` any more (they start on `@-`), so this only happens after an explicit `-r @`,
+   `--from`, or with workspaces made by an older aivs.
+4. **If any rebased commit has a conflict, it aborts.** Nothing is written: no operation, bookmark,
    workspace, git branch or file changes. The error is `land_conflict` (exit 5). Its `details` list
    the conflicted paths per commit, and `suggested_command` is
    `jj rebase -b <ws>@ -d <trunk> && jj resolve --list`.
-4. Otherwise, in the same transaction, it moves the trunk bookmark to the new head and removes the
+5. Otherwise, in the same transaction, it moves the trunk bookmark to the new head and removes the
    workspace from the view. With `--keep`, the workspace stays and gets a new empty `@` on the new trunk.
-5. Before committing, it checks whether another command created an operation meanwhile and moved trunk.
+6. Before committing, it checks whether another command created an operation meanwhile and moved trunk.
    If so, it computes everything again (up to 5 tries). After committing, it verifies the bookmark; if
    something outside the lock made it conflicted, the error is `land_race` (exit 6).
-6. Cleans up the workspace: forgets it, releases an aivs workspace's space and base, and removes its git
+7. Cleans up the workspace: forgets it, releases an aivs workspace's space (reflink: renamed into the home's trash and deleted in the background) and base, and removes its git
    worktree. In a colocated repo the git branch follows the bookmark, and `git status` in the main
    checkout stays clean.
-7. `--push` runs `jj git push --bookmark <trunk> [--remote R]`. If the push fails after the land, the
+8. `--push` runs `jj git push --bookmark <trunk> [--remote R]`. If the push fails after the land, the
    error is `push_failed` (exit 9) with `details.landed = true`.
 
 ```json
@@ -272,7 +294,7 @@ A typical agent loop:
 
 ```sh
 jj workspace add "$NAME" -r main
-cd "$(jj workspace root --name "$NAME")"   # aivs: .jj/aivs/mnt/$NAME
+cd "$(jj workspace root --name "$NAME")"   # FUSE: .jj/aivs/mnt/$NAME; reflink: <repo>.aivs/workspaces/$NAME
 # … edit files …
 jj describe -m "what I did"
 jj aivs overlap --ws "$NAME" --json     # optional: someone else editing the same files?

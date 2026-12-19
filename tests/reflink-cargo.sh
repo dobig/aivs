@@ -92,7 +92,7 @@ cargo generate-lockfile -q || exit 1
 git init -q && gitc add -A && gitc commit -qm init
 jj git init --colocate >/dev/null 2>&1
 check "init" "jj aivs init --backend reflink"
-WS=$R/.jj/aivs/workspaces; BASES=$R/.jj/aivs/bases
+WS=$R.aivs/workspaces; BASES=$R.aivs/bases
 check "workspace add a1 a2" "jj workspace add a1 && jj workspace add a2"
 check "cargo config written above the workspaces" "grep -q 'rustc-wrapper' $WS/.cargo/config.toml && [ -x $WS/.cargo/aivs-rustc ] && grep -q 'remap,reuse \"' $WS/.cargo/aivs-rustc"
 check "main checkout clean (jj st, git status)" "jj st | grep -q 'no changes' && [ -z \"\$(git status --porcelain)\" ]"
@@ -219,7 +219,7 @@ check "opt-in off" "optin false a9"
 check "jj aivs warm" "jj aivs warm > $W/warm.log 2>&1 && grep -q 'Warmed base main' $W/warm.log"
 check "main.warm holds the dep unit with its record, not odep (path-dependent)" "ls $BASES/main.warm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json && ! ls $BASES/main.warm/target/debug/build/odep/*/out/.aivs-rustc-odep-* && grep -q 'odep-[0-9a-f]*: not recorded: output .* contains the workspace path' $W/warm.log"
 check "main is listed trusted and warm" "jj aivs base list | grep '^main' | grep trusted | grep -q warm"
-check "the warm build left no temporary tree" "[ -z \"\$(ls -A $R/.jj/aivs/tmp 2>/dev/null | grep warm)\" ]"
+check "the warm build left no temporary tree" "[ -z \"\$(ls -A $R.aivs/tmp 2>/dev/null | grep warm)\" ]"
 check "a10 reuses dep from the trusted warm base" "jj workspace add a10 >/dev/null 2>&1 && build a10 && grep -q 'dep-[0-9a-f]*: reused from $BASES/main.warm (trusted)' $W/a10.log && ! grep -q 'reused from $WS' $W/a10.log"
 check "a10 binary right (not the planted unit), odep its own" "[ \"\$(run a10)\" = '$PLAIN' ] && odep_ok a10"
 check "a10 dep rlib byte-identical to a8's" "cmp \$(deprlib a8) \$(deprlib a10)"
@@ -249,8 +249,8 @@ rm -f "$CARGO_HOME/config.toml"
 before=$(ls -R "$BASES/main.warm" | wc -l)
 check "a warm that records nothing fails, keeps the previous warm build" "! jj aivs warm -- --config 'build.build-dir=\"$W/elsewhere2\"' --target-dir $W/elsewhere2 2> $W/warm4.log && grep -q 'no dependency unit was recorded' $W/warm4.log && [ \"\$(ls -R $BASES/main.warm | wc -l)\" = '$before' ] && ls $BASES/main.warm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json"
 sleep 30 & deadpid=$!; kill $deadpid; wait $deadpid 2>/dev/null
-mkdir -p "$R/.jj/aivs/tmp/warm-$deadpid/main/target/debug" && head -c 100000 /dev/urandom > "$R/.jj/aivs/tmp/warm-$deadpid/main/target/debug/big"
-check "an interrupted warm's temporary tree is removed by the next warm" "jj aivs warm >/dev/null 2>&1 && [ ! -e $R/.jj/aivs/tmp/warm-$deadpid ]"
+mkdir -p "$R.aivs/tmp/warm-$deadpid/main/target/debug" && head -c 100000 /dev/urandom > "$R.aivs/tmp/warm-$deadpid/main/target/debug/big"
+check "an interrupted warm's temporary tree is removed by the next warm" "jj aivs warm >/dev/null 2>&1 && [ ! -e $R.aivs/tmp/warm-$deadpid ]"
 
 # ---- Reuse key (N5): cargo's own settings and secrets don't stop reuse, and never reach a dump.
 (cd "$WS/a10" && cargo clean -q -p dep)
@@ -272,8 +272,21 @@ echo /target/ > .gitignore
 git init -q && gitc add -A && gitc commit -qm init && jj git init --colocate >/dev/null 2>&1
 check "repo .cargo/config.toml rustc-wrapper: init warns that aivs' wrapper does not run" "jj aivs init --backend reflink > $W/r2init.log 2>&1 && grep -q 'config.toml sets build.rustc-wrapper = \"/usr/bin/env\".*does NOT run' $W/r2init.log"
 check "and workspace add warns too" "jj workspace add s1 2>&1 | grep -q 'does NOT run'"
-check "it is true: a build in s1 runs without aivs' wrapper (path-dependent)" "cd $R2/.jj/aivs/workspaces/s1 && cargo build -q && ./target/debug/solo | grep -q solo && grep -qa '$R2/.jj/aivs/workspaces/s1' target/debug/solo"
-check "warm of a repository without dependencies: fails, records nothing" "cd $R2 && ! jj aivs warm 2> $W/r2warm.log && grep -q 'no dependency unit was recorded' $W/r2warm.log && [ ! -e $R2/.jj/aivs/bases/main.warm ]"
+check "it is true: a build in s1 runs without aivs' wrapper (path-dependent)" "cd $R2.aivs/workspaces/s1 && cargo build -q && ./target/debug/solo | grep -q solo && grep -qa '$R2.aivs/workspaces/s1' target/debug/solo"
+check "warm of a repository without dependencies: fails, records nothing" "cd $R2 && ! jj aivs warm 2> $W/r2warm.log && grep -q 'no dependency unit was recorded' $W/r2warm.log && [ ! -e $R2.aivs/bases/main.warm ]"
+cd "$R"
+
+# ---- A monorepo whose only Cargo project is nested (native/<crate>/Cargo.toml, no root one):
+# it is warmed too, and a workspace reuses its dependency build from the warm base.
+R3=$W/mono; mkdir -p "$R3/native/rm/src" "$R3/web/node_modules/x"; cd "$R3"
+printf '[package]\nname = "rm"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { git = "file://%s" }\n' "$D" > native/rm/Cargo.toml
+echo 'fn main() { println!("rm {}", dep::mode()); }' > native/rm/src/main.rs
+echo '{}' > package.json; printf '[package]\nname = "decoy"\n' > web/node_modules/x/Cargo.toml
+printf '/native/rm/target/\nnode_modules/\n' > .gitignore
+(cd native/rm && cargo generate-lockfile -q) && git init -q && gitc add -A && gitc commit -qm init && jj git init --colocate >/dev/null 2>&1
+check "nested crate: init + warm records its dependency unit" "jj aivs init --backend reflink >/dev/null 2>&1 && jj aivs warm > $W/r3warm.log 2>&1 && ls $R3.aivs/bases/main.warm/native/rm/target/debug/build/dep/*/out/.aivs-rustc-dep-*.json"
+check "node_modules' Cargo.toml is not a project" "! ls -d $R3.aivs/bases/main.warm/web 2>/dev/null"
+check "a workspace's build of the nested crate reuses it from the warm base" "jj workspace add n1 >/dev/null 2>&1 && cd $R3.aivs/workspaces/n1/native/rm && cargo build > $W/n1.log 2>&1 && grep -q 'dep-[0-9a-f]*: reused from $R3.aivs/bases/main.warm' $W/n1.log && ./target/debug/rm | grep -q 'rm plain'"
 cd "$R"
 
 # ---- Warnings about wrappers the user configured.

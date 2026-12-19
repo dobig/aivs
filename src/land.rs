@@ -51,6 +51,11 @@ pub struct LandArgs {
     /// Remote for --push
     #[arg(long, value_name = "REMOTE", requires = "push")]
     remote: Option<String>,
+    /// Land even if the commits include another workspace's working-copy commit (`@` of the main
+    /// checkout, say): by default that is refused, since it would put that workspace's
+    /// uncommitted changes on trunk
+    #[arg(long)]
+    allow_working_copies: bool,
     /// Seconds to wait for another land to finish (default 300)
     #[arg(long, value_name = "SECONDS", default_value_t = 300)]
     lock_timeout: u64,
@@ -134,6 +139,75 @@ async fn plan(ui: &Ui, wch: &WorkspaceCommandHelper, ws: &WorkspaceName, onto: O
     Ok(Plan { trunk_name, trunk_old, commits, head: Some(head) })
 }
 
+/// Refuse to land commits that are another workspace's `@` (its uncommitted, still changing
+/// state), or the working-copy commit a base was imported from with uncommitted changes (base.rs
+/// `fork_path`): landing them would put that workspace's working-copy changes on trunk.
+fn check_foreign_working_copies(wch: &WorkspaceCommandHelper, ws: &WorkspaceName, p: &Plan, loc: Option<&Loc>) -> Result<(), CommandError> {
+    let repo = wch.repo();
+    let wcs = repo.view().wc_commit_ids();
+    let mut dirty_bases: Vec<(String, CommitId)> = vec![];
+    if let Some(l) = loc {
+        for b in crate::base::list_bases(&l.home).unwrap_or_default() {
+            if crate::base::read_fork(&l.home, &b).is_some() {
+                if let Some(id) = crate::base::read_header(&l.home, &b).ok().and_then(|h| h.jj_rev).and_then(|r| CommitId::try_from_hex(&r)) {
+                    dirty_bases.push((b, id));
+                }
+            }
+        }
+    }
+    let mut foreign: Vec<(String, &Commit)> = vec![];
+    for c in &p.commits {
+        for (n, id) in wcs {
+            if n.as_str() != ws.as_str() && id == c.id() {
+                foreign.push((format!("the working-copy commit of workspace {}", n.as_str()), c));
+            }
+        }
+        for (b, id) in &dirty_bases {
+            if id == c.id() && !foreign.iter().any(|(_, f)| f.id() == c.id()) {
+                foreign.push((format!("the working-copy commit base {b} was imported from (uncommitted changes of the checkout)"), c));
+            }
+        }
+    }
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let is_foreign = |id: &CommitId| foreign.iter().any(|(_, f)| f.id() == id);
+    let own_roots: Vec<String> = p
+        .commits
+        .iter()
+        .filter(|c| !is_foreign(c.id()) && c.parent_ids().iter().any(|pid| is_foreign(pid)))
+        .map(|c| c.change_id().reverse_hex()[..12].to_string())
+        .collect();
+    let suggested = match own_roots.first() {
+        Some(r) => format!("jj rebase -s {r} -d {} && jj land {}", p.trunk_name, ws.as_str()),
+        None => format!("jj land {} --allow-working-copies", ws.as_str()),
+    };
+    Err(coded(
+        "land_includes_working_copy",
+        ExitCategory::User,
+        format!(
+            "Landing {} would move {} onto {}: {} ({}); nothing was changed",
+            ws.as_str(),
+            if foreign.len() == 1 { "a working-copy commit of another workspace".to_string() } else { format!("{} working-copy commits of other workspaces", foreign.len()) },
+            p.trunk_name,
+            foreign[0].0,
+            short(foreign[0].1.id())
+        ),
+    )
+    .hint(format!(
+        "Those changes are not committed work of {}. Rebase the workspace's own commits onto {} first, or pass --allow-working-copies to land them anyway.",
+        ws.as_str(),
+        p.trunk_name
+    ))
+    .suggest(suggested)
+    .details(json!({
+        "workspace": ws.as_str(),
+        "trunk": p.trunk_name,
+        "working_copies": foreign.iter().map(|(why, c)| json!({"commit_id": c.id().hex(), "change_id": c.change_id().reverse_hex(), "what": why})).collect::<Vec<_>>(),
+    }))
+    .into_cmd())
+}
+
 pub async fn cmd_land(ui: &mut Ui, helper: &CommandHelper, a: LandArgs) -> Result<(), CommandError> {
     let t0 = Instant::now();
     if helper.global_args().ignore_working_copy || helper.global_args().no_integrate_operation {
@@ -169,6 +243,9 @@ pub async fn cmd_land(ui: &mut Ui, helper: &CommandHelper, a: LandArgs) -> Resul
         attempt += 1;
         wch = helper.workspace_helper_no_snapshot(ui).await?;
         let p = plan(ui, &wch, &ws, a.onto.as_deref()).await?;
+        if !a.allow_working_copies {
+            check_foreign_working_copies(&wch, &ws, &p, loc.as_ref())?;
+        }
         let base_op = wch.repo().op_id().clone();
         let base_repo = wch.repo().clone();
         let mut tx = wch.start_transaction();
