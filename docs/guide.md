@@ -97,8 +97,9 @@ cd ~/src/proj
 jj land agent1                           # rebase onto main, move main, remove the workspace
 ```
 
-`jj workspace shell` takes no command. Use `jj workspace run <ws> -- <cmd>` for that. Without a
-command, `run` also starts `$SHELL`. Both accept `--cd <subdir>` and `--no-cd`.
+`jj workspace shell <ws>` only starts `$SHELL`; its usage has no command argument. To run a
+command, use `jj workspace run <ws> -- <cmd>`. Without a command, `run` also starts `$SHELL`. Both
+accept `--cd <subdir>` and `--no-cd`. `jj aivs run` and `jj aivs shell` are the same commands.
 
 Landing moves the `main` bookmark. It doesn't move your checkout's `@`. To work on top of what
 landed, run `jj new main` in the checkout.
@@ -232,7 +233,7 @@ The `daemon:` line is a list of parts separated by `;`:
 
 | part | meaning |
 |---|---|
-| `running, pid N` / `not running (the next jj command … starts it)` / `off (…)` | whether it runs, and whether it is switched off |
+| `running, pid N` / `not running (the next jj command … starts it)` / `off (…)` | whether it runs, and whether it is switched off (`aivs.auto.*`, or `aivs.enabled = false`) |
 | `dedup + warm` | which jobs are on |
 | `first full pass` / `first full pass running for N s: <phase>, N files scanned, …` | the scan every daemon does when it starts (see [FAQ](#what-does-first-full-pass-mean)) |
 | `N changes waiting for their quiet period` | changed files that aren't 30 s old yet |
@@ -443,7 +444,7 @@ first few itself. "Next add" means the setting is applied at the next `jj worksp
 
 | key | default | effect |
 |---|---|---|
-| `aivs.enabled` | `false` (init sets `true`) | `jj workspace add` and `forget` act on aivs workspaces. When false, they behave as upstream jj. |
+| `aivs.enabled` | `false` (init sets `true`) | `jj workspace add` makes aivs workspaces; on macOS the maintenance daemon runs. When false, `add` behaves as upstream jj and the next jj command stops the daemon. `forget` and `remove` release the workspaces aivs made either way. |
 | `aivs.backend` | Linux, or macOS with FUSE built: `fuse`; macOS: `reflink` | how workspaces are made. Init writes it (`--backend auto` picks one). |
 | `aivs.home` | see `aivs.home-layout` (or `$AIVS_HOME`) | the aivs home. Init writes it only with `--home`. |
 | `aivs.home-layout` | `sibling` (written by init on macOS) | without `aivs.home`: `sibling` = `<repo-parent>/<repo-name>.aivs`, `jj` = `<repo>/.jj/aivs`. A reflink repository without the key keeps `.jj/aivs` if it exists. FUSE always uses `.jj/aivs`. |
@@ -514,7 +515,8 @@ changes, the next jj command restarts the daemon with the new values.
 
 * **For a moment:** `kill <pid>` (the pid is in `jj aivs status`). It stops within about a second.
   The next jj command in the repository starts it again.
-* **For good, in one repository:**
+* **For good, in one repository:** set `aivs.enabled = false` (see the next question), or keep
+  aivs on and switch off just the daemon's two jobs:
 
   ```sh
   jj config set --repo aivs.auto.dedup false
@@ -528,23 +530,25 @@ changes, the next jj command restarts the daemon with the new values.
 
 `jj aivs umount` doesn't apply on macOS. It is for the Linux FUSE daemon, and on a reflink
 repository it says so and points to the settings above. Deleting the repository, or its
-`<repo>.aivs` home, also stops the daemon.
+`<repo>.aivs` home, also stops the daemon. It writes nothing into a repository or home that is
+being deleted, so a plain `rm -rf` works the first time.
 
 ### How do I turn aivs off for a repository, but keep it?
 
 `jj config set --repo aivs.enabled false`. New `jj workspace add` calls then make ordinary jj
-workspaces. Existing aivs workspaces keep working. However, `jj workspace forget` no longer deletes
-their directories, so forget them *before* you turn aivs off. On macOS the maintenance daemon
-keeps running until you also switch it off (previous question).
+workspaces. Existing aivs workspaces keep working, and `jj workspace forget` or `remove` still
+deletes their directories (aivs recognises them by its own records, not by the setting). On macOS
+the next jj command in the repository stops the maintenance daemon, and no command starts it
+while the setting is false. `jj aivs status` then says `daemon: off (aivs.enabled = false)`.
+Set it back to `true` and the next command starts the daemon again.
 
 ### How do I remove aivs from a repository?
 
-1. `jj workspace list --aivs`, then `jj workspace forget <ws>…` for every aivs workspace, while
-   `aivs.enabled` is still true. This also removes their git worktrees.
+1. `jj workspace list --aivs`, then `jj workspace forget <ws>…` for every aivs workspace. This
+   also removes their git worktrees. It works whether `aivs.enabled` is true or false.
 2. `jj aivs dedup --recover` (macOS): check that the quarantine has no conflicts you want to keep.
 3. Delete the home: `rm -rf ~/src/proj.aivs` (macOS), or `rm -rf <repo>/.jj/aivs` after
-   `jj aivs umount` (Linux). The macOS daemon notices and exits. It may write one last state file
-   while it exits, so run the `rm` again if it reports "Directory not empty".
+   `jj aivs umount` (Linux). The macOS daemon notices and exits without writing anything more.
 4. Remove the settings: `jj config unset --repo aivs.enabled`, and the same for `aivs.backend`,
    `aivs.home-layout`, any other `aivs.*` keys you set, and `"revset-aliases.'builtin_log()'"`.
    `jj config list --repo` shows what is left.

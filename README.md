@@ -79,7 +79,7 @@ You only run `jj aivs init` and `jj workspace add`. aivs does the rest without e
 
 | what | how |
 |---|---|
-| **Background daemon** | macOS: any jj command in the repository makes sure the maintenance daemon is running, also after a crash or a reboot. It stops by itself when the repository is deleted. Linux: `workspace add`, `run`, `shell` and `land` start the FUSE daemon when it isn't serving the mount. |
+| **Background daemon** | macOS: any jj command in the repository makes sure the maintenance daemon is running, also after a crash or a reboot. With `aivs.enabled = false` the next command stops it instead. It stops by itself when the repository or its home is deleted, and writes nothing into them while `rm -rf` runs. Linux: `workspace add`, `run`, `shell` and `land` start the FUSE daemon when it isn't serving the mount. |
 | **One copy on disk** (macOS) | Identical files in the checkout, the bases and the workspaces are turned back into one shared copy after they have been unchanged for 30 s. This is the "dedup". |
 | **Dependencies compile once** (macOS, Rust) | The daemon builds the base's cargo dependencies once. Workspaces reuse those builds instead of compiling them again. |
 | **Path-independent cargo builds** (macOS) | A rustc wrapper makes two workspaces' builds byte-identical, so they can share disk space. |

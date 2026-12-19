@@ -133,10 +133,35 @@ fn augment(cmd: Command) -> Command {
         .subcommand(<RunArgs as clap::Args>::augment_args(
             Command::new("run").about("[aivs] Run a command in a workspace at its stable path (`<aivs.mnt>/ws`)"),
         ))
-        .subcommand(<RunArgs as clap::Args>::augment_args(
-            Command::new("shell").about("[aivs] Start $SHELL in a workspace at its stable path"),
+        .subcommand(<ShellArgs as clap::Args>::augment_args(
+            Command::new("shell").about("[aivs] Start $SHELL in a workspace at its stable path (to run a command: `run`)"),
         ))
     })
+}
+
+// `shell`: `run` without a command (`$SHELL`). (No doc comment: it would replace the `about`.)
+#[derive(clap::Args, Clone, Debug)]
+struct ShellArgs {
+    /// Workspace name
+    name: String,
+    /// ns: private mount namespace where `<mnt>/ws` is the workspace (fast); pid: the daemon
+    /// resolves `<mnt>/ws` per process; auto (default, or $AIVS_RUN_MODE): ns if possible
+    #[arg(long, value_parser = ["auto", "ns", "pid"])]
+    mode: Option<String>,
+    /// Start in this subdirectory of the workspace
+    #[arg(long)]
+    cd: Option<String>,
+    /// Keep the current directory
+    #[arg(long)]
+    no_cd: bool,
+    #[command(flatten)]
+    loc: LocArgs,
+}
+
+impl From<ShellArgs> for RunArgs {
+    fn from(a: ShellArgs) -> RunArgs {
+        RunArgs { name: a.name, mode: a.mode, cd: a.cd, no_cd: a.no_cd, loc: a.loc, command: vec![] }
+    }
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -309,7 +334,7 @@ enum AivsCmd {
     /// Same as `jj workspace run`
     Run(RunArgs),
     /// Same as `jj workspace shell`
-    Shell(RunArgs),
+    Shell(ShellArgs),
     /// Freeze a workspace into a new base (zero copy)
     Snapshot {
         ws: String,
@@ -599,6 +624,12 @@ pub(crate) fn enabled(helper: &CommandHelper) -> bool {
     helper.settings().get_bool("aivs.enabled").unwrap_or(false)
 }
 
+/// `jj aivs init` ran in this repository (it records `aivs.backend`), whether or not
+/// `aivs.enabled` is still true: its workspaces must still be released by `forget`/`remove`.
+pub(crate) fn set_up(helper: &CommandHelper) -> bool {
+    enabled(helper) || helper.settings().get_string("aivs.backend").is_ok()
+}
+
 pub(crate) fn loc(helper: &CommandHelper, a: &LocArgs) -> Result<Loc, CommandError> {
     let backend = match helper.settings().get_string("aivs.backend") {
         Ok(b) => ops::Backend::parse(&b).ok_or_else(|| user_error(format!("aivs.backend = {b:?}: expected \"fuse\" or \"reflink\"")))?,
@@ -775,9 +806,8 @@ async fn hook(ui: &mut Ui, helper: &CommandHelper, old: BoxedAsyncCliDispatch<'_
     if r.is_ok() && enabled(helper) {
         auto_prune(ui, helper).await;
     }
-    if enabled(helper) {
-        auto_maint(ui, helper);
-    }
+    // Also with `aivs.enabled = false`: then it stops the daemon (and never starts one).
+    auto_maint(ui, helper);
     match r {
         Err(e) if agent::json_errors() => Err(agent::report_error(e, helper)),
         r => r,
@@ -938,7 +968,20 @@ pub(crate) fn maint_config(helper: &CommandHelper, loc: &Loc) -> crate::maint::C
         min_size,
         rescan: std::time::Duration::from_secs(rescan),
         grace,
+        disabled: false,
     }
+}
+
+/// What the daemon does now: nothing with `aivs.enabled = false` (the next command stops it).
+#[cfg(target_os = "macos")]
+pub(crate) fn maint_config_now(helper: &CommandHelper, loc: &Loc) -> crate::maint::Config {
+    let mut c = maint_config(helper, loc);
+    if !enabled(helper) {
+        c.dedup = false;
+        c.warm = false;
+        c.disabled = true;
+    }
+    c
 }
 
 /// `aivs.dedup.grace` (seconds), else 600.
@@ -952,18 +995,39 @@ fn dedup_grace(s: &jj_lib::settings::UserSettings) -> std::time::Duration {
 }
 
 /// After any command in a reflink repository: make sure its maintenance daemon runs (or is
-/// stopped, if `aivs.auto.*` turned it off). Costs one `flock` attempt when it runs.
+/// stopped, if `aivs.auto.*` turned it off or `aivs.enabled` is false). Costs one `flock`
+/// attempt when it runs. Repositories `jj aivs init` never set up (no `aivs.backend`) are not
+/// looked at.
 fn auto_maint(ui: &Ui, helper: &CommandHelper) {
     if helper.settings().get_string("aivs.backend").ok().as_deref() != Some("reflink") {
         return;
     }
-    // `jj config set` (also run by `jj aivs init` while it sets the repository up).
+    // `jj config set` (also run by `jj aivs init` while it sets the repository up; its settings
+    // here are those from before the change).
     if helper.matches().subcommand_name() == Some("config") {
         return;
     }
     if let Ok(loc) = loc(helper, &LocArgs::default()) {
-        ensure_maint(ui, helper, &loc);
+        if enabled(helper) {
+            ensure_maint(ui, helper, &loc);
+        } else {
+            stop_maint(helper, &loc);
+        }
     }
+}
+
+/// `aivs.enabled = false`: stop the daemon if one runs (nothing is started).
+fn stop_maint(helper: &CommandHelper, loc: &Loc) {
+    #[cfg(target_os = "macos")]
+    {
+        if loc.backend != ops::Backend::Reflink || !crate::maint::running(&loc.home) {
+            return;
+        }
+        let _ = helper;
+        let _ = crate::maint::stop(&loc.home);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (helper, loc);
 }
 
 /// Start (or restart, or stop) the maintenance daemon for `loc` as the settings say. Failures are
@@ -1067,12 +1131,18 @@ async fn dispatch(ui: &mut Ui, helper: &CommandHelper, old: Option<BoxedAsyncCli
                     return workspace_add(ui, helper, am).await;
                 }
             }
-            Some((sub @ ("run" | "shell"), rm)) => {
+            Some(("run", rm)) => {
                 let a = RunArgs::from_arg_matches(rm).map_err(|e| user_error(e.to_string()))?;
-                return workspace_run(ui, helper, a, sub == "shell").await;
+                return workspace_run(ui, helper, a).await;
             }
-            Some(("forget", fm)) if enabled(helper) => return workspace_forget(ui, helper, fm, old).await,
-            Some(("remove", rm)) if enabled(helper) => return workspace_remove(ui, helper, rm, old).await,
+            Some(("shell", rm)) => {
+                let a = ShellArgs::from_arg_matches(rm).map_err(|e| user_error(e.to_string()))?;
+                return workspace_run(ui, helper, a.into()).await;
+            }
+            // By aivs's records (the working copy's `aivs.json` under `<mnt>`), not by
+            // `aivs.enabled`: a workspace aivs made is released also after aivs was disabled.
+            Some(("forget", fm)) if set_up(helper) => return workspace_forget(ui, helper, fm, old).await,
+            Some(("remove", rm)) if set_up(helper) => return workspace_remove(ui, helper, rm, old).await,
             Some(("list", lm)) if lm.get_flag("aivs_list") => return workspace_list_aivs(ui, helper).await,
             _ => {}
         },
@@ -1612,10 +1682,7 @@ async fn base_commit_for(ui: &Ui, repo: &std::sync::Arc<jj_lib::repo::ReadonlyRe
 
 // ---------------------------------------------------------------- run / shell
 
-async fn workspace_run(ui: &mut Ui, helper: &CommandHelper, a: RunArgs, shell: bool) -> Result<(), CommandError> {
-    if shell && !a.command.is_empty() {
-        return Err(user_error("`shell` takes no command; use `run`"));
-    }
+async fn workspace_run(ui: &mut Ui, helper: &CommandHelper, a: RunArgs) -> Result<(), CommandError> {
     let loc = loc(helper, &a.loc)?;
     let mode = a.mode.clone().or_else(|| std::env::var("AIVS_RUN_MODE").ok()).unwrap_or_else(|| "auto".into());
     let aivs_dir = loc.mnt.join(&a.name);
@@ -1670,8 +1737,18 @@ fn names_arg(m: &ArgMatches) -> Vec<WorkspaceNameBuf> {
     m.try_get_many::<WorkspaceNameBuf>("workspaces").ok().flatten().map(|v| v.cloned().collect()).unwrap_or_default()
 }
 
+/// The aivs location for `forget`/`remove`. With aivs disabled, a setting it can't use (e.g. the
+/// FUSE backend in a build without it) means: upstream's command, as before.
+fn forget_loc(helper: &CommandHelper) -> Result<Option<Loc>, CommandError> {
+    match loc(helper, &LocArgs::default()) {
+        Ok(l) => Ok(Some(l)),
+        Err(_) if !enabled(helper) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
-    let loc = loc(helper, &LocArgs::default())?;
+    let Some(loc) = forget_loc(helper)? else { return fallback(ui, helper, old).await };
     let aivs: Vec<String> = {
         let wsc = helper.workspace_helper_no_snapshot(ui).await?;
         let mut names = names_arg(fm);
@@ -1697,7 +1774,7 @@ async fn workspace_forget(ui: &mut Ui, helper: &CommandHelper, fm: &ArgMatches, 
 }
 
 async fn workspace_remove(ui: &mut Ui, helper: &CommandHelper, rm: &ArgMatches, old: Option<BoxedAsyncCliDispatch<'_>>) -> Result<(), CommandError> {
-    let loc = loc(helper, &LocArgs::default())?;
+    let Some(loc) = forget_loc(helper)? else { return fallback(ui, helper, old).await };
     let names = names_arg(rm);
     let mut wsc = helper.workspace_helper(ui).await?;
     let mut targets: Vec<(WorkspaceNameBuf, String)> = vec![];
@@ -1745,7 +1822,7 @@ async fn workspace_list_aivs(ui: &mut Ui, helper: &CommandHelper) -> Result<(), 
     let loc = loc(helper, &LocArgs::default())?;
     let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
     #[cfg(target_os = "macos")]
-    let m = Some(maint_config(helper, &loc));
+    let m = Some(maint_config_now(helper, &loc));
     #[cfg(not(target_os = "macos"))]
     let m: Option<MaintCfg> = None;
     print_status(ui, &loc, wsc.as_ref(), m.as_ref())
@@ -2093,7 +2170,7 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             let loc = loc(helper, &la)?;
             let wsc = helper.workspace_helper_no_snapshot(ui).await.ok();
             #[cfg(target_os = "macos")]
-            let m = Some(maint_config(helper, &loc));
+            let m = Some(maint_config_now(helper, &loc));
             #[cfg(not(target_os = "macos"))]
             let m: Option<MaintCfg> = None;
             print_status(ui, &loc, wsc.as_ref(), m.as_ref())?;
@@ -2108,8 +2185,8 @@ async fn aivs_command(ui: &mut Ui, helper: &CommandHelper, cmd: Top) -> Result<(
             loc.rm_ws(&w).map_err(ae)?;
             writeln!(ui.status(), "removed {w}")?;
         }
-        AivsCmd::Run(a) => return workspace_run(ui, helper, a, false).await,
-        AivsCmd::Shell(a) => return workspace_run(ui, helper, a, true).await,
+        AivsCmd::Run(a) => return workspace_run(ui, helper, a).await,
+        AivsCmd::Shell(a) => return workspace_run(ui, helper, a.into()).await,
         AivsCmd::Snapshot { ws: w, base: b, loc: la } => {
             let loc = loc(helper, &la)?;
             let t = Instant::now();

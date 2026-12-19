@@ -46,7 +46,11 @@ pub fn fg_busy(home: &Path) -> bool {
 /// be renamed there, e.g. a `--mnt` on another volume: the caller deletes it in place.
 pub fn put(home: &Path, dir: &Path) -> io::Result<PathBuf> {
     let t = home.join(DIR);
-    fs::create_dir_all(&t)?;
+    // Never the home itself (create_dir, not create_dir_all): it exists, or nothing is moved.
+    match fs::create_dir(&t) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
     let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "x".into());
     let dst = t.join(format!("{name}.{}.{ns}", std::process::id()));
@@ -98,6 +102,9 @@ pub fn spawn(home: &Path) {
 /// `aivs __aivs-trash --home H`: delete everything in `<home>/trash`, then exit. Pauses while a
 /// command holds `fg.lock`; stops if the home disappears.
 pub fn main(home: &Path) -> io::Result<()> {
+    if !home.join(DIR).is_dir() {
+        return Ok(()); // nothing to do (and no lock file created in a home being deleted)
+    }
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join(LOCK))?;
     // SAFETY: valid fd.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

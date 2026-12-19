@@ -86,7 +86,7 @@ Defaults come from the repo config (`jj config set --repo …`, written by `jj a
 
 | key | default | meaning |
 |---|---|---|
-| `aivs.enabled` | `false` | `jj workspace add` creates aivs workspaces (else upstream behaviour) |
+| `aivs.enabled` | `false` | `jj workspace add` creates aivs workspaces (else upstream behaviour); reflink: the maintenance daemon runs only while it is true (the next command stops it). `forget`/`remove` release aivs workspaces whatever it says (by the working copy's `aivs.json` under `<mnt>`, in any repository `jj aivs init` set up: `aivs.backend` is set) |
 | `aivs.home` | FUSE: `<repo>/.jj/aivs`; reflink: `<repo-parent>/<repo-name>.aivs` (or `$AIVS_HOME`) | store, bases, workspace headers, `daemon.log`, `ctl.sock`, `maint.json`, quarantine, trash |
 | `aivs.home-layout` | `sibling` (written by `jj aivs init`, reflink) | without `aivs.home`: `sibling` = `<repo-parent>/<repo-name>.aivs`, `jj` = `<repo>/.jj/aivs`; a reflink repo without the key keeps `.jj/aivs` if it exists (§12, layout) |
 | `aivs.mnt` | FUSE: `<home>/mnt`; reflink: `<home>/workspaces` (or `$AIVS_MNT`) | FUSE mount, or the reflink workspace directory; workspace `X` is `<mnt>/X` |
@@ -117,7 +117,8 @@ jj workspace add agent1 --base built     # starts with node_modules/ and dist/ p
 ```
 
 Tool commands (`jj aivs --help`): `init warm import mount umount status new rm overlap land run shell snapshot gc op-prune dedup verify du base`.
-`jj aivs run/shell` = `jj workspace run/shell`. `aivs aivs run <ws> --mnt M -- cmd` (with `--mnt` or
+`jj aivs run/shell` = `jj workspace run/shell`. `shell` has no command argument (it starts `$SHELL`;
+`run <ws> -- cmd` runs a command). `aivs aivs run <ws> --mnt M -- cmd` (with `--mnt` or
 `$AIVS_MNT`) is a fast path that enters without loading any jj config (used by the tests).
 
 ## 4. Design
@@ -1455,10 +1456,30 @@ makes sure that exactly one daemon runs for the aivs home, the same way as the F
 non-blocking `flock` on `<home>/maint.lock` tells whether one runs (the cost per command), starters
 serialize on `<home>/maint-start.lock` and check again, and a daemon that finds the lock held exits
 at once. A command whose settings (`aivs.auto.*`, `aivs.dedup.*`) or aivs binary differ from the
-running daemon's replaces it; with `aivs.auto.dedup = false` and `aivs.auto.warm = false` it stops
-it. The daemon detaches (`setsid`, cwd `/`, so it never makes a workspace look busy), stops on
-SIGTERM/SIGINT and by itself once the aivs home or the repository is gone (it never recreates
-them), and the next command starts it again after a crash or a reboot. No launchd agent is
+running daemon's replaces it; with `aivs.auto.dedup = false` and `aivs.auto.warm = false`, or
+`aivs.enabled = false`, it stops it (and no command starts one while that holds; the daemon does
+not re-read the settings itself, so `jj config set` alone doesn't stop it, the next command does).
+The daemon detaches (`setsid`, cwd `/`, so it never makes a workspace look busy), stops on
+SIGTERM/SIGINT and by itself once the aivs home or the repository is gone or being deleted, and
+the next command starts it again after a crash or a reboot.
+
+**Deletion.** `rm -rf` of the repository and its home while the daemon runs must work the first
+time, so the daemon never adds an entry to a directory being emptied (`rm` would fail with
+"Directory not empty"). At start it records sentinels that live as long as the home and the
+repository: the home's `.aivs-home` marker, its own `maint.lock`, `maint.log` and `maint.json`, the
+home and the workspace directory, the repository and its `op_heads`, `op_store` and `store`, and the
+checkout's `.jj` and `.jj/working_copy` (`dedup::set_daemon_sentinels`; only those that existed).
+Before every file or directory it creates (the status file, `dedup.lock`, the hash cache, the
+quarantine directory, journal and each clone in it, `<home>/bases`, a warm's log and lock, starting
+the trash helper) it checks all of them afresh (`dedup::daemon_may_write`, a dozen `lstat`s); once
+one is missing it creates nothing more, not even its final status, and exits (the main loop checks
+every turn, at most 500 ms apart; passes check `dedup::interrupted`). It never creates a missing
+parent directory. What remains: the microseconds between that check and the create, and the time
+`rm` spends before it unlinks the first sentinel (it deletes in directory order, so a workspace or
+base that comes before every sentinel of the home is deleted first; the repository's sentinels cover
+the other order). A warm build that is running when the deletion starts is killed within 500 ms;
+cargo may write in that time. `tests/reflink-rmrf.sh` (20 rounds by default: init, add, writes, `rm
+-rf` of the parent at a random moment) failed 3 of 20 rounds before and passes 40 of 40 now. No launchd agent is
 installed. `jj aivs status` and `jj workspace list --aivs` show it; `<home>/maint.json` holds its
 state for scripts (`caught_up`, `pending`, `retry`, `blocked`, totals, warm state per base,
 `quarantine_files`/`quarantine_bytes`/`quarantine_conflicts`; `caught_up` is not reported in the
@@ -1728,6 +1749,19 @@ reused by later runs; delete them to rebuild.
 x86_64-unknown-linux-gnu`, with and without `--tests`, `zig cc` as the C compiler) and
 `cargo check --features macfuse` pass; the Linux FUSE layout is unchanged and nothing was run on
 Linux.
+
+**Suites after the rough-edge fixes** (`aivs.enabled = false` stops the daemon and no longer keeps
+`forget`/`remove` from deleting aivs workspaces; `workspace shell` has no command argument; the
+daemon writes nothing into a home or repository being deleted): `cargo test --release` 46,
+`tests/reflink-backend.sh` 41, `tests/reflink-fork.sh` 26, `tests/reflink-auto.sh` 42 (12 new: `shell`
+help and behaviour, `aivs.enabled = false` stops the daemon, nothing restarts it, `forget` and
+`remove` delete the directories, re-enabling starts it), `tests/reflink-rmrf.sh` 60 (new: 20 rounds of
+`rm -rf` of repository and home at a random moment while the daemon runs; must succeed the first
+time, no aivs process left after 5 s), `tests/reflink-daemon-scale.sh` 20, `tests/reflink-dedup.sh`
+43, `tests/reflink-dedup-safety.sh` 139, `tests/reflink-cargo.sh` 105,
+`tests/reflink-cargo-concurrent.sh` 114: all pass (`reflink-dedup`'s "CoW after dedup" failed once in
+a full sequential run and passed in two reruns). Linux type-checks (with and without `--tests`, `zig
+cc`) and `cargo check --features macfuse` pass.
 
 **Field re-test** (M3 Ultra, 28 cores, macOS 26; a fresh `git clone --no-local` of the monorepo,
 `pnpm install --frozen-lockfile`, 301k entries; other jobs shared the machine, load 5–12 when idle,
