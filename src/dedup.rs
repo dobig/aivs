@@ -319,7 +319,7 @@ impl HashCache {
         }
         let tmp = self.path.with_extension(format!("json.tmp{}", std::process::id()));
         let doc = CacheFile { version: 1, hashes: std::mem::take(&mut self.map) };
-        let r = fs::write(&tmp, serde_json::to_vec(&doc)?).and_then(|_| fs::rename(&tmp, &self.path));
+        let r = write_then_rename(&tmp, &self.path, &serde_json::to_vec(&doc)?);
         self.map = doc.hashes;
         r.with_context(|| format!("write {}", self.path.display()))?;
         self.dirty = false;
@@ -1465,6 +1465,21 @@ pub fn daemon_may_write() -> bool {
     }
     GONE.store(true, Ordering::Relaxed);
     false
+}
+
+/// Write `tmp` and rename it to `dst`, checking `daemon_may_write` again in between: at background
+/// I/O priority the write can take long enough for an `rm -rf` to start.
+pub fn write_then_rename(tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
+    let r = fs::write(tmp, data).and_then(|_| {
+        if !daemon_may_write() {
+            return Err(io::Error::other("the aivs home or the repository is being deleted"));
+        }
+        fs::rename(tmp, dst)
+    });
+    if r.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    r
 }
 
 /// The daemon's home or repository is (being) deleted (sticky; see `daemon_may_write`).
