@@ -449,7 +449,8 @@ import json, os, sys
 bad = []; n = 0
 for root in sys.argv[1:]:
     for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in ('.jj', '.git')]
+        # <home>/trash: forgotten workspaces, being deleted while this runs.
+        dirs[:] = [x for x in dirs if x not in ('.jj', '.git') and not (x == 'trash' and d == sys.argv[1])]
         for f in files:
             p = os.path.join(d, f)
             if f.startswith('.aivs-tmp.') or f.startswith('.aivs-dedup.') or (f.startswith('.aivs-rustc-') and '.tmp.' in f):
