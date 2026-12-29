@@ -200,7 +200,7 @@ fn write_status(home: &Path, st: &Status) {
     }
     let p = home.join(STATUS);
     let tmp = home.join(format!("{STATUS}.tmp{}", std::process::id()));
-    let _ = dedup::write_then_rename(&tmp, &p, &b);
+    let _ = dedup::write_then_rename(&tmp, &p, |f| io::Write::write_all(f, &b));
 }
 
 fn open_lock(p: &Path) -> io::Result<fs::File> {

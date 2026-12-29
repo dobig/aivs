@@ -118,6 +118,10 @@ deleted. `jj workspace remove agent1` (jj 0.48) first snapshots the workspace, t
 | `jj workspace add a1 --no-colocate` | no git worktree |
 | `jj workspace add --plain ../dir` | an ordinary jj workspace (no aivs) |
 
+Like any jj command, `jj workspace add` first snapshots the workspace you run it in. jj's warning about
+files it left out there ("Refused to snapshot some files", for a new file over 1 MiB) is not printed for this
+command, because it doesn't concern the new workspace. `jj st` still shows it.
+
 A prepared base saves every agent the same setup:
 
 ```sh

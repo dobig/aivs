@@ -394,10 +394,13 @@ impl Watcher {
 
     fn full_pass_inner(&mut self) -> Result<dedup::Report> {
         self.roots = dedup::roots(&self.home, &self.mnt, self.checkout.as_deref());
+        // The old index first: two of them would double the daemon's memory during every rescan.
+        self.ix = Index::default();
         self.ix = Index::scan_roots(&self.roots, self.opts.min_size);
-        self.pending.clear();
-        self.retry.clear();
-        self.new_sizes.clear();
+        self.cache.start_full();
+        self.pending = HashMap::new();
+        self.retry = HashMap::new();
+        self.new_sizes = HashSet::new();
         self.failed.clear(); // retried at every full rescan
         self.rescan_at = None;
         if dedup::interrupted() {
@@ -506,11 +509,12 @@ impl Watcher {
             for n in &new {
                 if !self.roots.iter().any(|r| r.path == n.path) {
                     self.ix.scan_root(&new, n, self.opts.min_size);
-                    let sizes: Vec<u64> = self.ix.under(&n.path).map(|(_, s)| *s).collect();
+                    let sizes: Vec<u64> = self.ix.under(&n.path).map(|(_, f)| f.size).collect();
                     self.new_sizes.extend(sizes);
                 }
             }
             self.roots = new;
+            self.cache.forget(self.ix.take_gone());
         }
         if dedup::interrupted() {
             return Ok(None);
@@ -534,6 +538,11 @@ impl Watcher {
             due.extend(self.retry.drain().map(|(p, _)| p));
             self.retry_at = now + quiet.max(Duration::from_secs(5));
         }
+        // After a storm of events or a removed workspace.
+        for m in [&mut self.pending, &mut self.ours] {
+            dedup::trim(m);
+        }
+        dedup::trim(&mut self.retry);
         if due.is_empty() && self.new_sizes.is_empty() {
             self.sweep(false)?;
             if self.last_save.elapsed() >= Duration::from_secs(60) {
@@ -555,7 +564,7 @@ impl Watcher {
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_file() => {
                     if m.len() >= self.opts.min_size.max(1) {
-                        self.ix.insert(p, m.len());
+                        self.ix.insert(p, dedup::FileInfo::of(&m));
                         sizes.insert(m.len());
                     } else {
                         self.ix.remove(&p);
@@ -565,7 +574,7 @@ impl Watcher {
                     // A directory appeared or was renamed in: (re)scan it.
                     let skip: Vec<PathBuf> = self.roots.iter().filter(|r| r.path != p && r.path.starts_with(&p)).map(|r| r.path.clone()).collect();
                     self.ix.scan_skip(&p, self.opts.min_size, &skip);
-                    sizes.extend(self.ix.under(&p).map(|(_, s)| *s));
+                    sizes.extend(self.ix.under(&p).map(|(_, f)| f.size));
                 }
                 Ok(_) => self.ix.remove(&p),
                 Err(_) => {
@@ -583,7 +592,8 @@ impl Watcher {
                 }
             }
         }
-        sizes.retain(|s| self.ix.by_size.get(s).is_some_and(|v| v.len() >= 2));
+        self.cache.forget(self.ix.take_gone());
+        sizes.retain(|s| self.ix.by_size.get(s).is_some_and(|n| *n >= 2));
         if sizes.is_empty() {
             return Ok(None);
         }
