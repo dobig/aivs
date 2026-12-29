@@ -20,6 +20,8 @@ mod dedupwatch;
 #[cfg(aivs_fuse)]
 mod fs;
 #[cfg(target_os = "macos")]
+mod launchd;
+#[cfg(target_os = "macos")]
 mod maint;
 mod fsopts;
 mod gitwt;
@@ -99,6 +101,7 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         Some("__aivs-maint") => {
             let (_, fl, _) = flags(&args[2..], &[]);
+            launchd::scrub_own_env();
             return maint::daemon_main(&fl).map_or_else(fail, |_| ExitCode::SUCCESS);
         }
         // Internal: empties `<home>/trash` (trash.rs), started by workspace removals.

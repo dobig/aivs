@@ -1459,9 +1459,46 @@ at once. A command whose settings (`aivs.auto.*`, `aivs.dedup.*`) or aivs binary
 running daemon's replaces it; with `aivs.auto.dedup = false` and `aivs.auto.warm = false`, or
 `aivs.enabled = false`, it stops it (and no command starts one while that holds; the daemon does
 not re-read the settings itself, so `jj config set` alone doesn't stop it, the next command does).
-The daemon detaches (`setsid`, cwd `/`, so it never makes a workspace look busy), stops on
+The daemon runs outside the command (below; cwd `/`, so it never makes a workspace look busy), stops on
 SIGTERM/SIGINT and by itself once the aivs home or the repository is gone or being deleted, and
 the next command starts it again after a crash or a reboot.
+
+**Started by launchd** (`src/launchd.rs`). The daemon used to be a child of the jj command that started
+it. `setsid` doesn't take it out of that command's process tree, nor clear its environment, so an agent
+harness that kills everything its session started (by a record of the process tree, or by a marker in
+the environment) killed the daemon all sessions share, and the next one had to scan everything again.
+Now launchd is its parent from the start:
+
+* *Domain:* always `user/<uid>`. It exists in desktop, ssh and background sessions (`gui/<uid>` only
+  while the user is logged in at the screen), so one home never gets jobs in two domains. No root.
+* *Label:* `io.github.dobig.aivs-maint.<hash>`, the hash of the home's canonical path. `maint.json`
+  (`launchd`) and the "started" line in `maint.log` name the job.
+* *Lifecycle:* the command that holds `maint-start.lock` writes `<home>/maint.plist` (mode 0600), runs
+  `launchctl bootstrap` and deletes the file. `RunAtLoad`, no `KeepAlive`, nothing in
+  `~/Library/LaunchAgents`, so nothing starts at login. A daemon that exits removes its own job
+  (`launchctl bootout`) while it still holds `maint.lock`, so it can't hit a successor's. One killed with
+  SIGKILL leaves a dead label, which the next start for that home replaces; if the home was deleted, the
+  next daemon to start for any home removes it.
+* *Environment:* an allowlist (`launchd.rs` `allowed`): `HOME`, `USER`, `PATH`, `TMPDIR`, locale; the
+  settings of cargo, rustc, rustup, the C toolchain and common build scripts, among them all that are
+  in the reuse key; proxies; `AIVS_RUSTC_*` and `AIVS_DEDUP_*`. Names that look like secrets and URLs
+  with a password are left out even then. A variable outside the list that a crate reads with
+  `option_env!` is compared as before: if it differs, that unit is compiled, not reused. The caller's
+  `SSH_AUTH_SOCK` is not passed: a private git dependency that isn't in `$CARGO_HOME` yet may fail to
+  download in a warm build, until a build of yours has fetched it.
+* *Limits:* the caller's open-files limit and umask are kept (launchd's default is 256 files).
+  `ProcessType` is `Interactive`, meaning no limits of launchd's own; the daemon then enters the
+  background band itself, exactly as before (**Priority** below).
+* *Fallback:* if launchd refuses or is missing, or the job exits at once or isn't up within 10 s, the
+  command removes the job, spawns the daemon itself (`setsid`, same environment) and writes
+  `launchd did not start the maintenance daemon (<why>)` to `maint.log`. The job checks first that it may
+  read the home and the repository, since macOS privacy protection (`~/Documents`, external disks) can
+  refuse launchd's child what the terminal may read.
+
+A start costs a command about 60-80 ms either way; `launchctl` takes 5-10 ms of it. Commands that find
+the daemon running don't call it. `tests/reflink-launchd.sh` checks all this, with
+`tests/agent_session.py` in the harness's role. The trash helper is still a child of the command: if it
+is killed, the daemon starts it again within a minute.
 
 **Deletion.** `rm -rf` of the repository and its home while the daemon runs must work the first
 time, so the daemon never adds an entry to a directory being emptied (`rm` would fail with
@@ -1479,8 +1516,9 @@ parent directory. What remains: the microseconds between that check and the crea
 base that comes before every sentinel of the home is deleted first; the repository's sentinels cover
 the other order). A warm build that is running when the deletion starts is killed within 500 ms;
 cargo may write in that time. `tests/reflink-rmrf.sh` (20 rounds by default: init, add, writes, `rm
--rf` of the parent at a random moment) failed 3 of 20 rounds before and passes 40 of 40 now. No launchd agent is
-installed. `jj aivs status` and `jj workspace list --aivs` show it; `<home>/maint.json` holds its
+-rf` of the parent at a random moment) failed 3 of 20 rounds before and passed 40 of 40 after. Under
+heavy load it still failed now and then, because the check came before a slow, throttled write; the
+daemon now checks again before the rename that adds the entry. `jj aivs status` and `jj workspace list --aivs` show it; `<home>/maint.json` holds its
 state for scripts (`caught_up`, `pending`, `retry`, `blocked`, totals, warm state per base,
 `quarantine_files`/`quarantine_bytes`/`quarantine_conflicts`; `caught_up` is not reported in the
 1.5 s after a warm build finishes, before its files reach the watcher), and

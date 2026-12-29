@@ -10,7 +10,9 @@
 //!   daemon exits at once if another one holds the lock, so a home never has two (as for the FUSE
 //!   daemon, ops.rs `ensure_daemon`). A daemon whose settings or binary differ from the command's
 //!   is stopped and replaced; with `aivs.auto.dedup` and `aivs.auto.warm` both false it is stopped.
-//!   After a crash or a reboot, the next command starts it again. No launchd agent is installed.
+//!   After a crash or a reboot, the next command starts it again. launchd runs it as a transient job
+//!   (launchd.rs), outside the command's process tree and environment; if launchd can't, the command
+//!   spawns it itself, with the same environment, and says so in the log.
 //! * **Priority.** The process puts itself in the Darwin background band (`sys::background_self`:
 //!   low CPU priority, efficiency cores, throttled disk I/O), and so do the cargo builds it runs.
 //! * **Dedup** (`aivs.auto.dedup`, default on): the FSEvents watcher of `jj aivs dedup --watch`
@@ -54,6 +56,8 @@ pub const LOG: &str = "maint.log";
 const LOCK: &str = "maint.lock";
 const START_LOCK: &str = "maint-start.lock";
 const LOG_MAX: u64 = 8 << 20;
+/// How long a command waits for the daemon it started.
+const START_MAX: Duration = Duration::from_secs(10);
 /// The warm build resumes after this long without file activity in workspaces or the checkout.
 const WARM_RESUME: Duration = Duration::from_secs(5);
 /// The longest the warm build stays paused at a time, and how long it then runs at least.
@@ -174,6 +178,9 @@ pub struct Status {
     /// Forgotten workspaces and removed bases still being deleted in the background (trash.rs).
     #[serde(default)]
     pub trash_entries: usize,
+    /// The launchd job (`user/<uid>/<label>`); None if the jj command spawned the daemon itself.
+    #[serde(default)]
+    pub launchd: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -193,9 +200,7 @@ fn write_status(home: &Path, st: &Status) {
     }
     let p = home.join(STATUS);
     let tmp = home.join(format!("{STATUS}.tmp{}", std::process::id()));
-    if fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, &p)).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = dedup::write_then_rename(&tmp, &p, &b);
 }
 
 fn open_lock(p: &Path) -> io::Result<fs::File> {
@@ -287,31 +292,33 @@ pub fn ensure(p: &Paths, c: &Config) -> Result<Ensured> {
         let _ = fs::rename(&log, p.home.join(format!("{LOG}.1")));
     }
     let out = fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("__aivs-maint")
-        .arg("--home")
-        .arg(p.home)
-        .arg("--mnt")
-        .arg(p.mnt)
-        .arg("--repo")
-        .arg(p.repo)
-        .arg("--dedup")
-        .arg(if c.dedup { "1" } else { "0" })
-        .arg("--warm")
-        .arg(if c.warm { "1" } else { "0" })
-        .arg("--quiet")
-        .arg(c.quiet.as_secs_f64().to_string())
-        .arg("--min-size")
-        .arg(c.min_size.to_string())
-        .arg("--rescan")
-        .arg(c.rescan.as_secs().to_string())
-        .arg("--grace")
-        .arg(c.grace.as_secs_f64().to_string())
-        .arg("--config")
-        .arg(&id);
+    let text = |p: &Path| p.to_str().map(str::to_string).with_context(|| format!("{} is not UTF-8", p.display()));
+    let mut argv = vec![text(&exe)?, "__aivs-maint".into()];
+    let mut opt = |k: &str, v: String| argv.extend([format!("--{k}"), v]);
+    opt("home", text(p.home)?);
+    opt("mnt", text(p.mnt)?);
+    opt("repo", text(p.repo)?);
+    opt("dedup", if c.dedup { "1" } else { "0" }.into());
+    opt("warm", if c.warm { "1" } else { "0" }.into());
+    opt("quiet", c.quiet.as_secs_f64().to_string());
+    opt("min-size", c.min_size.to_string());
+    opt("rescan", c.rescan.as_secs().to_string());
+    opt("grace", c.grace.as_secs_f64().to_string());
+    opt("config", id.clone());
     if let Some(co) = p.checkout {
-        cmd.arg("--checkout").arg(co);
+        opt("checkout", text(co)?);
     }
+    let up = |pid: u32| if restarted { Ensured::Restarted(pid) } else { Ensured::Started(pid) };
+    match start_with_launchd(p.home, &argv, &log, &id) {
+        Ok(pid) => return Ok(up(pid)),
+        Err(e) => {
+            use std::io::Write as _;
+            let t = now_ms();
+            let _ = writeln!(&out, "[{}.{:03}] launchd did not start the maintenance daemon ({e}); starting it from the jj command instead", t / 1000, t % 1000);
+        }
+    }
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&argv[1..]).env_clear().envs(crate::launchd::env_for_daemon());
     cmd.current_dir("/").stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
@@ -324,12 +331,12 @@ pub fn ensure(p: &Paths, c: &Config) -> Result<Ensured> {
     let mut child = cmd.spawn().context("start the aivs maintenance daemon")?;
     let pid = child.id();
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(10) {
+    while t.elapsed() < START_MAX {
         // Up once it holds the lock and has written its status.
         if running(p.home) && read_status(p.home).is_some_and(|s| s.pid == pid) {
             // Reap it later: it is in its own session; this process exits long before it.
             std::mem::forget(child);
-            return Ok(if restarted { Ensured::Restarted(pid) } else { Ensured::Started(pid) });
+            return Ok(up(pid));
         }
         if let Ok(Some(st)) = child.try_wait() {
             anyhow::bail!("the aivs maintenance daemon exited at once ({st}); see {}", log.display());
@@ -338,6 +345,40 @@ pub fn ensure(p: &Paths, c: &Config) -> Result<Ensured> {
     }
     std::mem::forget(child);
     anyhow::bail!("the aivs maintenance daemon did not start within 10 s; see {}", log.display())
+}
+
+/// Start the daemon as a launchd job and wait until it is up. The caller holds `maint-start.lock`
+/// and no daemon runs. After an error no job is left.
+fn start_with_launchd(home: &Path, argv: &[String], log: &Path, id: &str) -> io::Result<u32> {
+    let key = |s: &Status| (s.pid, s.started_ms);
+    let before = read_status(home).as_ref().map(key);
+    let label = crate::launchd::label(home);
+    let mut argv = argv.to_vec();
+    argv.extend(["--label".into(), label.clone()]);
+    crate::launchd::start(home, &label, &argv, log)?;
+    let t = Instant::now();
+    let mut next_look = Duration::from_millis(250);
+    loop {
+        // Up once it holds the lock and has written its status.
+        if running(home) {
+            if let Some(s) = read_status(home).filter(|s| Some(key(s)) != before && s.config == id) {
+                return Ok(s.pid);
+            }
+        }
+        let err = if t.elapsed() > START_MAX {
+            "it was not up within 10 s"
+        } else if t.elapsed() > next_look && crate::launchd::dead(&label) {
+            "it exited at once"
+        } else {
+            if t.elapsed() > next_look {
+                next_look = t.elapsed() + Duration::from_millis(250);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        crate::launchd::remove(&label);
+        return Err(io::Error::other(err));
+    }
 }
 
 /// Stop the daemon of `home` (SIGTERM, then SIGKILL after 20 s).
@@ -353,6 +394,9 @@ pub fn stop(home: &Path) -> Result<()> {
         if t.elapsed() > Duration::from_secs(20) {
             unsafe { libc::kill(st.pid as i32, libc::SIGKILL) };
             std::thread::sleep(Duration::from_millis(200));
+            if st.launchd.is_some() {
+                crate::launchd::remove(&crate::launchd::label(home)); // it couldn't do that itself
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -461,7 +505,7 @@ struct Shared {
 }
 
 /// `aivs __aivs-maint --home H --mnt M --repo R [--checkout C] --dedup 0|1 --warm 0|1 --quiet S
-/// --min-size N --rescan S --config ID`
+/// --min-size N --rescan S --config ID [--label L]` (`--label`: run by launchd as job L)
 pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()> {
     let get = |k: &str| fl.get(k).cloned().with_context(|| format!("--{k} missing"));
     let home = PathBuf::from(get("home")?);
@@ -477,6 +521,20 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         grace: fl.get("grace").and_then(|g| g.parse::<f64>().ok()).filter(|g| g.is_finite() && *g >= 0.0).map_or(crate::quarantine::DEFAULT_GRACE, Duration::from_secs_f64),
         disabled: false,
     };
+    let label = fl.get("label").cloned();
+    if label.is_some() {
+        let _ = fs::remove_file(home.join(crate::launchd::PLIST)); // if the command was killed before it could
+        // macOS privacy protection (~/Documents, ~/Desktop, external disks) goes by the process that
+        // started a program: launchd's child may be refused what the user's terminal may read. Exit
+        // then; the command spawns the daemon itself.
+        for d in [Some(&home), Some(&mnt), Some(&repo), checkout.as_ref()].into_iter().flatten() {
+            if let Err(e) = fs::read_dir(d).and_then(|mut r| r.next().transpose()) {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    anyhow::bail!("started by launchd, no access to {}: {e}", d.display());
+                }
+            }
+        }
+    }
     crate::sys::background_self();
     let _ = std::env::set_current_dir("/");
     let lock = open_lock(&home.join(LOCK))?;
@@ -499,6 +557,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
             warm: cfg.warm,
             background: true,
             warm_checked: !cfg.warm,
+            launchd: label.as_deref().map(crate::launchd::target),
             ..Default::default()
         }),
     });
@@ -512,7 +571,7 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
     }
     dedup::set_daemon_sentinels(sentinels);
     dedupwatch::log(&format!(
-        "maintenance daemon {} started for {} (dedup {}, warm {}, quiet {:?}, min size {}, rescan every {:?}, checkout {})",
+        "maintenance daemon {} started for {} (dedup {}, warm {}, quiet {:?}, min size {}, rescan every {:?}, checkout {}, {})",
         std::process::id(),
         home.display(),
         cfg.dedup,
@@ -520,8 +579,12 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         cfg.quiet,
         crate::ops::human(cfg.min_size),
         cfg.rescan,
-        checkout.as_ref().map(|c| c.display().to_string()).unwrap_or_else(|| "-".into())
+        checkout.as_ref().map(|c| c.display().to_string()).unwrap_or_else(|| "-".into()),
+        label.as_deref().map_or("no launchd job".into(), |l| format!("launchd job {}", crate::launchd::target(l)))
     ));
+    if label.is_some() {
+        std::thread::spawn(crate::launchd::sweep);
+    }
     let warm_thread = cfg.warm.then(|| {
         let (home, sh) = (home.clone(), shared.clone());
         std::thread::spawn(move || warm_loop(&home, &sh))
@@ -578,6 +641,11 @@ pub fn daemon_main(fl: &std::collections::HashMap<String, String>) -> Result<()>
         write_status(&home, &st); // not if the home or the repository is being deleted
     }
     dedupwatch::log(&format!("maintenance daemon stopped: {reason}"));
+    if let Some(l) = &label {
+        // With the lock still held: no successor's job can be loaded yet. launchd answers with a
+        // SIGTERM, which changes nothing now, and forgets the job once this process is gone.
+        crate::launchd::remove(l);
+    }
     drop(lock);
     r.map(|_| ())
 }

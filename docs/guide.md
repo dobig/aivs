@@ -511,10 +511,28 @@ changes, the next jj command restarts the daemon with the new values.
 `jj aivs status` gives one line (see [Reading the status](#reading-the-status)). The log is
 `<home>/maint.log`. The warm build's cargo output is `<home>/warm-<base>.log`.
 
+launchd runs the daemon, so it outlives the terminal or agent session whose jj command started it.
+It is not a login item: nothing is installed in `~/Library/LaunchAgents`, and the job disappears when
+the daemon exits. To see the jobs, one per repository with a running daemon:
+
+```sh
+launchctl print user/$(id -u) | grep aivs-maint
+```
+
+The daemon doesn't get your shell's whole environment, only what builds need: `HOME`, `PATH`, `TMPDIR`,
+locale, proxies, and the settings of cargo, rustc, rustup and the C toolchain. Tokens and other
+credentials are left out. It keeps the values of the command that started it; after changing one, stop
+the daemon and run any jj command.
+
+If launchd can't start it, the jj command starts it directly and `maint.log` says
+`launchd did not start the maintenance daemon`. It works the same, but a tool that kills everything its
+session started can then kill it too. The next jj command starts it again.
+
 ### How do I stop the daemon?
 
 * **For a moment:** `kill <pid>` (the pid is in `jj aivs status`). It stops within about a second.
-  The next jj command in the repository starts it again.
+  The next jj command in the repository starts it again. (`launchctl bootout <job>` does the same; the
+  job's name is `launchd` in `<home>/maint.json`.)
 * **For good, in one repository:** set `aivs.enabled = false` (see the next question), or keep
   aivs on and switch off just the daemon's two jobs:
 
