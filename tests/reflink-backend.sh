@@ -50,6 +50,14 @@ check "snapshot" "jj aivs snapshot a1 built && [ -f ../repo.aivs/bases/built.tre
 check "add --base built" "jj workspace add a3 --base built && [ -f $WS/a3/src/lib.rs ] && (cd $WS/a3 && jj st | grep -q 'no changes')"
 check "add --from" "jj workspace add a4 --from a2 && [ -f $WS/a4/README ]"
 check "add --count" "jj workspace add b --count 3 && [ -d $WS/b3 ] && (cd $WS/b2 && jj st | grep -q 'no changes')"
+# A large untracked file in the checkout: jj leaves it out of the snapshot and warns, but not on
+# `workspace add`, where it reads as a problem of the new workspace. The snapshot is unchanged.
+head -c 3000000 /dev/zero > big.bin; echo n > small.txt
+check "add doesn't warn about the checkout's large files" "jj workspace add big1 > $W/big.out 2>&1 && grep -q 'Created aivs workspace' $W/big.out && ! grep -Eq 'Refused|big.bin|max-new-file-size' $W/big.out"
+check "nor does add --count" "jj workspace add big --count 2 --start 2 > $W/big.out 2>&1 && grep -q big3 $W/big.out && ! grep -Eq 'Refused|big.bin|max-new-file-size' $W/big.out"
+check "add still snapshots the checkout, without the large file" "jj --ignore-working-copy file list | grep -qx small.txt && ! jj --ignore-working-copy file list | grep -q big.bin"
+check "jj st in the checkout still warns" "jj st 2>&1 | grep -q 'Refused to snapshot' && jj st 2>&1 | grep -q max-new-file-size"
+jj workspace forget big1 big2 big3 >/dev/null 2>&1; rm big.bin small.txt
 check "verify" "jj aivs verify"
 check "gc n/a" "jj aivs gc"
 check "mount refused" "! jj aivs mount"

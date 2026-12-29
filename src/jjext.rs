@@ -1201,7 +1201,7 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
         return Err(user_error("--sparse-patterns is not supported for aivs workspaces (they inherit the base's)"));
     }
     let started = loc.ensure_ready().map_err(ae)?;
-    let old_wc = helper.workspace_helper(ui).await?;
+    let old_wc = current_workspace_for_add(ui, helper).await?;
     let repo = old_wc.repo().clone();
     // Git worktree, as upstream decides it: --colocate / --no-colocate, else colocated when the
     // current workspace is and `git.colocate` is true.
@@ -1371,6 +1371,14 @@ async fn workspace_add(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatches) -> 
     Ok(())
 }
 
+/// The current workspace, snapshotted as before any jj command, but without the warnings about files
+/// the snapshot left out ("Refused to snapshot some files", with a hint to change the config): they
+/// are in the current checkout, and next to "Created aivs workspace" they read as a problem of the
+/// new one. The next `jj st` in the checkout shows them.
+async fn current_workspace_for_add(ui: &Ui, helper: &CommandHelper) -> Result<WorkspaceCommandHelper, CommandError> {
+    Ok(helper.workspace_helper_with_stats(ui).await?.0)
+}
+
 /// Where a new workspace of base `base` starts without `-r`: the base's commit, or, for a base
 /// imported from a working-copy commit with changes, that commit's parent (base.rs `fork_path`),
 /// so the main checkout's uncommitted changes don't flow into the workspaces.
@@ -1408,7 +1416,7 @@ async fn workspace_add_batch(ui: &mut Ui, helper: &CommandHelper, am: &ArgMatche
         return Err(user_error(format!("Invalid aivs workspace name {bad:?}")));
     }
     let started = loc.ensure_ready().map_err(ae)?;
-    let mut old_wc = helper.workspace_helper(ui).await?;
+    let mut old_wc = current_workspace_for_add(ui, helper).await?;
     let repo = old_wc.repo().clone();
     let flag = |id: &str| am.try_get_one::<bool>(id).ok().flatten() == Some(&true);
     let colocate = if flag("colocate") {

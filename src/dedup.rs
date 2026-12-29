@@ -208,10 +208,6 @@ impl Stat {
         (self.dev, self.ino, self.size, self.mtime, self.ctime)
     }
 
-    fn cache_key(&self) -> String {
-        format!("{}:{}:{}:{}.{}:{}.{}", self.dev, self.ino, self.size, self.mtime.0, self.mtime.1, self.ctime.0, self.ctime.1)
-    }
-
     /// Seconds since the last change of data or metadata (negative clocks count as fresh).
     fn age(&self, now: SystemTime) -> Duration {
         let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -259,57 +255,127 @@ pub fn extents(f: &File, size: u64) -> Option<Vec<(i64, i64)>> {
 
 // ---------------------------------------------------------------- hash cache
 
-#[derive(Default, Serialize, Deserialize)]
-struct CacheFile {
-    version: u32,
-    /// `dev:ino:size:mtime:ctime` → BLAKE3 hex
-    hashes: HashMap<String, String>,
-}
-
 /// Persisted (dev, inode, size, mtime, ctime) → BLAKE3. Any write changes mtime or ctime, and a
-/// replaced file has a new inode, so a stale entry is never hit.
+/// replaced file has a new inode, so a stale entry is never hit. In memory: one fixed-size entry
+/// per inode (its latest version), no allocation per file: there are hundreds of thousands.
 pub struct HashCache {
     path: PathBuf,
-    map: HashMap<String, String>,
-    seen: HashSet<String>,
+    map: HashMap<FileId, Hashed>,
     dirty: bool,
+}
+
+/// (dev, inode)
+pub type FileId = (u64, u64);
+
+struct Hashed {
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    hash: blake3::Hash,
+    /// Used since `start_full` (or the last pruning save).
+    used: bool,
+}
+
+/// `dedup-index.json`: `{"version": 1, "hashes": {"dev:ino:size:mtime:ctime": "BLAKE3 hex"}}`,
+/// written and read entry by entry (it is tens of MB for a big repository).
+#[derive(Serialize, Deserialize)]
+struct CacheFile<M> {
+    version: u32,
+    hashes: M,
+}
+
+struct SaveMap<'a>(&'a HashMap<FileId, Hashed>);
+
+impl Serialize for SaveMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|((dev, ino), h)| {
+            (format!("{dev}:{ino}:{}:{}.{}:{}.{}", h.size, h.mtime.0, h.mtime.1, h.ctime.0, h.ctime.1), h.hash.to_hex().to_string())
+        }))
+    }
+}
+
+#[derive(Default)]
+struct LoadMap(HashMap<FileId, Hashed>);
+
+impl<'de> Deserialize<'de> for LoadMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LoadMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of file versions to hashes")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<LoadMap, A::Error> {
+                let mut m: HashMap<FileId, Hashed> = HashMap::new();
+                while let Some((k, v)) = a.next_entry::<&str, &str>()? {
+                    let Some((id, h)) = parse_cached(k, v) else { continue };
+                    // (Earlier versions of aivs kept several versions of a file.)
+                    if m.get(&id).is_none_or(|o| o.ctime < h.ctime) {
+                        m.insert(id, h);
+                    }
+                }
+                Ok(LoadMap(m))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+fn parse_cached(k: &str, v: &str) -> Option<(FileId, Hashed)> {
+    let time = |t: &str| t.split_once('.').and_then(|(s, n)| Some((s.parse().ok()?, n.parse().ok()?)));
+    let mut it = k.split(':');
+    let id = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    let size = it.next()?.parse().ok()?;
+    let (mtime, ctime) = (time(it.next()?)?, time(it.next()?)?);
+    Some((id, Hashed { size, mtime, ctime, hash: blake3::Hash::from_hex(v).ok()?, used: false }))
 }
 
 impl HashCache {
     pub fn load(home: &Path) -> HashCache {
         let path = home.join("dedup-index.json");
-        let map = fs::read(&path)
+        let map = File::open(&path)
+            // SAFETY: a read-only private mapping; the file is only ever replaced by a rename.
+            .and_then(|f| unsafe { memmap2::Mmap::map(&f) })
             .ok()
-            .and_then(|b| serde_json::from_slice::<CacheFile>(&b).ok())
+            .and_then(|b| serde_json::from_slice::<CacheFile<LoadMap>>(&b).ok())
             .filter(|c| c.version == 1)
-            .map(|c| c.hashes)
+            .map(|c| c.hashes.0)
             .unwrap_or_default();
-        HashCache { path, map, seen: HashSet::new(), dirty: false }
+        HashCache { path, map, dirty: false }
     }
 
     fn get(&mut self, st: &Stat) -> Option<String> {
-        let k = st.cache_key();
-        let h = self.map.get(&k).cloned();
-        if h.is_some() {
-            self.seen.insert(k);
-        }
-        h
+        let h = self.map.get_mut(&(st.dev, st.ino)).filter(|h| (h.size, h.mtime, h.ctime) == (st.size, st.mtime, st.ctime))?;
+        h.used = true;
+        Some(h.hash.to_hex().to_string())
     }
 
-    fn put(&mut self, st: &Stat, h: String) {
-        let k = st.cache_key();
-        self.seen.insert(k.clone());
-        self.map.insert(k, h);
+    fn put(&mut self, st: &Stat, h: &str) {
+        let Ok(hash) = blake3::Hash::from_hex(h) else { return };
+        self.map.insert((st.dev, st.ino), Hashed { size: st.size, mtime: st.mtime, ctime: st.ctime, hash, used: true });
         self.dirty = true;
     }
 
-    /// Write the cache; with `prune`, keep only entries used since the last save.
+    /// Drop the entries of files that are gone.
+    pub fn forget(&mut self, gone: Vec<FileId>) {
+        for id in gone {
+            self.dirty |= self.map.remove(&id).is_some();
+        }
+        trim(&mut self.map);
+    }
+
+    /// A pass over every file starts: `save(true)` after it keeps only the entries it used.
+    pub fn start_full(&mut self) {
+        self.map.values_mut().for_each(|h| h.used = false);
+    }
+
+    /// Write the cache; with `prune`, keep only entries used since `start_full`.
     pub fn save(&mut self, prune: bool) -> Result<()> {
         if prune {
             let before = self.map.len();
-            let seen = std::mem::take(&mut self.seen);
-            self.map.retain(|k, _| seen.contains(k));
+            self.map.retain(|_, h| h.used);
             self.dirty |= self.map.len() != before;
+            trim(&mut self.map);
         }
         if !self.dirty {
             return Ok(());
@@ -318,12 +384,22 @@ impl HashCache {
             anyhow::bail!("not written: the aivs home or the repository is being deleted");
         }
         let tmp = self.path.with_extension(format!("json.tmp{}", std::process::id()));
-        let doc = CacheFile { version: 1, hashes: std::mem::take(&mut self.map) };
-        let r = write_then_rename(&tmp, &self.path, &serde_json::to_vec(&doc)?);
-        self.map = doc.hashes;
-        r.with_context(|| format!("write {}", self.path.display()))?;
+        write_then_rename(&tmp, &self.path, |f| {
+            let mut w = io::BufWriter::with_capacity(1 << 16, f);
+            serde_json::to_writer(&mut w, &CacheFile { version: 1, hashes: SaveMap(&self.map) })?;
+            io::Write::flush(&mut w)
+        })
+        .with_context(|| format!("write {}", self.path.display()))?;
         self.dirty = false;
         Ok(())
+    }
+}
+
+/// Give back the table of a map that was much fuller once (a storm of 300k events, a forgotten
+/// workspace): a `HashMap` never shrinks by itself.
+pub fn trim<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>) {
+    if m.capacity() > 4096 && m.len() < m.capacity() / 4 {
+        m.shrink_to(m.len() * 2);
     }
 }
 
@@ -437,51 +513,89 @@ impl Report {
 
 // ---------------------------------------------------------------- index
 
-/// Candidate files (regular, >= min_size, outside .jj/.git) by size. `files` is ordered by path
+/// Candidate files (regular, >= min_size, outside .jj/.git). `files` is ordered by path
 /// (component-wise), so the files under a directory are one contiguous range (`under`): removing
 /// a subtree costs its own size, not the index's (a forgotten 260k-file workspace used to make
-/// every vanished path scan the whole index).
+/// every vanished path scan the whole index). Each path is stored once, at its exact length; a
+/// pass finds the files of the sizes it wants in one walk of the index (`groups`).
 #[derive(Default)]
 pub struct Index {
-    pub files: BTreeMap<PathBuf, u64>,
-    pub by_size: HashMap<u64, HashSet<PathBuf>>,
+    pub files: BTreeMap<Box<Path>, FileInfo>,
+    /// How many files have this size (only sizes that exist).
+    pub by_size: HashMap<u64, u32>,
+    /// Files that left the index since the last `take_gone` (their hashes can be dropped).
+    gone: Vec<FileId>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub size: u64,
+    pub id: FileId,
+}
+
+impl FileInfo {
+    pub fn of(m: &fs::Metadata) -> FileInfo {
+        FileInfo { size: m.len(), id: (m.dev(), m.ino()) }
+    }
+}
+
 impl Index {
-    pub fn insert(&mut self, p: PathBuf, size: u64) {
-        if let Some(old) = self.files.insert(p.clone(), size) {
-            if old == size {
-                return;
-            }
-            if let Some(s) = self.by_size.get_mut(&old) {
-                s.remove(&p);
-            }
+    pub fn insert(&mut self, p: PathBuf, f: FileInfo) {
+        if let Some(old) = self.files.insert(p.into_boxed_path(), f) {
+            self.dropped(old, old.id != f.id);
         }
-        self.by_size.entry(size).or_default().insert(p);
+        *self.by_size.entry(f.size).or_default() += 1;
     }
 
     pub fn remove(&mut self, p: &Path) {
         if let Some(old) = self.files.remove(p) {
-            if let Some(s) = self.by_size.get_mut(&old) {
-                s.remove(p);
-                if s.is_empty() {
-                    self.by_size.remove(&old);
-                }
-            }
+            self.dropped(old, true);
         }
     }
 
+    fn dropped(&mut self, old: FileInfo, gone: bool) {
+        if let Some(n) = self.by_size.get_mut(&old.size) {
+            *n -= 1;
+            if *n == 0 {
+                self.by_size.remove(&old.size);
+            }
+        }
+        if gone {
+            self.gone.push(old.id);
+        }
+    }
+
+    pub fn take_gone(&mut self) -> Vec<FileId> {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// The files of each size that two or more have (all sizes, or only `sizes`), in path order.
+    fn groups(&self, sizes: Option<&HashSet<u64>>) -> Vec<(u64, Vec<&Path>)> {
+        let mut m: HashMap<u64, Vec<&Path>> = self
+            .by_size
+            .iter()
+            .filter(|(s, n)| **n >= 2 && sizes.is_none_or(|w| w.contains(s)))
+            .map(|(s, n)| (*s, Vec::with_capacity(*n as usize)))
+            .collect();
+        for (p, f) in &self.files {
+            if let Some(v) = m.get_mut(&f.size) {
+                v.push(p);
+            }
+        }
+        m.into_iter().collect()
+    }
+
     /// The entries at or under `dir` (one range of the ordered map).
-    pub fn under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a u64)> + 'a {
+    pub fn under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = (&'a Path, &'a FileInfo)> + 'a {
         use std::ops::Bound;
-        self.files.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(move |(p, _)| p.starts_with(dir))
+        self.files.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).map(|(p, f)| (&**p, f)).take_while(move |(p, _)| p.starts_with(dir))
     }
 
     /// Remove every entry under `dir`; returns how many.
     pub fn remove_under(&mut self, dir: &Path) -> usize {
-        let gone: Vec<PathBuf> = self.under(dir).map(|(p, _)| p.clone()).collect();
+        let gone: Vec<PathBuf> = self.under(dir).map(|(p, _)| p.to_path_buf()).collect();
         let n = gone.len();
         for p in gone {
             self.remove(&p);
@@ -527,7 +641,7 @@ impl Index {
                     }
                     self.bytes_scanned += m.len();
                     if m.len() >= min_size.max(1) {
-                        self.insert(p, m.len());
+                        self.insert(p, FileInfo::of(&m));
                     }
                 }
             }
@@ -624,16 +738,7 @@ impl<'a> Pass<'a> {
         self.report.files_scanned = ix.files_scanned;
         self.report.bytes_scanned = ix.bytes_scanned;
         self.report.candidates = ix.files.len() as u64;
-        let mut groups: Vec<(u64, Vec<PathBuf>)> = ix
-            .by_size
-            .iter()
-            .filter(|(s, ps)| ps.len() >= 2 && sizes.is_none_or(|w| w.contains(s)))
-            .map(|(s, ps)| {
-                let mut v: Vec<PathBuf> = ps.iter().cloned().collect();
-                v.sort();
-                (*s, v)
-            })
-            .collect();
+        let mut groups = ix.groups(sizes);
         // Biggest first: they matter most if the pass is interrupted.
         groups.sort_by(|a, b| b.0.cmp(&a.0));
         let total = groups.len();
@@ -690,7 +795,7 @@ impl<'a> Pass<'a> {
                     self.groups[*gi].replace.push(j.dst.clone());
                     // The new inode has the same content: no re-hash next time.
                     if let Ok(st) = lstat(&j.dst) {
-                        self.cache.put(&st, j.hash.clone());
+                        self.cache.put(&st, &j.hash);
                     }
                 }
                 Err(Skip(why)) => {
@@ -704,13 +809,14 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn group(&mut self, size: u64, paths: &[PathBuf]) {
+    fn group(&mut self, size: u64, paths: &[&Path]) {
         // Fresh stat, eligibility, physical extents.
         let mut ms: Vec<Member> = vec![];
         for (k, p) in paths.iter().enumerate() {
             if k % 256 == 255 && interrupted() {
                 return;
             }
+            let p: &Path = p;
             let Some((root, _)) = classify(self.roots, p) else { continue };
             let Ok(f) = open_nofollow(p) else { continue };
             let Ok(st) = fstat(&f) else { continue };
@@ -739,7 +845,7 @@ impl<'a> Pass<'a> {
             } else {
                 None
             };
-            ms.push(Member { path: p.clone(), root, st, fp: extents(&f, size), no_dst });
+            ms.push(Member { path: p.to_path_buf(), root, st, fp: extents(&f, size), no_dst });
         }
         if ms.len() < 2 {
             return;
@@ -772,7 +878,7 @@ impl<'a> Pass<'a> {
                             continue;
                         }
                     }
-                    self.cache.put(&m.st, h.clone());
+                    self.cache.put(&m.st, &h);
                     h
                 }
             };
@@ -1467,10 +1573,10 @@ pub fn daemon_may_write() -> bool {
     false
 }
 
-/// Write `tmp` and rename it to `dst`, checking `daemon_may_write` again in between: at background
+/// Write `tmp` (with `write`) and rename it to `dst`, checking `daemon_may_write` again in between: at background
 /// I/O priority the write can take long enough for an `rm -rf` to start.
-pub fn write_then_rename(tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
-    let r = fs::write(tmp, data).and_then(|_| {
+pub fn write_then_rename(tmp: &Path, dst: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let r = File::create(tmp).and_then(|mut f| write(&mut f)).and_then(|_| {
         if !daemon_may_write() {
             return Err(io::Error::other("the aivs home or the repository is being deleted"));
         }
@@ -1784,18 +1890,68 @@ mod tests {
     #[test]
     fn index_removes_a_subtree_by_range() {
         let mut ix = Index::default();
+        let f = |size: u64| FileInfo { size, id: (1, 1) };
         for i in 0..20_000 {
-            ix.insert(PathBuf::from(format!("/r/w/big/d{}/f{i}", i % 100)), 5000 + (i % 7) as u64);
+            ix.insert(PathBuf::from(format!("/r/w/big/d{}/f{i}", i % 100)), f(5000 + (i % 7) as u64));
         }
-        ix.insert(PathBuf::from("/r/w/big.txt"), 5000);
-        ix.insert(PathBuf::from("/r/w/bi/x"), 5000);
-        ix.insert(PathBuf::from("/r/w/big-other/x"), 5000);
+        ix.insert(PathBuf::from("/r/w/big.txt"), f(5000));
+        ix.insert(PathBuf::from("/r/w/bi/x"), f(5000));
+        ix.insert(PathBuf::from("/r/w/big-other/x"), f(5000));
         let t = Instant::now();
         assert_eq!(ix.remove_under(Path::new("/r/w/big")), 20_000);
         assert!(t.elapsed() < Duration::from_secs(1));
-        let left: Vec<&PathBuf> = ix.files.keys().collect();
+        let left: Vec<&Path> = ix.files.keys().map(|p| &**p).collect();
         assert_eq!(left, [Path::new("/r/w/bi/x"), Path::new("/r/w/big-other/x"), Path::new("/r/w/big.txt")]);
-        assert_eq!(ix.by_size.values().map(|v| v.len()).sum::<usize>(), 3);
+        assert_eq!(ix.by_size, HashMap::from([(5000, 3)]));
+    }
+
+    /// The daemon runs for weeks: what the index and the hash cache hold must follow the files that
+    /// exist now, not the number of changes there ever were.
+    #[test]
+    fn index_and_cache_hold_only_what_exists() {
+        let home = tmpdir("bounded");
+        let (mut ix, mut c) = (Index::default(), HashCache::load(&home));
+        let st = |ino: u64, size: u64, t: i64| Stat { dev: 1, ino, size, nlink: 1, mode: 0, uid: 0, gid: 0, flags: 0, atime: (0, 0), mtime: (t, 0), ctime: (t, 5), btime: (0, 0) };
+        let h = |n: i64| blake3::hash(&n.to_le_bytes()).to_hex().to_string();
+        for round in 0..50i64 {
+            for i in 0..1000u64 {
+                // A new size, a new version and (every other file) a new inode each round.
+                let ino = if i % 2 == 0 { i } else { i + 1000 * (round as u64 + 1) };
+                let s = st(ino, 5000 + i + 1000 * round as u64, round);
+                ix.insert(PathBuf::from(format!("/r/w/f{i}")), FileInfo { size: s.size, id: (1, ino) });
+                c.put(&s, &h(round));
+            }
+            c.forget(ix.take_gone());
+            assert_eq!((ix.files.len(), ix.by_size.len(), c.map.len()), (1000, 1000, 1000), "round {round}");
+        }
+        assert_eq!(c.get(&st(0, 5000 + 49_000, 49)), Some(h(49)));
+        assert_eq!(c.get(&st(0, 5000 + 48_000, 48)), None, "an old version");
+        // Saved and loaded again: the same entries.
+        c.save(false).unwrap();
+        let mut c2 = HashCache::load(&home);
+        assert_eq!(c2.map.len(), 1000);
+        assert_eq!(c2.get(&st(0, 5000 + 49_000, 49)), Some(h(49)));
+        // A full pass keeps what it used, also right after other passes used more.
+        c.start_full();
+        assert!(c.get(&st(2, 5000 + 49_002, 49)).is_some());
+        c.save(true).unwrap();
+        assert_eq!(c.map.len(), 1);
+        ix.remove_under(Path::new("/r/w"));
+        c.forget(ix.take_gone());
+        assert_eq!((ix.files.len(), ix.by_size.len(), c.map.len()), (0, 0, 0));
+        assert!(c.map.capacity() <= 4096, "{}", c.map.capacity());
+    }
+
+    #[test]
+    fn reads_the_cache_file_of_earlier_versions() {
+        let home = tmpdir("cachefile");
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let doc = format!(r#"{{"version":1,"hashes":{{"1:7:10:3.4:5.6":"{a}","1:7:10:3.4:9.6":"{b}","1:7:10:3.4:8.6":"{a}","junk":"x"}}}}"#);
+        fs::write(home.join("dedup-index.json"), doc).unwrap();
+        let mut c = HashCache::load(&home);
+        assert_eq!(c.map.len(), 1); // the latest version of the file
+        let st = Stat { dev: 1, ino: 7, size: 10, nlink: 1, mode: 0, uid: 0, gid: 0, flags: 0, atime: (0, 0), mtime: (3, 4), ctime: (9, 6), btime: (0, 0) };
+        assert_eq!(c.get(&st), Some(b));
     }
 
     #[test]

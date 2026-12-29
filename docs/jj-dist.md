@@ -853,7 +853,8 @@ scanned, duplicates, files replaced, bytes reclaimed (an estimate) and files ski
    and a no-op.
 3. BLAKE3-hash the rest. Hashes are cached in `<home>/dedup-index.json`, keyed by
    (dev, inode, size, mtime, ctime). Any write changes mtime or ctime, and a replaced file gets a new
-   inode, so a stale entry can't match. The cache is pruned to the files seen.
+   inode, so a stale entry can't match. The cache keeps one version per file; a full pass prunes it to
+   the files it used, and the watcher drops the entry of a file that is gone.
 4. Within each set of identical files, pick one cluster as the source. Preference goes to the cluster
    with the most files that can't be replaced (open, busy, hard-linked), then the largest, then one with
    a base file. Every file in the other clusters is then replaced.
@@ -1534,6 +1535,27 @@ continues (SIGCONT) when they have been quiet for 5 s. So a warm uses only idle 
 at most 10 s, then the warm build runs for at least 3 s: a paused cargo can hold a lock (cargo's
 package cache) that the very builds it yields to wait for, which deadlocked a test run once. (Pausing on
 file activity alone was not enough: a long single-crate compile writes nothing for tens of seconds.)
+
+**Memory.** It follows the number of files, not time or the number of changes: per candidate file the
+index keeps the path (once), size and inode, and the hash cache one fixed-size entry. Before, the
+index kept every path twice and the cache two strings per hash; and the hashes of removed files and
+workspaces, and the sizes of files that had changed, stayed until a later hourly rescan. Two daemons
+side by side on a copy of the same synthetic repository (300,000 files of 4–5.6 KB in 5 roots, paths
+of about 175 bytes, every file hashed; macOS 26, M3 Ultra; `vmmap --summary`):
+
+| | before | now |
+|---|---|---|
+| live heap | 245.8 MB, 1,243,586 allocations | **157.2 MB, 342,085 allocations** |
+| physical footprint, peak | 469.9 MB | **201.3 MB** |
+| three full rescans (without the walk) | 69.2 / 109.7 / 61.7 s | 69.2 / 109.7 / 62.4 s |
+| one-shot dry-run pass with the walk, all hashes cached (median of 5, foreground) | 10.1 s, 10.0 s CPU | 10.7 s, 9.6 s CPU (within the noise) |
+| CPU time, start to third rescan | 280.9 s | 274.3 s |
+| allocations left per 10,000-file workspace added and forgotten | about 30,000 | 0 |
+
+The peak was the rescan building a second index beside the first. RSS says little here: macOS
+compresses and swaps out an idle daemon. `malloc_zone_pressure_relief` after each pass returned
+nothing (0 bytes in 22 calls), so it is not used. `tests/reflink-memory.sh` counts live allocations
+over rounds of adding and forgetting a workspace and of creating, growing and deleting files.
 
 **Dedup** (`aivs.auto.dedup`, default on): the watcher of `jj aivs dedup --watch` over the bases,
 the warm builds, the workspaces and the user's checkout, with every safety check of a dedup pass
